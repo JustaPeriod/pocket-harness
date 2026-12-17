@@ -29,6 +29,7 @@ import {
   resolveSummaryMaxTokens,
   selectCompactionTranscript,
   splitCompletedHistory,
+  wireContentText,
   withConversationSummary,
 } from "./context.js";
 import {
@@ -53,6 +54,7 @@ import {
 } from "./tools.js";
 import type {
   AgentHost,
+  ClientSystemPrompt,
   McpToolBinding,
   PermissionOutcome,
   PromptContent,
@@ -60,6 +62,8 @@ import type {
   ToolContent,
   ToolDefinition,
   ToolDescriptor,
+  WireContentPart,
+  WireImage,
   WireMessage,
 } from "./types.js";
 import { Workspace } from "./workspace.js";
@@ -80,6 +84,7 @@ export interface AgentSession {
   createdAt: string;
   updatedAt: string;
   title?: string;
+  clientSystemPrompt?: ClientSystemPrompt;
   model: string;
   reasoningEffort: ReasoningEffort;
   contextWindow?: number;
@@ -93,6 +98,7 @@ export interface AgentSession {
   archivedMessages: WireMessage[];
   transcript: TranscriptEntry[];
   mcpTools: McpToolBinding[];
+  deleted?: boolean;
 }
 
 function newId(prefix: string): string {
@@ -103,8 +109,17 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function transcriptEntry(role: "user" | "assistant", text: string): TranscriptEntry {
-  return { id: newId("msg"), role, text };
+function transcriptEntry(
+  role: "user" | "assistant",
+  text: string,
+  images?: WireImage[],
+): TranscriptEntry {
+  return {
+    id: newId("msg"),
+    role,
+    text,
+    ...(images !== undefined && images.length > 0 ? { images } : {}),
+  };
 }
 
 function toStoredSession(session: AgentSession): StoredSession {
@@ -115,6 +130,9 @@ function toStoredSession(session: AgentSession): StoredSession {
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
     ...(session.title === undefined ? {} : { title: session.title }),
+    ...(session.clientSystemPrompt === undefined
+      ? {}
+      : { clientSystemPrompt: session.clientSystemPrompt }),
     model: session.model,
     reasoningEffort: session.reasoningEffort,
     ...(session.historySummary === undefined
@@ -157,7 +175,11 @@ export class HarnessCore {
     readonly catalog?: CatalogLookup,
   ) {}
 
-  newSession(cwd: string, additionalDirectories: readonly string[] = []): AgentSession {
+  newSession(
+    cwd: string,
+    additionalDirectories: readonly string[] = [],
+    clientSystemPrompt?: ClientSystemPrompt,
+  ): AgentSession {
     const workspace = new Workspace(cwd, additionalDirectories);
     const now = new Date().toISOString();
     const session: AgentSession = {
@@ -165,9 +187,10 @@ export class HarnessCore {
       cwd: workspace.cwd,
       additionalDirectories: [...workspace.roots.slice(1)],
       workspace,
-      systemPrompt: buildSystemPrompt(workspace),
+      systemPrompt: buildSystemPrompt(workspace, clientSystemPrompt),
       createdAt: now,
       updatedAt: now,
+      ...(clientSystemPrompt === undefined ? {} : { clientSystemPrompt }),
       model: this.config.model,
       reasoningEffort: this.config.reasoningEffort ?? "off",
       ...(this.config.contextWindow === undefined
@@ -186,20 +209,25 @@ export class HarnessCore {
     id: string,
     cwd?: string,
     additionalDirectories?: readonly string[],
+    clientSystemPrompt?: ClientSystemPrompt,
   ): AgentSession {
     const stored = this.store.load(id);
     const effectiveCwd = cwd ?? stored.cwd;
     const effectiveAdditional =
-      additionalDirectories !== undefined && additionalDirectories.length > 0
+      additionalDirectories !== undefined
         ? additionalDirectories
         : stored.additionalDirectories;
     const workspace = new Workspace(effectiveCwd, effectiveAdditional);
+    const effectiveSystemPrompt = clientSystemPrompt ?? stored.clientSystemPrompt;
     const session: AgentSession = {
       ...stored,
       cwd: workspace.cwd,
       additionalDirectories: [...workspace.roots.slice(1)],
       workspace,
-      systemPrompt: buildSystemPrompt(workspace),
+      systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt),
+      ...(effectiveSystemPrompt === undefined
+        ? { clientSystemPrompt: undefined }
+        : { clientSystemPrompt: effectiveSystemPrompt }),
       model: stored.model ?? this.config.model,
       reasoningEffort:
         parseReasoningEffort(stored.reasoningEffort) ?? this.config.reasoningEffort ?? "off",
@@ -210,11 +238,68 @@ export class HarnessCore {
       archivedMessages: [...(stored.archivedMessages ?? [])],
       transcript: stored.transcript,
       mcpTools: [],
+      deleted: false,
     };
+    this.persistSession(session);
+    return session;
+  }
+
+  forkSession(
+    source: AgentSession,
+    cwd?: string,
+    additionalDirectories?: readonly string[],
+    clientSystemPrompt?: ClientSystemPrompt,
+  ): AgentSession {
+    const now = new Date().toISOString();
+    const workspace = new Workspace(
+      cwd ?? source.cwd,
+      additionalDirectories !== undefined
+        ? additionalDirectories
+        : source.additionalDirectories,
+    );
+    const effectiveSystemPrompt = clientSystemPrompt ?? source.clientSystemPrompt;
+    const session: AgentSession = {
+      id: newId("ph"),
+      cwd: workspace.cwd,
+      additionalDirectories: [...workspace.roots.slice(1)],
+      workspace,
+      systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt),
+      ...(effectiveSystemPrompt === undefined
+        ? {}
+        : { clientSystemPrompt: effectiveSystemPrompt }),
+      createdAt: now,
+      updatedAt: now,
+      ...(source.title === undefined ? {} : { title: source.title }),
+      model: source.model,
+      reasoningEffort: source.reasoningEffort,
+      ...(source.contextWindow === undefined ? {} : { contextWindow: source.contextWindow }),
+      ...(source.maxOutputTokens === undefined
+        ? {}
+        : { maxOutputTokens: source.maxOutputTokens }),
+      ...(source.historySummary === undefined
+        ? {}
+        : { historySummary: source.historySummary }),
+      ...(source.contextUsedTokens === undefined
+        ? {}
+        : { contextUsedTokens: source.contextUsedTokens }),
+      ...(source.providerContextTokens === undefined
+        ? {}
+        : { providerContextTokens: source.providerContextTokens }),
+      ...(source.providerContextMessageCount === undefined
+        ? {}
+        : { providerContextMessageCount: source.providerContextMessageCount }),
+      messages: structuredClone(source.messages),
+      archivedMessages: structuredClone(source.archivedMessages),
+      transcript: structuredClone(source.transcript),
+      mcpTools: [],
+      deleted: false,
+    };
+    this.store.save(toStoredSession(session));
     return session;
   }
 
   persistSession(session: AgentSession, host?: AgentHost): void {
+    if (session.deleted === true) return;
     try {
       session.updatedAt = new Date().toISOString();
       this.store.save(toStoredSession(session));
@@ -244,13 +329,17 @@ export class HarnessCore {
       );
     }
     const userText = prompt.text;
-    if (userText.trim().length === 0) {
+    const promptImages = prompt.images ?? [];
+    if (userText.trim().length === 0 && promptImages.length === 0) {
       throw new HarnessError("Prompt is empty.");
     }
     if (signal.aborted) {
       return "cancelled";
     }
-    const compactCommand = /^\/compact(?:\s+([\s\S]*))?$/u.exec(userText.trim());
+    const compactCommand =
+      promptImages.length === 0
+        ? /^\/compact(?:\s+([\s\S]*))?$/u.exec(userText.trim())
+        : null;
     if (compactCommand !== null) {
       return await this.handleManualCompact(
         session,
@@ -265,8 +354,21 @@ export class HarnessCore {
     if (session.title === undefined) {
       session.title = titleFromPrompt(userText);
     }
-    session.transcript.push(transcriptEntry("user", userText));
-    session.messages.push({ role: "user", content: userText });
+    session.transcript.push(transcriptEntry("user", userText, promptImages));
+    session.messages.push({
+      role: "user",
+      content:
+        promptImages.length === 0
+          ? userText
+          : [
+              ...(userText.length > 0 ? [{ type: "text" as const, text: userText }] : []),
+              ...promptImages.map((image) => ({
+                type: "image" as const,
+                data: image.data,
+                mimeType: image.mimeType,
+              })),
+            ],
+    });
 
     let stopReason: StopReason = "end_turn";
     let stepNumber = 0;
@@ -390,13 +492,28 @@ export class HarnessCore {
             cancelledDuringTools = true;
             break;
           }
+          const pendingImages: WireImage[] = [];
           try {
-            const output = await this.runToolCall(session, call, host, signal);
+            const output = await this.runToolCall(session, call, host, signal, pendingImages);
             session.messages.push({
               role: "tool",
               tool_call_id: call.id,
               content: output,
             });
+            if (pendingImages.length > 0) {
+              const parts: WireContentPart[] = [
+                {
+                  type: "text",
+                  text: `Images returned by tool ${call.name} (${pendingImages.length} image(s)):`,
+                },
+                ...pendingImages.map((image) => ({
+                  type: "image" as const,
+                  data: image.data,
+                  mimeType: image.mimeType,
+                })),
+              ];
+              session.messages.push({ role: "user", content: parts });
+            }
           } catch (error) {
             if (signal.aborted || isAbortError(error)) {
               session.messages.push({
@@ -782,7 +899,7 @@ export class HarnessCore {
     for (let index = session.messages.length - 1; index >= 0; index--) {
       const message = session.messages[index]!;
       if (message.role !== "tool") continue;
-      const content = message.content ?? "";
+      const content = wireContentText(message.content);
       const tokens = estimateTokens(content);
       if (protectedTokens < protectTokens) {
         protectedTokens += tokens;
@@ -795,7 +912,7 @@ export class HarnessCore {
     for (const message of candidates) {
       const estimate = this.currentContextTokens(session, tools);
       if (estimate <= threshold) break;
-      const content = message.content ?? "";
+      const content = wireContentText(message.content);
       if (
         content.startsWith("[Earlier tool output omitted") ||
         content.startsWith("[Tool output omitted")
@@ -963,6 +1080,7 @@ export class HarnessCore {
     binding: McpToolBinding,
     host: AgentHost,
     signal: AbortSignal,
+    pendingImages: WireImage[],
   ): Promise<string> {
     await host.emit({
       type: "tool_call",
@@ -979,8 +1097,14 @@ export class HarnessCore {
     });
     try {
       throwIfAborted(signal);
-      const outcome = await binding.call(args, signal);
+      const elicit =
+        host.elicit === undefined
+          ? undefined
+          : (request: Parameters<NonNullable<AgentHost["elicit"]>>[0], elicitSignal: AbortSignal) =>
+              host.elicit!(request, elicitSignal, call.id);
+      const outcome = await binding.call(args, signal, elicit);
       throwIfAborted(signal);
+      if (outcome.images !== undefined) pendingImages.push(...outcome.images);
       await host.emit({
         type: "tool_call_update",
         toolCallId: call.id,
@@ -1017,6 +1141,7 @@ export class HarnessCore {
     call: LlmToolCall,
     host: AgentHost,
     signal: AbortSignal,
+    pendingImages: WireImage[],
   ): Promise<string> {
     const mcpBinding = session.mcpTools.find((binding) => binding.modelName === call.name);
     let args: Record<string, unknown>;
@@ -1044,7 +1169,7 @@ export class HarnessCore {
     }
 
     if (mcpBinding !== undefined) {
-      return await this.runMcpToolCall(call, args, mcpBinding, host, signal);
+      return await this.runMcpToolCall(call, args, mcpBinding, host, signal, pendingImages);
     }
 
     let descriptor: ToolDescriptor;

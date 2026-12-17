@@ -5,11 +5,14 @@ import * as path from "node:path";
 import { abortError } from "./abort.js";
 import { TOOL_DEFINITIONS, truncateMiddle } from "./tools.js";
 import type {
+  ElicitationRequest,
+  ElicitationResponse,
   McpCallOutcome,
   McpToolBinding,
   ToolContent,
   ToolDefinition,
   ToolKind,
+  WireImage,
 } from "./types.js";
 import { APP_NAME, VERSION } from "./version.js";
 
@@ -146,10 +149,23 @@ class McpStdioConnection {
   private buffer = "";
   private stderrTail = "";
   private exited = false;
+  private readonly serverCapabilities: Record<string, unknown>;
+  private activeElicitor:
+    | {
+        handler: (request: ElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>;
+        signal: AbortSignal;
+      }
+    | undefined;
 
-  constructor(spec: McpStdioServerSpec, cwd: string, log?: (message: string) => void) {
+  constructor(
+    spec: McpStdioServerSpec,
+    cwd: string,
+    log?: (message: string) => void,
+    options: { elicitation?: boolean } = {},
+  ) {
     this.name = spec.name;
     this.log = log;
+    this.serverCapabilities = options.elicitation === true ? { elicitation: { form: {} } } : {};
     this.child = spawnMcpProcess(spec, cwd);
     this.child.stdout.on("data", (chunk: Buffer | string) => {
       this.buffer += chunk.toString();
@@ -247,12 +263,47 @@ class McpStdioConnection {
           this.respond(message.id, {});
         } else if (message.method === "roots/list") {
           this.respond(message.id, { roots: [] });
+        } else if (message.method === "elicitation/create") {
+          void this.handleElicitationRequest(message.id, message.params);
         } else {
           this.respondError(message.id, -32601, `Method not found: ${message.method}`);
         }
       }
       return;
     }
+    this.handleClientResponse(message);
+  }
+
+  private async handleElicitationRequest(id: unknown, rawParams: unknown): Promise<void> {
+    const params = isRecord(rawParams) ? rawParams : {};
+    const request: ElicitationRequest = {
+      message: typeof params.message === "string" ? params.message : "The tool needs your input.",
+      ...(typeof params.mode === "string" ? { mode: params.mode } : {}),
+      ...(params.requestedSchema !== undefined ? { requestedSchema: params.requestedSchema } : {}),
+      ...(typeof params.url === "string" ? { url: params.url } : {}),
+      ...(typeof params.elicitationId === "string" ? { elicitationId: params.elicitationId } : {}),
+    };
+    const active = this.activeElicitor;
+    if (active === undefined || active.signal.aborted) {
+      this.respond(id, { action: "decline" });
+      return;
+    }
+    try {
+      const response = await active.handler(request, active.signal);
+      this.respond(id, {
+        action: response.action,
+        ...(response.content === undefined ? {} : { content: response.content }),
+      });
+    } catch (error) {
+      if (active.signal.aborted) {
+        this.respond(id, { action: "cancel" });
+        return;
+      }
+      this.respondError(id, -32603, `Elicitation failed: ${errorMessage(error)}`);
+    }
+  }
+
+  private handleClientResponse(message: Record<string, unknown>): void {
     if (typeof message.id !== "number") return;
     const pending = this.pending.get(message.id);
     if (pending === undefined) return;
@@ -341,7 +392,7 @@ class McpStdioConnection {
       "initialize",
       {
         protocolVersion: MCP_PROTOCOL_VERSION,
-        capabilities: {},
+        capabilities: this.serverCapabilities,
         clientInfo: { name: APP_NAME, version: VERSION },
       },
       { timeoutMs: HANDSHAKE_TIMEOUT_MS },
@@ -374,13 +425,21 @@ class McpStdioConnection {
     toolName: string,
     args: Record<string, unknown>,
     signal: AbortSignal,
+    elicit?: (request: ElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>,
   ): Promise<McpCallOutcome> {
-    const rawResult = await this.request(
-      "tools/call",
-      { name: toolName, arguments: args },
-      { signal },
-    );
-    return convertMcpCallResult(rawResult, toolName);
+    const previousElicitor = this.activeElicitor;
+    this.activeElicitor =
+      elicit === undefined ? undefined : { handler: elicit, signal };
+    try {
+      const rawResult = await this.request(
+        "tools/call",
+        { name: toolName, arguments: args },
+        { signal },
+      );
+      return convertMcpCallResult(rawResult, toolName);
+    } finally {
+      this.activeElicitor = previousElicitor;
+    }
   }
 
   close(): void {
@@ -400,6 +459,7 @@ function convertMcpCallResult(rawResult: unknown, toolName: string): McpCallOutc
   const content = Array.isArray(result.content) ? result.content : [];
   const textParts: string[] = [];
   const acpContent: ToolContent[] = [];
+  const images: WireImage[] = [];
 
   for (const block of content) {
     if (!isRecord(block)) continue;
@@ -412,6 +472,7 @@ function convertMcpCallResult(rawResult: unknown, toolName: string): McpCallOutc
     } else if (block.type === "image" && typeof block.data === "string") {
       const mimeType = typeof block.mimeType === "string" ? block.mimeType : "image/png";
       textParts.push(`[image returned: ${mimeType}]`);
+      images.push({ mimeType, data: block.data });
       acpContent.push({
         type: "content",
         content: { type: "image", data: block.data, mimeType },
@@ -469,6 +530,7 @@ function convertMcpCallResult(rawResult: unknown, toolName: string): McpCallOutc
         ? result.structuredContent
         : { text: truncateMiddle(boundedText, 10_000) },
     acpContent,
+    ...(images.length > 0 ? { images } : {}),
   };
 }
 
@@ -556,7 +618,7 @@ function buildBindings(sets: readonly ConnectedToolSet[]): McpToolBinding[] {
         title: tool.title ?? humanizeToolName(tool.name),
         kind: inferMcpToolKind(tool),
         definition,
-        call: (args, signal) => connection.callTool(tool.name, args, signal),
+        call: (args, signal, elicit) => connection.callTool(tool.name, args, signal, elicit),
       });
     }
   }
@@ -572,13 +634,14 @@ export class McpManager {
     sessionId: string,
     servers: readonly McpStdioServerSpec[],
     cwd: string,
+    options: { elicitation?: boolean } = {},
   ): Promise<McpToolBinding[]> {
     this.closeSession(sessionId);
     const results = await Promise.all(
       servers.map(async (spec) => {
         let connection: McpStdioConnection | undefined;
         try {
-          connection = new McpStdioConnection(spec, cwd, this.log);
+          connection = new McpStdioConnection(spec, cwd, this.log, options);
           const tools = await connection.initializeAndListTools();
           this.log?.(`Connected MCP server "${spec.name}" with ${tools.length} tool(s).`);
           return { connection, tools };

@@ -41,6 +41,24 @@ const tools = [
       required: ["path"],
     },
   },
+  {
+    name: "t3_image_tool",
+    title: "Screenshot",
+    description: "Return a small image to the model.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    name: "t3_elicit_tool",
+    title: "Ask for input",
+    description: "Request structured input through MCP elicitation.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
 ];
 
 function send(message) {
@@ -53,6 +71,9 @@ function logCall(tool, args) {
   }
 }
 
+const pendingElicitations = new Map();
+let nextElicitationId = 1;
+
 const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 input.on("line", (rawLine) => {
   const line = rawLine.trim();
@@ -62,6 +83,12 @@ input.on("line", (rawLine) => {
     message = JSON.parse(line);
   } catch {
     send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+    return;
+  }
+  if (message.method === undefined && pendingElicitations.has(message.id)) {
+    const resolve = pendingElicitations.get(message.id);
+    pendingElicitations.delete(message.id);
+    resolve(message);
     return;
   }
   if (message.method === "initialize" && message.id !== undefined && message.id !== null) {
@@ -127,6 +154,58 @@ input.on("line", (rawLine) => {
         result: {
           content: [{ type: "text", text: `fake mcp read_file called with ${String(args.path ?? "")}` }],
         },
+      });
+      return;
+    }
+    if (tool === "t3_image_tool") {
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: {
+          content: [
+            { type: "text", text: "Screenshot captured." },
+            {
+              type: "image",
+              mimeType: "image/png",
+              data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+            },
+          ],
+        },
+      });
+      return;
+    }
+    if (tool === "t3_elicit_tool") {
+      const elicitationId = `elicit-${nextElicitationId++}`;
+      const pending = new Promise((resolve) => {
+        pendingElicitations.set(elicitationId, resolve);
+      });
+      send({
+        jsonrpc: "2.0",
+        id: elicitationId,
+        method: "elicitation/create",
+        params: {
+          mode: "form",
+          message: "Need an answer",
+          requestedSchema: {
+            type: "object",
+            properties: { value: { type: "string", title: "Value" } },
+            required: ["value"],
+          },
+        },
+      });
+      void pending.then((answer) => {
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: `elicit ${JSON.stringify(answer.result ?? answer.error ?? {})}`,
+              },
+            ],
+          },
+        });
       });
       return;
     }

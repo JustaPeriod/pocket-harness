@@ -1,4 +1,4 @@
-import type { HarnessConfig, ReasoningEffort } from "./config.js";
+import type { ApiStyle, HarnessConfig, ReasoningEffort } from "./config.js";
 import { REASONING_EFFORTS, parseModelReasoningEffort } from "./config.js";
 
 export interface CatalogModel {
@@ -12,12 +12,13 @@ export interface CatalogModel {
 const MAX_ADVERTISED_MODELS = 256;
 const CATALOG_TIMEOUT_MS = 15_000;
 
-function supportsChatCompletions(record: Record<string, unknown>): boolean {
+function supportsApi(record: Record<string, unknown>, apiStyle: ApiStyle): boolean {
   const endpoints = record.supported_endpoints;
   if (!Array.isArray(endpoints) || endpoints.length === 0) return true;
+  const wanted = apiStyle === "responses" ? "responses" : "chat/completions";
   return endpoints.some((entry) => {
     if (typeof entry !== "string") return false;
-    return entry.replace(/^\//u, "").trim().toLowerCase() === "chat/completions";
+    return entry.replace(/^\//u, "").trim().toLowerCase() === wanted;
   });
 }
 
@@ -92,7 +93,7 @@ function parseSupportedEfforts(record: Record<string, unknown>): ReasoningEffort
   return undefined;
 }
 
-function parseModel(entry: unknown): CatalogModel | undefined {
+function parseModel(entry: unknown, apiStyle: ApiStyle = "chat"): CatalogModel | undefined {
   if (typeof entry === "string" && entry.trim().length > 0) {
     return { id: entry.trim(), name: entry.trim() };
   }
@@ -104,7 +105,7 @@ function parseModel(entry: unknown): CatalogModel | undefined {
       : typeof record.model === "string" && record.model.trim().length > 0
         ? record.model.trim()
         : undefined;
-  if (id === undefined || !supportsChatCompletions(record)) return undefined;
+  if (id === undefined || !supportsApi(record, apiStyle)) return undefined;
   const name =
     typeof record.name === "string" && record.name.trim().length > 0 ? record.name.trim() : id;
   const rawContext =
@@ -210,7 +211,7 @@ export class ModelCatalog implements CatalogLookup {
     const models: CatalogModel[] = [];
     const seen = new Set<string>();
     for (const entry of collectEntries(payload)) {
-      const model = parseModel(entry);
+      const model = parseModel(entry, this.config.apiStyle ?? "chat");
       if (model === undefined || seen.has(model.id)) continue;
       seen.add(model.id);
       models.push(model);

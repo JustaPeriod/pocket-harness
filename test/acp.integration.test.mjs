@@ -43,10 +43,42 @@ function finishStream(response) {
   response.end("data: [DONE]\n\n");
 }
 
+function messageText(message) {
+  if (typeof message.content === "string") return message.content;
+  if (Array.isArray(message.content)) {
+    return message.content
+      .filter((part) => part !== null && typeof part === "object" && part.type === "text")
+      .map((part) => part.text)
+      .join("\n");
+  }
+  return "";
+}
+
+function isSyntheticImageMessage(message) {
+  return (
+    message.role === "user" &&
+    Array.isArray(message.content) &&
+    message.content.some(
+      (part) =>
+        part !== null &&
+        typeof part === "object" &&
+        (part.type === "image" || part.type === "image_url"),
+    ) &&
+    message.content.some(
+      (part) =>
+        part !== null &&
+        typeof part === "object" &&
+        part.type === "text" &&
+        typeof part.text === "string" &&
+        part.text.startsWith("Images returned by tool "),
+    )
+  );
+}
+
 function lastUserText(body) {
   for (let index = body.messages.length - 1; index >= 0; index--) {
     const message = body.messages[index];
-    if (message.role === "user") return message.content;
+    if (message.role === "user" && !isSyntheticImageMessage(message)) return messageText(message);
   }
   return "";
 }
@@ -54,7 +86,7 @@ function lastUserText(body) {
 function hasToolResultAfterLastUser(body) {
   for (let index = body.messages.length - 1; index >= 0; index--) {
     const message = body.messages[index];
-    if (message.role === "user") return false;
+    if (message.role === "user" && !isSyntheticImageMessage(message)) return false;
     if (message.role === "tool") return true;
   }
   return false;
@@ -227,6 +259,85 @@ async function startFakeModel() {
       return;
     }
 
+    if (userText === "Use image tool") {
+      if (!hasToolResultAfterLastUser(body)) {
+        response.write(
+          sse({
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call_image_tool",
+                      type: "function",
+                      function: { name: "t3_image_tool", arguments: "{}" },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+        response.write(
+          sse({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }),
+        );
+        finishStream(response);
+        return;
+      }
+      response.write(
+        sse({ choices: [{ index: 0, delta: { content: "Saw image." } }] }),
+      );
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+      finishStream(response);
+      return;
+    }
+
+    if (userText === "Use elicit tool") {
+      if (!hasToolResultAfterLastUser(body)) {
+        response.write(
+          sse({
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call_elicit_tool",
+                      type: "function",
+                      function: { name: "t3_elicit_tool", arguments: "{}" },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+        response.write(
+          sse({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }),
+        );
+        finishStream(response);
+        return;
+      }
+      response.write(
+        sse({ choices: [{ index: 0, delta: { content: "Elaborated." } }] }),
+      );
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+      finishStream(response);
+      return;
+    }
+
+    if (userText === "Describe image") {
+      response.write(
+        sse({ choices: [{ index: 0, delta: { content: "Image described." } }] }),
+      );
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+      finishStream(response);
+      return;
+    }
+
     if (userText === "Continue after load") {
       response.write(
         sse({
@@ -288,6 +399,7 @@ class AcpClient {
     this.permissionHandler = (request) => ({
       outcome: { outcome: "selected", optionId: "allow-once" },
     });
+    this.elicitationHandler = () => ({ action: "accept", content: { value: "chosen" } });
     this.child.stderr.on("data", (chunk) => {
       this.stderr += chunk.toString();
     });
@@ -340,6 +452,12 @@ class AcpClient {
           jsonrpc: "2.0",
           id: message.id,
           result: this.permissionHandler({ method: message.method, params: message.params }),
+        });
+      } else if (message.method === "elicitation/create") {
+        this.write({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: this.elicitationHandler({ method: message.method, params: message.params }),
         });
       } else {
         this.write({
@@ -420,6 +538,7 @@ function t3InitializeParams() {
     clientCapabilities: {
       fs: { readTextFile: true, writeTextFile: false },
       terminal: true,
+      elicitation: { form: {} },
       session: { notices: {}, compaction: {} },
     },
     clientInfo: { name: "t3-code", version: "0.0.0" },
@@ -876,5 +995,272 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
     await model.close();
     fs.rmSync(workspace, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+function assistantTextSince(client, startIndex) {
+  return client.notifications
+    .slice(startIndex)
+    .filter(
+      (message) =>
+        message.method === "session/update" &&
+        message.params.update.sessionUpdate === "agent_message_chunk" &&
+        message.params.update.content.type === "text",
+    )
+    .map((message) => message.params.update.content.text)
+    .join("");
+}
+
+test("ACP supports vision, system prompts, extra roots, elicitation, and session lifecycle", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cap-"));
+  const extraDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-extra-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cap-data-"));
+  const mcpLogPath = path.join(dataDir, "mcp-calls.jsonl");
+  const model = await startFakeModel();
+  const env = serverEnvironment(model.baseUrl, dataDir);
+  const mcpServers = fakeMcpServers(mcpLogPath);
+  const canonicalExtra = fs.realpathSync.native(extraDir);
+  const canonicalWorkspace = fs.realpathSync.native(workspace);
+  let client;
+  try {
+    client = new AcpClient(env);
+    const initialized = await client.request("initialize", t3InitializeParams());
+    assert.equal(initialized.agentCapabilities.promptCapabilities.image, true);
+    const sessionCaps = initialized.agentCapabilities.sessionCapabilities;
+    for (const key of [
+      "list",
+      "delete",
+      "resume",
+      "close",
+      "title",
+      "fork",
+      "additionalDirectories",
+      "systemPrompt",
+    ]) {
+      assert.ok(sessionCaps[key], `expected sessionCapabilities.${key}`);
+    }
+    assert.ok(sessionCaps.systemPrompt.mode.override);
+
+    const newSession = await client.request("session/new", {
+      cwd: workspace,
+      additionalDirectories: [extraDir],
+      systemPrompt: {
+        mode: "append",
+        content: [{ type: "text", text: "Client appended instructions." }],
+      },
+      mcpServers,
+    });
+    const sessionId = newSession.sessionId;
+
+    const imageStart = client.notifications.length;
+    const imageResult = await client.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: "Use image tool" }],
+    });
+    assert.equal(imageResult.stopReason, "end_turn");
+    assert.equal(assistantTextSince(client, imageStart), "Saw image.");
+    const completedImageTool = client.notifications
+      .slice(imageStart)
+      .find(
+        (message) =>
+          message.method === "session/update" &&
+          message.params.update.sessionUpdate === "tool_call_update" &&
+          message.params.update.toolCallId === "call_image_tool" &&
+          message.params.update.status === "completed",
+      );
+    assert.ok(completedImageTool);
+    assert.equal(
+      completedImageTool.params.update.content.some(
+        (content) => content.type === "content" && content.content.type === "image",
+      ),
+      true,
+    );
+    const imageCall = model.calls
+      .filter((call) => lastUserText(call) === "Use image tool")
+      .at(-1);
+    assert.ok(imageCall);
+    const imageSystem = imageCall.messages[0].content;
+    assert.match(imageSystem, /Client appended instructions\./);
+    assert.ok(imageSystem.includes(canonicalWorkspace));
+    assert.ok(imageSystem.includes(canonicalExtra));
+    const toolResultIndex = imageCall.messages.findIndex(
+      (message) => message.role === "tool" && message.tool_call_id === "call_image_tool",
+    );
+    assert.ok(toolResultIndex >= 0);
+    const syntheticImageMessage = imageCall.messages[toolResultIndex + 1];
+    assert.equal(syntheticImageMessage.role, "user");
+    assert.equal(Array.isArray(syntheticImageMessage.content), true);
+    assert.equal(
+      syntheticImageMessage.content.some(
+        (part) =>
+          part.type === "image_url" &&
+          part.image_url?.url ===
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+      ),
+      true,
+    );
+
+    const describeStart = client.notifications.length;
+    const describeResult = await client.request("session/prompt", {
+      sessionId,
+      prompt: [
+        { type: "text", text: "Describe image" },
+        { type: "image", mimeType: "image/png", data: "AAAA" },
+      ],
+    });
+    assert.equal(describeResult.stopReason, "end_turn");
+    assert.equal(assistantTextSince(client, describeStart), "Image described.");
+    const describeCall = model.calls
+      .filter((call) => lastUserText(call) === "Describe image")
+      .at(-1);
+    const describeUser = describeCall.messages
+      .filter((message) => message.role === "user")
+      .at(-1);
+    assert.deepEqual(describeUser.content, [
+      { type: "text", text: "Describe image" },
+      { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+    ]);
+
+    let elicitationRequest;
+    client.elicitationHandler = (request) => {
+      elicitationRequest = request;
+      return { action: "accept", content: { value: "chosen" } };
+    };
+    const elicitStart = client.notifications.length;
+    const elicitResult = await client.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: "Use elicit tool" }],
+    });
+    assert.equal(elicitResult.stopReason, "end_turn");
+    assert.equal(assistantTextSince(client, elicitStart), "Elaborated.");
+    assert.ok(elicitationRequest);
+    assert.equal(elicitationRequest.method, "elicitation/create");
+    assert.equal(elicitationRequest.params.sessionId, sessionId);
+    assert.equal(elicitationRequest.params.mode, "form");
+    assert.equal(elicitationRequest.params.message, "Need an answer");
+    assert.equal(elicitationRequest.params.toolCallId, "call_elicit_tool");
+    assert.equal(elicitationRequest.params.requestedSchema.properties.value.type, "string");
+    const elicitCall = model.calls
+      .filter((call) => lastUserText(call) === "Use elicit tool")
+      .at(-1);
+    const elicitToolResult = elicitCall.messages
+      .filter((message) => message.role === "tool")
+      .at(-1);
+    assert.match(elicitToolResult.content, /accept/);
+    assert.match(elicitToolResult.content, /chosen/);
+
+    const listed = await client.request("session/list", { cwd: workspace });
+    const listedSession = listed.sessions.find((session) => session.sessionId === sessionId);
+    assert.ok(listedSession);
+    assert.equal(listedSession.title, "Use image tool");
+    assert.deepEqual(listedSession.additionalDirectories, [canonicalExtra]);
+
+    const renamed = await client.request("session/set_title", {
+      sessionId,
+      title: "Renamed session",
+    });
+    assert.deepEqual(renamed, { title: "Renamed session" });
+    const listedAgain = await client.request("session/list", { cwd: workspace });
+    assert.equal(
+      listedAgain.sessions.find((session) => session.sessionId === sessionId).title,
+      "Renamed session",
+    );
+
+    const resumeStart = client.notifications.length;
+    const resumed = await client.request("session/resume", {
+      sessionId,
+      cwd: workspace,
+      additionalDirectories: [extraDir],
+      systemPrompt: {
+        mode: "override",
+        content: [{ type: "text", text: "Override instructions only." }],
+      },
+      mcpServers,
+    });
+    assert.ok(resumed.configOptions.find((option) => option.id === "model"));
+    assert.equal(
+      client.notifications
+        .slice(resumeStart)
+        .some((message) => message.params.update.sessionUpdate === "user_message_chunk"),
+      false,
+    );
+    const resumedPrompt = await client.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: "Resume prompt" }],
+    });
+    assert.equal(resumedPrompt.stopReason, "end_turn");
+    const resumeCall = model.calls
+      .filter((call) => lastUserText(call) === "Resume prompt")
+      .at(-1);
+    const resumeSystem = resumeCall.messages[0].content;
+    assert.equal(resumeSystem.startsWith("Override instructions only."), true);
+    assert.equal(resumeSystem.includes("You are Pocket Harness"), false);
+    assert.ok(resumeSystem.includes(canonicalExtra));
+    assert.ok(
+      resumeCall.messages.some(
+        (message) => message.role === "user" && messageText(message) === "Use image tool",
+      ),
+    );
+
+    const forked = await client.request("session/fork", {
+      sessionId,
+      cwd: workspace,
+      additionalDirectories: [extraDir],
+      mcpServers,
+    });
+    assert.notEqual(forked.sessionId, sessionId);
+    assert.match(forked.sessionId, /^ph_[a-z0-9]+$/u);
+    assert.ok(forked.configOptions.find((option) => option.id === "model"));
+    const forkPrompt = await client.request("session/prompt", {
+      sessionId: forked.sessionId,
+      prompt: [{ type: "text", text: "Fork prompt" }],
+    });
+    assert.equal(forkPrompt.stopReason, "end_turn");
+    const forkCall = model.calls
+      .filter((call) => lastUserText(call) === "Fork prompt")
+      .at(-1);
+    assert.ok(
+      forkCall.messages.some(
+        (message) => message.role === "assistant" && message.content === "Image described.",
+      ),
+    );
+
+    assert.deepEqual(await client.request("session/close", { sessionId }), {});
+    assert.deepEqual(await client.request("session/close", { sessionId }), {});
+
+    const loadStart = client.notifications.length;
+    const loaded = await client.request("session/load", {
+      sessionId,
+      cwd: workspace,
+      additionalDirectories: [extraDir],
+      systemPrompt: {
+        mode: "override",
+        content: [{ type: "text", text: "Override instructions only." }],
+      },
+      mcpServers,
+    });
+    assert.ok(loaded.configOptions.find((option) => option.id === "reasoning_effort"));
+    const replay = client.notifications.slice(loadStart);
+    assert.ok(
+      replay.some(
+        (message) =>
+          message.method === "session/update" &&
+          message.params.update.sessionUpdate === "user_message_chunk" &&
+          message.params.update.content.type === "image" &&
+          message.params.update.content.data === "AAAA",
+      ),
+    );
+
+    assert.deepEqual(await client.request("session/delete", { sessionId: forked.sessionId }), {});
+    const finalList = await client.request("session/list", { cwd: workspace });
+    assert.equal(finalList.sessions.some((session) => session.sessionId === forked.sessionId), false);
+    assert.equal(finalList.sessions.some((session) => session.sessionId === sessionId), true);
+    assert.deepEqual(client.parseErrors, []);
+  } finally {
+    await client?.close();
+    await model.close();
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(extraDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

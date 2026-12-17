@@ -10,11 +10,27 @@ export interface WireToolCall {
   };
 }
 
+export interface WireImage {
+  mimeType: string;
+  data: string;
+}
+
+export type WireContentPart =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string };
+
+export type WireContent = string | WireContentPart[] | null;
+
 export interface WireMessage {
   role: "system" | "user" | "assistant" | "tool";
-  content: string | null;
+  content: WireContent;
   tool_calls?: WireToolCall[];
   tool_call_id?: string;
+}
+
+export interface ClientSystemPrompt {
+  mode: "append" | "override";
+  text: string;
 }
 
 export type ToolKind = "read" | "edit" | "execute" | "search" | "other";
@@ -102,9 +118,29 @@ export interface PermissionRequest {
 
 export type PermissionOutcome = "allow" | "deny" | "cancelled";
 
+export interface ElicitationRequest {
+  mode?: string;
+  message: string;
+  requestedSchema?: unknown;
+  url?: string;
+  elicitationId?: string;
+}
+
+export type ElicitationAction = "accept" | "decline" | "cancel";
+
+export interface ElicitationResponse {
+  action: ElicitationAction;
+  content?: Record<string, unknown>;
+}
+
 export interface AgentHost {
   emit(event: AgentEvent): void | Promise<void>;
   requestPermission(request: PermissionRequest, signal: AbortSignal): Promise<PermissionOutcome>;
+  elicit?(
+    request: ElicitationRequest,
+    signal: AbortSignal,
+    toolCallId?: string,
+  ): Promise<ElicitationResponse>;
   debug?(message: string): void;
 }
 
@@ -112,6 +148,7 @@ export type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refu
 
 export interface PromptContent {
   text: string;
+  images?: WireImage[];
 }
 
 export interface ToolDefinition {
@@ -128,6 +165,7 @@ export interface McpCallOutcome {
   isError: boolean;
   rawOutput?: unknown;
   acpContent?: ToolContent[];
+  images?: WireImage[];
 }
 
 export interface McpToolBinding {
@@ -137,5 +175,9 @@ export interface McpToolBinding {
   title: string;
   kind: ToolKind;
   definition: ToolDefinition;
-  call(args: Record<string, unknown>, signal: AbortSignal): Promise<McpCallOutcome>;
+  call(
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+    elicit?: (request: ElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>,
+  ): Promise<McpCallOutcome>;
 }

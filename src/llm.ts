@@ -2,17 +2,34 @@ import * as NodeCrypto from "node:crypto";
 
 import { abortError, isAbortError } from "./abort.js";
 import type { HarnessConfig } from "./config.js";
-import type { ToolDefinition, WireMessage, WireToolCall } from "./types.js";
+import type {
+  ToolDefinition,
+  WireContentPart,
+  WireMessage,
+  WireToolCall,
+} from "./types.js";
 
 export class LlmError extends Error {
   override readonly name = "LlmError";
   readonly status: number | undefined;
   readonly code: string | undefined;
+  readonly retryAfterMs: number | undefined;
+  readonly retryable: boolean;
 
-  constructor(message: string, options: { status?: number; code?: string } = {}) {
+  constructor(
+    message: string,
+    options: {
+      status?: number;
+      code?: string;
+      retryAfterMs?: number;
+      retryable?: boolean;
+    } = {},
+  ) {
     super(message);
     this.status = options.status;
     this.code = options.code;
+    this.retryAfterMs = options.retryAfterMs;
+    this.retryable = options.retryable === true;
   }
 }
 
@@ -136,6 +153,10 @@ function errorMessage(error: unknown): string {
   return String(error);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function normalizeTextContent(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -217,9 +238,10 @@ async function applyToolCallDeltas(
     const raw = rawToolCalls[position];
     if (raw === null || typeof raw !== "object") continue;
     const record = raw as Record<string, unknown>;
-    const index = typeof record.index === "number" && Number.isInteger(record.index)
-      ? record.index
-      : position;
+    const index =
+      typeof record.index === "number" && Number.isInteger(record.index)
+        ? record.index
+        : position;
     let entry = accumulator.calls.get(index);
     if (entry === undefined) {
       entry = { id: "", name: "", arguments: "" };
@@ -241,7 +263,7 @@ async function applyToolCallDeltas(
   }
 }
 
-async function processStreamPayload(
+async function processChatStreamPayload(
   payload: unknown,
   accumulator: StreamAccumulator,
   onDelta: (delta: LlmDelta) => void | Promise<void>,
@@ -344,103 +366,156 @@ function parseJsonPayload(text: string): unknown {
   }
 }
 
-export async function streamChatCompletion(
-  config: HarnessConfig,
-  messages: WireMessage[],
-  tools: ToolDefinition[],
-  signal: AbortSignal,
-  onDelta: (delta: LlmDelta) => void | Promise<void>,
-): Promise<LlmResult> {
-  const endpoint = `${config.baseUrl.replace(/\/+$/u, "")}/chat/completions`;
-  const body: Record<string, unknown> = {
-    model: config.model,
-    messages,
-    tools,
-    tool_choice: "auto",
-    stream: true,
-  };
-  if (config.reasoningEffort !== undefined && config.reasoningEffort !== "off") {
-    body.reasoning_effort = config.reasoningEffort;
-  }
-  if (config.maxTokens !== undefined) body.max_tokens = config.maxTokens;
-  if (config.temperature !== undefined) body.temperature = config.temperature;
+function parseRetryAfter(value: string | null): number | undefined {
+  if (value === null) return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return undefined;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1000);
+  const date = Date.parse(trimmed);
+  if (Number.isFinite(date)) return Math.max(0, date - Date.now());
+  return undefined;
+}
 
+function isRetryableError(error: unknown): boolean {
+  if (!(error instanceof LlmError)) return false;
+  if (error.retryable) return true;
+  if (error.status === undefined) return false;
+  return (
+    error.status === 408 ||
+    error.status === 409 ||
+    error.status === 425 ||
+    error.status === 429 ||
+    error.status >= 500
+  );
+}
+
+function delay(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(abortError());
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function modelHeaders(config: HarnessConfig): Record<string, string> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Accept: "text/event-stream, application/json",
   };
-  if (config.apiKey.length > 0) {
-    headers.Authorization = `Bearer ${config.apiKey}`;
-  }
+  if (config.apiKey.length > 0) headers.Authorization = `Bearer ${config.apiKey}`;
+  return headers;
+}
 
-  const timeoutSignal = AbortSignal.timeout(config.requestTimeoutMs);
+async function openModelResponse(
+  config: HarnessConfig,
+  path: string,
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+  timeoutSignal: AbortSignal,
+): Promise<Response> {
   const requestSignal = AbortSignal.any([signal, timeoutSignal]);
-  const accumulator: StreamAccumulator = { content: "", calls: new Map(), finishReason: null };
-
+  const url = `${config.baseUrl.replace(/\/+$/u, "")}${path}`;
+  let response: Response;
   try {
-    const response = await fetch(endpoint, {
+    response = await fetch(url, {
       method: "POST",
-      headers,
+      headers: modelHeaders(config),
       body: JSON.stringify(body),
       signal: requestSignal,
     });
+  } catch (error) {
+    if (signal.aborted) throw abortError();
+    if (timeoutSignal.aborted) {
+      throw new LlmError(`Model request timed out after ${config.requestTimeoutMs} ms.`, {
+        retryable: true,
+      });
+    }
+    if (isAbortError(error)) throw abortError();
+    throw new LlmError(`Model request failed: ${errorMessage(error)}`, { retryable: true });
+  }
 
-    if (!response.ok) {
-      const text = (await response.text()).slice(0, 4000);
-      let code: string | undefined;
-      try {
-        const parsed: unknown = JSON.parse(text);
-        if (parsed !== null && typeof parsed === "object") {
-          const errorRecord = (parsed as Record<string, unknown>).error;
-          if (errorRecord !== null && typeof errorRecord === "object") {
-            const record = errorRecord as Record<string, unknown>;
-            if (typeof record.code === "string") code = record.code;
-            else if (typeof record.type === "string") code = record.type;
-          }
+  if (!response.ok) {
+    const text = (await response.text()).slice(0, 4000);
+    let code: string | undefined;
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (isRecord(parsed)) {
+        const errorRecord = parsed.error;
+        if (isRecord(errorRecord)) {
+          if (typeof errorRecord.code === "string") code = errorRecord.code;
+          else if (typeof errorRecord.type === "string") code = errorRecord.type;
         }
-      } catch {
-        // The error body was not JSON.
       }
-      throw new LlmError(
-        `Model request failed with HTTP ${response.status}${text.trim().length > 0 ? `: ${text.trim()}` : ""}`,
-        { status: response.status, ...(code === undefined ? {} : { code }) },
-      );
+    } catch {
+      // The error body was not JSON.
     }
+    const retryAfterMs = parseRetryAfter(response.headers.get("retry-after"));
+    throw new LlmError(
+      `Model request failed with HTTP ${response.status}${text.trim().length > 0 ? `: ${text.trim()}` : ""}`,
+      {
+        status: response.status,
+        ...(code === undefined ? {} : { code }),
+        ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+      },
+    );
+  }
+  return response;
+}
 
-    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-    if (!contentType.includes("text/event-stream")) {
-      const text = await response.text();
-      const payload = parseJsonPayload(text);
-      await processStreamPayload(payload, accumulator, onDelta);
-      return finalizeResult(accumulator);
+async function readSse(
+  response: Response,
+  signal: AbortSignal,
+  timeoutSignal: AbortSignal,
+  config: HarnessConfig,
+  onData: (data: string) => Promise<boolean | void>,
+): Promise<void> {
+  if (response.body === null) throw new LlmError("Model response had an empty body.");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let eventData: string[] = [];
+  let done = false;
+
+  const flush = async (): Promise<void> => {
+    if (eventData.length === 0) return;
+    const data = eventData.join("\n");
+    eventData = [];
+    if (data.trim().length === 0) return;
+    if (data.trim() === "[DONE]") {
+      done = true;
+      return;
     }
+    const stop = await onData(data);
+    if (stop === true) done = true;
+  };
 
-    if (response.body === null) {
-      throw new LlmError("Model response had an empty body.");
+  const handleLine = async (rawLine: string): Promise<void> => {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line.length === 0) {
+      await flush();
+      return;
     }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let done = false;
+    if (line.startsWith(":")) return;
+    if (line.startsWith("data:")) {
+      eventData.push(line.slice(5).trimStart());
+      return;
+    }
+    // Named events and other SSE fields are carried in the JSON payload itself.
+  };
 
-    const handleLine = async (rawLine: string): Promise<void> => {
-      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-      if (!line.startsWith("data:")) return;
-      const data = line.slice(5).trimStart();
-      if (data.length === 0) return;
-      if (data === "[DONE]") {
-        done = true;
-        return;
-      }
-      let payload: unknown;
-      try {
-        payload = JSON.parse(data);
-      } catch (error) {
-        throw new LlmError(`Model stream sent invalid JSON: ${errorMessage(error)}`);
-      }
-      await processStreamPayload(payload, accumulator, onDelta);
-    };
-
+  try {
     while (!done) {
       const { value, done: streamDone } = await reader.read();
       if (streamDone) break;
@@ -454,11 +529,10 @@ export async function streamChatCompletion(
       }
     }
     buffer += decoder.decode();
-    if (!done && buffer.trim().length > 0) {
-      for (const line of buffer.split(/\r?\n/)) {
-        if (line.trim().length > 0) await handleLine(line);
-      }
+    if (!done && buffer.length > 0) {
+      for (const line of buffer.split(/\r?\n/u)) await handleLine(line);
     }
+    if (!done) await flush();
     if (done) {
       try {
         await reader.cancel();
@@ -466,15 +540,528 @@ export async function streamChatCompletion(
         // The stream may already be closed.
       }
     }
-    return finalizeResult(accumulator);
   } catch (error) {
     if (signal.aborted) throw abortError();
     if (timeoutSignal.aborted) {
-      throw new LlmError(`Model request timed out after ${config.requestTimeoutMs} ms.`);
+      throw new LlmError(`Model request timed out after ${config.requestTimeoutMs} ms.`, {
+        retryable: true,
+      });
     }
     if (error instanceof LlmError) throw error;
     if (isAbortError(error)) throw abortError();
-    throw new LlmError(`Model request failed: ${errorMessage(error)}`);
+    throw new LlmError(`Model request failed: ${errorMessage(error)}`, { retryable: true });
+  }
+}
+
+function chatContentForModel(content: WireMessage["content"]): unknown {
+  if (typeof content !== "string") {
+    if (!Array.isArray(content)) return null;
+    return content.map((part) => chatContentPart(part));
+  }
+  return content;
+}
+
+function chatContentPart(part: WireContentPart): Record<string, unknown> {
+  if (part.type === "image") {
+    return {
+      type: "image_url",
+      image_url: { url: `data:${part.mimeType};base64,${part.data}` },
+    };
+  }
+  return { type: "text", text: part.text };
+}
+
+function buildChatBody(
+  config: HarnessConfig,
+  messages: WireMessage[],
+  tools: ToolDefinition[],
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    model: config.model,
+    messages: messages.map((message) => ({
+      ...message,
+      ...(Array.isArray(message.content)
+        ? { content: chatContentForModel(message.content) }
+        : {}),
+    })),
+    tools,
+    tool_choice: "auto",
+    stream: true,
+  };
+  if (config.reasoningEffort !== undefined && config.reasoningEffort !== "off") {
+    body.reasoning_effort = config.reasoningEffort;
+  }
+  if (config.maxTokens !== undefined) body.max_tokens = config.maxTokens;
+  if (config.temperature !== undefined) body.temperature = config.temperature;
+  return body;
+}
+
+async function runChatOnce(
+  config: HarnessConfig,
+  messages: WireMessage[],
+  tools: ToolDefinition[],
+  signal: AbortSignal,
+  onDelta: (delta: LlmDelta) => void | Promise<void>,
+): Promise<LlmResult> {
+  const timeoutSignal = AbortSignal.timeout(config.requestTimeoutMs);
+  const response = await openModelResponse(
+    config,
+    "/chat/completions",
+    buildChatBody(config, messages, tools),
+    signal,
+    timeoutSignal,
+  );
+  const accumulator: StreamAccumulator = { content: "", calls: new Map(), finishReason: null };
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+  if (!contentType.includes("text/event-stream")) {
+    try {
+      const text = await response.text();
+      const payload = parseJsonPayload(text);
+      await processChatStreamPayload(payload, accumulator, onDelta);
+      return finalizeResult(accumulator);
+    } catch (error) {
+      if (signal.aborted) throw abortError();
+      if (timeoutSignal.aborted) {
+        throw new LlmError(`Model request timed out after ${config.requestTimeoutMs} ms.`, {
+          retryable: true,
+        });
+      }
+      throw error;
+    }
+  }
+  await readSse(response, signal, timeoutSignal, config, async (data) => {
+    let payload: unknown;
+    try {
+      payload = JSON.parse(data);
+    } catch (error) {
+      throw new LlmError(`Model stream sent invalid JSON: ${errorMessage(error)}`);
+    }
+    await processChatStreamPayload(payload, accumulator, onDelta);
+  });
+  return finalizeResult(accumulator);
+}
+
+function responsesInputContent(content: WireMessage["content"]): unknown {
+  if (content === null) return "";
+  if (typeof content === "string") return content;
+  return content.map((part) =>
+    part.type === "image"
+      ? {
+          type: "input_image",
+          image_url: `data:${part.mimeType};base64,${part.data}`,
+        }
+      : { type: "input_text", text: part.text },
+  );
+}
+
+function buildResponsesBody(
+  config: HarnessConfig,
+  messages: WireMessage[],
+  tools: ToolDefinition[],
+): Record<string, unknown> {
+  const systemTexts: string[] = [];
+  const input: Array<Record<string, unknown>> = [];
+  for (const message of messages) {
+    if (message.role === "system") {
+      const text = typeof message.content === "string"
+        ? message.content
+        : responsesInputContent(message.content);
+      if (typeof text === "string" && text.length > 0) systemTexts.push(text);
+      continue;
+    }
+    if (message.role === "user") {
+      input.push({ role: "user", content: responsesInputContent(message.content) });
+      continue;
+    }
+    if (message.role === "assistant") {
+      const text =
+        typeof message.content === "string"
+          ? message.content
+          : message.content === null
+            ? ""
+            : message.content
+                .filter((part): part is Extract<WireContentPart, { type: "text" }> => part.type === "text")
+                .map((part) => part.text)
+                .join("\n");
+      if (text.length > 0) input.push({ role: "assistant", content: text });
+      for (const call of message.tool_calls ?? []) {
+        input.push({
+          type: "function_call",
+          call_id: call.id,
+          name: call.function.name,
+          arguments: call.function.arguments,
+        });
+      }
+      continue;
+    }
+    if (message.role === "tool") {
+      const output =
+        typeof message.content === "string"
+          ? message.content
+          : message.content === null
+            ? ""
+            : message.content
+                .filter((part): part is Extract<WireContentPart, { type: "text" }> => part.type === "text")
+                .map((part) => part.text)
+                .join("\n");
+      input.push({
+        type: "function_call_output",
+        call_id: message.tool_call_id ?? "",
+        output,
+      });
+    }
+  }
+
+  const body: Record<string, unknown> = {
+    model: config.model,
+    input,
+    stream: true,
+    store: false,
+  };
+  if (systemTexts.length > 0) body.instructions = systemTexts.join("\n\n");
+  if (tools.length > 0) {
+    body.tools = tools.map((tool) => ({
+      type: "function",
+      name: tool.function.name,
+      description: tool.function.description,
+      parameters: tool.function.parameters,
+      strict: false,
+    }));
+    body.tool_choice = "auto";
+  }
+  if (config.reasoningEffort !== undefined && config.reasoningEffort !== "off") {
+    body.reasoning = { effort: config.reasoningEffort, summary: "auto" };
+  }
+  if (config.maxTokens !== undefined) body.max_output_tokens = config.maxTokens;
+  if (config.temperature !== undefined) body.temperature = config.temperature;
+  return body;
+}
+
+function responseOutputText(item: Record<string, unknown>): string {
+  if (!Array.isArray(item.content)) return "";
+  const parts: string[] = [];
+  for (const part of item.content) {
+    if (!isRecord(part)) continue;
+    if ((part.type === "output_text" || part.type === "text") && typeof part.text === "string") {
+      parts.push(part.text);
+    }
+  }
+  return parts.join("");
+}
+
+function responseOutputSummary(item: Record<string, unknown>): string {
+  if (!Array.isArray(item.summary)) return "";
+  const parts: string[] = [];
+  for (const part of item.summary) {
+    if (isRecord(part) && typeof part.text === "string") parts.push(part.text);
+  }
+  return parts.join("");
+}
+
+function applyCompletedResponsesOutput(
+  response: Record<string, unknown>,
+  accumulator: StreamAccumulator,
+  onDelta: (delta: LlmDelta) => void | Promise<void>,
+  options: { emitFinalText: boolean; emitFinalThought: boolean } = {
+    emitFinalText: false,
+    emitFinalThought: false,
+  },
+): Promise<void> {
+  return (async () => {
+    if (isRecord(response.usage)) {
+      const usage = parseUsage(response.usage);
+      if (usage !== undefined) accumulator.usage = usage;
+    }
+    if (isRecord(response.error) && typeof response.error.message === "string") {
+      throw new LlmError(`Model response error: ${response.error.message}`, {
+        ...(typeof response.error.code === "string" ? { code: response.error.code } : {}),
+      });
+    }
+    const output = Array.isArray(response.output) ? response.output : [];
+    const messages: string[] = [];
+    const calls: PartialToolCall[] = [];
+    const orderedDeltas: LlmDelta[] = [];
+    for (const rawItem of output) {
+      if (!isRecord(rawItem)) continue;
+      if (rawItem.type === "message") {
+        const text = responseOutputText(rawItem);
+        if (text.length > 0) {
+          messages.push(text);
+          orderedDeltas.push({ type: "text", text });
+        }
+      } else if (rawItem.type === "function_call") {
+        const id =
+          typeof rawItem.call_id === "string" && rawItem.call_id.length > 0
+            ? rawItem.call_id
+            : typeof rawItem.id === "string"
+              ? rawItem.id
+              : "";
+        const name = typeof rawItem.name === "string" ? rawItem.name : "";
+        const args =
+          typeof rawItem.arguments === "string"
+            ? rawItem.arguments
+            : rawItem.arguments === undefined
+              ? ""
+              : JSON.stringify(rawItem.arguments);
+        calls.push({ id, name, arguments: args });
+      } else if (rawItem.type === "reasoning") {
+        const summary = responseOutputSummary(rawItem);
+        if (summary.length > 0) orderedDeltas.push({ type: "thought", text: summary });
+      }
+    }
+    const finalText = messages.join("");
+    if (finalText.length > 0) accumulator.content = finalText;
+    if (calls.length > 0) {
+      accumulator.calls = new Map(
+        calls.map((call, index) => [index, { ...call }] as const),
+      );
+    }
+    for (const delta of orderedDeltas) {
+      if (delta.type === "text" && !options.emitFinalText) continue;
+      if (delta.type === "thought" && !options.emitFinalThought) continue;
+      await onDelta(delta);
+    }
+    if (typeof response.status === "string" && response.status === "incomplete") {
+      accumulator.finishReason = "length";
+    } else if (accumulator.calls.size > 0) {
+      accumulator.finishReason = "tool_calls";
+    } else {
+      accumulator.finishReason = accumulator.finishReason ?? "stop";
+    }
+  })();
+}
+
+async function processResponsesStreamEvent(
+  payload: unknown,
+  accumulator: StreamAccumulator,
+  callsByItemId: Map<string, number>,
+  nextCallIndex: { value: number },
+  onDelta: (delta: LlmDelta) => void | Promise<void>,
+): Promise<void> {
+  if (!isRecord(payload)) return;
+  const type = typeof payload.type === "string" ? payload.type : "";
+  if (type === "response.output_text.delta") {
+    if (typeof payload.delta === "string" && payload.delta.length > 0) {
+      accumulator.content += payload.delta;
+      await onDelta({ type: "text", text: payload.delta });
+    }
+    return;
+  }
+  if (
+    type === "response.reasoning_summary_text.delta" ||
+    type === "response.reasoning_text.delta"
+  ) {
+    if (typeof payload.delta === "string" && payload.delta.length > 0) {
+      await onDelta({ type: "thought", text: payload.delta });
+    }
+    return;
+  }
+  if (type === "response.output_item.added") {
+    const item = isRecord(payload.item) ? payload.item : undefined;
+    if (item !== undefined && item.type === "function_call") {
+      const outputIndex =
+        typeof payload.output_index === "number" ? payload.output_index : nextCallIndex.value++;
+      const entry: PartialToolCall = {
+        id:
+          typeof item.call_id === "string"
+            ? item.call_id
+            : typeof item.id === "string"
+              ? item.id
+              : "",
+        name: typeof item.name === "string" ? item.name : "",
+        arguments: typeof item.arguments === "string" ? item.arguments : "",
+      };
+      accumulator.calls.set(outputIndex, entry);
+      if (typeof item.id === "string") callsByItemId.set(item.id, outputIndex);
+      if (typeof item.call_id === "string") callsByItemId.set(item.call_id, outputIndex);
+    }
+    return;
+  }
+  if (type === "response.function_call_arguments.delta") {
+    const outputIndex =
+      typeof payload.item_id === "string" && callsByItemId.has(payload.item_id)
+        ? callsByItemId.get(payload.item_id)!
+        : typeof payload.output_index === "number"
+          ? payload.output_index
+          : undefined;
+    if (outputIndex !== undefined && typeof payload.delta === "string") {
+      let entry = accumulator.calls.get(outputIndex);
+      if (entry === undefined) {
+        entry = { id: "", name: "", arguments: "" };
+        accumulator.calls.set(outputIndex, entry);
+      }
+      entry.arguments += payload.delta;
+    }
+    return;
+  }
+  if (type === "response.function_call_arguments.done") {
+    const outputIndex =
+      typeof payload.item_id === "string" && callsByItemId.has(payload.item_id)
+        ? callsByItemId.get(payload.item_id)!
+        : typeof payload.output_index === "number"
+          ? payload.output_index
+          : undefined;
+    if (outputIndex !== undefined && typeof payload.arguments === "string") {
+      let entry = accumulator.calls.get(outputIndex);
+      if (entry === undefined) {
+        entry = { id: "", name: "", arguments: "" };
+        accumulator.calls.set(outputIndex, entry);
+      }
+      entry.arguments = payload.arguments;
+    }
+    return;
+  }
+  if (type === "response.output_item.done") {
+    const item = isRecord(payload.item) ? payload.item : undefined;
+    if (item !== undefined && item.type === "function_call") {
+      const outputIndex =
+        typeof payload.output_index === "number"
+          ? payload.output_index
+          : typeof item.id === "string" && callsByItemId.has(item.id)
+            ? callsByItemId.get(item.id)!
+            : nextCallIndex.value++;
+      const entry: PartialToolCall = {
+        id:
+          typeof item.call_id === "string"
+            ? item.call_id
+            : accumulator.calls.get(outputIndex)?.id ??
+              (typeof item.id === "string" ? item.id : ""),
+        name: typeof item.name === "string" ? item.name : accumulator.calls.get(outputIndex)?.name ?? "",
+        arguments:
+          typeof item.arguments === "string"
+            ? item.arguments
+            : accumulator.calls.get(outputIndex)?.arguments ?? "",
+      };
+      accumulator.calls.set(outputIndex, entry);
+      if (typeof item.id === "string") callsByItemId.set(item.id, outputIndex);
+      if (typeof item.call_id === "string") callsByItemId.set(item.call_id, outputIndex);
+    }
+    return;
+  }
+  if (type === "response.completed") {
+    if (isRecord(payload.response)) {
+      await applyCompletedResponsesOutput(payload.response, accumulator, onDelta);
+    } else {
+      accumulator.finishReason = accumulator.finishReason ?? "stop";
+    }
+    return;
+  }
+  if (type === "response.incomplete") {
+    if (isRecord(payload.response)) {
+      await applyCompletedResponsesOutput(payload.response, accumulator, onDelta);
+    }
+    accumulator.finishReason = "length";
+    return;
+  }
+  if (type === "response.failed") {
+    const response = isRecord(payload.response) ? payload.response : undefined;
+    const error = response !== undefined && isRecord(response.error) ? response.error : undefined;
+    const message =
+      error !== undefined && typeof error.message === "string"
+        ? error.message
+        : "Model response failed.";
+    throw new LlmError(`Model response error: ${message}`, {
+      ...(error !== undefined && typeof error.code === "string" ? { code: error.code } : {}),
+    });
+  }
+  if (type === "error") {
+    const error = isRecord(payload.error) ? payload.error : payload;
+    const message =
+      typeof error.message === "string" ? error.message : "Model stream error.";
+    const code = typeof error.code === "string" ? error.code : undefined;
+    throw new LlmError(`Model stream error: ${message}`, {
+      ...(code === undefined ? {} : { code }),
+    });
+  }
+}
+
+async function runResponsesOnce(
+  config: HarnessConfig,
+  messages: WireMessage[],
+  tools: ToolDefinition[],
+  signal: AbortSignal,
+  onDelta: (delta: LlmDelta) => void | Promise<void>,
+): Promise<LlmResult> {
+  const timeoutSignal = AbortSignal.timeout(config.requestTimeoutMs);
+  const response = await openModelResponse(
+    config,
+    "/responses",
+    buildResponsesBody(config, messages, tools),
+    signal,
+    timeoutSignal,
+  );
+  const accumulator: StreamAccumulator = { content: "", calls: new Map(), finishReason: null };
+  const callsByItemId = new Map<string, number>();
+  const nextCallIndex = { value: 0 };
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+  if (!contentType.includes("text/event-stream")) {
+    try {
+      const text = await response.text();
+      const payload = parseJsonPayload(text);
+      const responseObject = isRecord(payload) && isRecord(payload.response) ? payload.response : payload;
+      if (!isRecord(responseObject)) throw new LlmError("Model response was not an object.");
+      await applyCompletedResponsesOutput(responseObject, accumulator, onDelta, {
+        emitFinalText: true,
+        emitFinalThought: true,
+      });
+      return finalizeResult(accumulator);
+    } catch (error) {
+      if (signal.aborted) throw abortError();
+      if (timeoutSignal.aborted) {
+        throw new LlmError(`Model request timed out after ${config.requestTimeoutMs} ms.`, {
+          retryable: true,
+        });
+      }
+      throw error;
+    }
+  }
+  await readSse(response, signal, timeoutSignal, config, async (data) => {
+    let payload: unknown;
+    try {
+      payload = JSON.parse(data);
+    } catch (error) {
+      throw new LlmError(`Model stream sent invalid JSON: ${errorMessage(error)}`);
+    }
+    await processResponsesStreamEvent(
+      payload,
+      accumulator,
+      callsByItemId,
+      nextCallIndex,
+      onDelta,
+    );
+  });
+  return finalizeResult(accumulator);
+}
+
+export async function streamChatCompletion(
+  config: HarnessConfig,
+  messages: WireMessage[],
+  tools: ToolDefinition[],
+  signal: AbortSignal,
+  onDelta: (delta: LlmDelta) => void | Promise<void>,
+): Promise<LlmResult> {
+  const style = config.apiStyle ?? "chat";
+  const retries = config.requestRetries ?? 0;
+  const baseDelay = config.requestRetryDelayMs ?? 500;
+  for (let attempt = 0; ; attempt++) {
+    let emitted = false;
+    const wrappedOnDelta = async (delta: LlmDelta): Promise<void> => {
+      if (delta.text.length > 0) emitted = true;
+      await onDelta(delta);
+    };
+    try {
+      return style === "responses"
+        ? await runResponsesOnce(config, messages, tools, signal, wrappedOnDelta)
+        : await runChatOnce(config, messages, tools, signal, wrappedOnDelta);
+    } catch (error) {
+      if (signal.aborted) throw abortError();
+      if (attempt >= retries || emitted || !isRetryableError(error)) throw error;
+      const waitMs =
+        error instanceof LlmError && error.retryAfterMs !== undefined
+          ? Math.max(0, error.retryAfterMs)
+          : Math.min(8000, baseDelay * 2 ** attempt);
+      await delay(waitMs, signal);
+    }
   }
 }
 

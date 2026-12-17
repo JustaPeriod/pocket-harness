@@ -43,10 +43,25 @@ export function parseCompactionEffortSetting(value: unknown): CompactionEffortSe
   return parseModelReasoningEffort(normalized);
 }
 
+export type ApiStyle = "chat" | "responses";
+
+export function parseApiStyle(value: unknown): ApiStyle | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "chat" || normalized === "chat-completions" || normalized === "chat/completions") {
+    return "chat";
+  }
+  if (normalized === "responses" || normalized === "response") return "responses";
+  return undefined;
+}
+
 export interface HarnessConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
+  apiStyle: ApiStyle;
+  requestRetries: number;
+  requestRetryDelayMs: number;
   reasoningEffort: ReasoningEffort | undefined;
   compactionModel: string[];
   compactionModels: Record<string, string[]>;
@@ -382,10 +397,21 @@ export function loadConfig(): LoadedConfig {
     issues.push(`POCKET_HARNESS_REASONING_EFFORT must be one of ${REASONING_EFFORTS.join(", ")}.`);
   }
 
+  const apiStyleRaw = pickString("apiStyle", raw, issues);
+  const apiStyle = apiStyleRaw === undefined ? "chat" : parseApiStyle(apiStyleRaw);
+  if (apiStyleRaw !== undefined && apiStyle === undefined) {
+    issues.push("POCKET_HARNESS_API_STYLE must be chat or responses.");
+  }
+
   const parsed: HarnessConfig = {
     baseUrl: pickString("baseUrl", raw, issues) ?? "",
     apiKey: pickString("apiKey", raw, issues) ?? "",
     model: pickString("model", raw, issues) ?? "",
+    apiStyle: apiStyle ?? "chat",
+    requestRetries:
+      pickNumber("requestRetries", raw, issues, { integer: true, min: 0, max: 10 }) ?? 3,
+    requestRetryDelayMs:
+      pickNumber("requestRetryDelayMs", raw, issues, { integer: true, min: 0 }) ?? 500,
     reasoningEffort,
     compactionModel: pickModelRefList("compactionModel", raw, issues),
     compactionModels: pickModelRefMap("compactionModels", raw, issues),
@@ -453,6 +479,9 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `baseUrl:            ${config.baseUrl || "(unset)"}`,
     `model:              ${config.model || "(unset)"}`,
     `apiKey:             ${config.apiKey ? `set (${config.apiKey.length} chars)` : "(unset)"}`,
+    `apiStyle:           ${config.apiStyle}`,
+    `requestRetries:     ${config.requestRetries}`,
+    `requestRetryDelayMs: ${config.requestRetryDelayMs}`,
     `reasoningEffort:    ${config.reasoningEffort ?? "(provider default)"}`,
     `compactionModel:    ${config.compactionModel.length > 0 ? config.compactionModel.join(", ") : "(active session model)"}`,
     `compactionModels:   ${

@@ -1,4 +1,6 @@
 import * as acp from "@agentclientprotocol/sdk";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import { Readable, Writable } from "node:stream";
 
 import { HarnessCore, HarnessError, type AgentSession } from "./agent.js";
@@ -16,11 +18,17 @@ import { SessionNotFoundError, SessionStore } from "./sessionStore.js";
 import type {
   AgentEvent,
   AgentHost,
+  ClientSystemPrompt,
+  ElicitationRequest,
+  ElicitationResponse,
   PermissionOutcome,
+  PromptContent,
   ToolContent,
   ToolLocation,
+  WireImage,
 } from "./types.js";
 import { APP_NAME, APP_TITLE, VERSION } from "./version.js";
+import { WorkspaceError } from "./workspace.js";
 
 function debugLog(config: HarnessConfig, message: string): void {
   if (!config.debug) return;
@@ -31,6 +39,10 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function asToolContent(content: ToolContent[]): acp.ToolCallContent[] {
   return content as unknown as acp.ToolCallContent[];
 }
@@ -39,13 +51,24 @@ function asLocations(locations: ToolLocation[]): acp.ToolCallLocation[] {
   return locations as unknown as acp.ToolCallLocation[];
 }
 
-function promptToText(blocks: acp.ContentBlock[]): string {
+function promptToContent(blocks: acp.ContentBlock[]): PromptContent {
   const parts: string[] = [];
+  const images: WireImage[] = [];
   for (const block of blocks) {
     switch (block.type) {
       case "text":
         parts.push(block.text);
         break;
+      case "image": {
+        if (typeof block.data !== "string" || typeof block.mimeType !== "string") {
+          throw acp.RequestError.invalidParams(
+            { type: "image" },
+            "Image content must include base64 data and a mimeType.",
+          );
+        }
+        images.push({ data: block.data, mimeType: block.mimeType });
+        break;
+      }
       case "resource_link": {
         const details = [`[Linked resource: ${block.name}]`, `URI: ${block.uri}`];
         if (block.description) details.push(`Description: ${block.description}`);
@@ -57,13 +80,19 @@ function promptToText(blocks: acp.ContentBlock[]): string {
         const resource = block.resource;
         if ("text" in resource && typeof resource.text === "string") {
           parts.push(`[Embedded resource: ${resource.uri}]\n${resource.text}`);
-        } else if ("blob" in resource) {
-          const mime = resource.mimeType ? ` (${resource.mimeType})` : "";
-          parts.push(
-            `[Embedded binary resource: ${resource.uri}${mime}] Binary content was not inlined.`,
-          );
+        } else if ("blob" in resource && typeof resource.blob === "string") {
+          const mime = resource.mimeType ?? "binary";
+          if (mime.startsWith("image/")) {
+            images.push({ mimeType: mime, data: resource.blob });
+          } else {
+            parts.push(
+              `[Embedded binary resource: ${resource.uri} (${mime})] Binary content was not inlined.`,
+            );
+          }
         } else {
-          parts.push(`[Embedded resource: ${String((resource as { uri?: unknown }).uri ?? "unknown")}]`);
+          parts.push(
+            `[Embedded resource: ${String((resource as { uri?: unknown }).uri ?? "unknown")}]`,
+          );
         }
         break;
       }
@@ -76,14 +105,69 @@ function promptToText(blocks: acp.ContentBlock[]): string {
       }
     }
   }
-  return parts.join("\n\n");
+  return { text: parts.join("\n\n"), images };
+}
+
+function parseClientSystemPrompt(
+  raw: acp.SystemPrompt | null | undefined,
+): ClientSystemPrompt | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  if (!isRecord(raw)) {
+    throw acp.RequestError.invalidParams(undefined, "systemPrompt must be an object.");
+  }
+  const mode = raw.mode;
+  if (mode !== "append" && mode !== "override") {
+    throw acp.RequestError.invalidParams(
+      { mode },
+      `Unsupported system prompt mode: ${String(mode)}`,
+    );
+  }
+  const content = raw.content;
+  if (!Array.isArray(content) || content.length === 0) {
+    throw acp.RequestError.invalidParams(
+      { mode },
+      "systemPrompt.content must be a non-empty array of text blocks.",
+    );
+  }
+  const parts: string[] = [];
+  for (const block of content) {
+    if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") {
+      throw acp.RequestError.invalidParams(
+        { mode },
+        "systemPrompt.content only supports text blocks.",
+      );
+    }
+    parts.push(block.text);
+  }
+  const text = parts.join("\n\n").trim();
+  if (text.length === 0) {
+    throw acp.RequestError.invalidParams(
+      { mode },
+      "systemPrompt.content cannot be empty.",
+    );
+  }
+  return { mode, text };
+}
+
+function optionalStringArray(value: unknown, label: string): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string")) {
+    throw acp.RequestError.invalidParams({ [label]: value }, `${label} must be an array of strings.`);
+  }
+  return value as string[];
+}
+
+interface AcpHostOptions {
+  supportsCompaction: boolean;
+  supportsElicitationForm: boolean;
+  supportsElicitationUrl: boolean;
 }
 
 function makeAcpHost(
   client: acp.AgentContext,
   sessionId: string,
   config: HarnessConfig,
-  supportsCompaction: boolean,
+  options: AcpHostOptions,
 ): AgentHost {
   const notifyUpdate = async (update: acp.SessionUpdate): Promise<void> => {
     await client.notify("session/update", { sessionId, update });
@@ -129,7 +213,7 @@ function makeAcpHost(
           });
           return;
         case "compaction_started":
-          if (supportsCompaction) {
+          if (options.supportsCompaction) {
             await notifyUpdate({
               sessionUpdate: "compaction_update",
               compactionId: event.compactionId,
@@ -138,7 +222,7 @@ function makeAcpHost(
           }
           return;
         case "compaction_summary_delta":
-          if (supportsCompaction) {
+          if (options.supportsCompaction) {
             await notifyUpdate({
               sessionUpdate: "compaction_summary_chunk",
               compactionId: event.compactionId,
@@ -147,7 +231,7 @@ function makeAcpHost(
           }
           return;
         case "compaction_completed":
-          if (supportsCompaction) {
+          if (options.supportsCompaction) {
             await notifyUpdate({
               sessionUpdate: "compaction_update",
               compactionId: event.compactionId,
@@ -157,7 +241,7 @@ function makeAcpHost(
           }
           return;
         case "compaction_failed":
-          if (supportsCompaction) {
+          if (options.supportsCompaction) {
             await notifyUpdate({
               sessionUpdate: "compaction_update",
               compactionId: event.compactionId,
@@ -207,6 +291,66 @@ function makeAcpHost(
           (error instanceof acp.RequestError && error.code === -32800)
         ) {
           return "cancelled";
+        }
+        throw error;
+      }
+    },
+
+    async elicit(
+      request: ElicitationRequest,
+      signal: AbortSignal,
+      toolCallId?: string,
+    ): Promise<ElicitationResponse> {
+      const mode = request.mode === "url" ? "url" : "form";
+      try {
+        let params: acp.CreateElicitationRequest;
+        if (mode === "url") {
+          if (!options.supportsElicitationUrl || typeof request.url !== "string") {
+            return { action: "decline" };
+          }
+          params = {
+            mode: "url",
+            sessionId,
+            ...(toolCallId === undefined ? {} : { toolCallId }),
+            message: request.message,
+            elicitationId: request.elicitationId ?? `elicit_${Date.now().toString(36)}`,
+            url: request.url,
+          } as acp.CreateElicitationRequest;
+        } else {
+          if (!options.supportsElicitationForm) {
+            return { action: "decline" };
+          }
+          const requestedSchema = isRecord(request.requestedSchema)
+            ? (request.requestedSchema as acp.ElicitationSchema)
+            : { type: "object", properties: {} };
+          params = {
+            mode: "form",
+            sessionId,
+            ...(toolCallId === undefined ? {} : { toolCallId }),
+            message: request.message,
+            requestedSchema,
+          } as acp.CreateElicitationRequest;
+        }
+        const response = (await client.request("elicitation/create", params, {
+          cancellationSignal: signal,
+          stopWaitingOnCancel: true,
+        })) as unknown as Record<string, unknown>;
+        const action = response.action;
+        if (action === "accept") {
+          const content = isRecord(response.content)
+            ? (response.content as Record<string, unknown>)
+            : undefined;
+          return { action: "accept", ...(content === undefined ? {} : { content }) };
+        }
+        if (action === "decline") return { action: "decline" };
+        if (action === "cancel") return { action: "cancel" };
+        return { action: "cancel" };
+      } catch (error) {
+        if (
+          signal.aborted ||
+          (error instanceof acp.RequestError && error.code === -32800)
+        ) {
+          return { action: "cancel" };
         }
         throw error;
       }
@@ -341,22 +485,40 @@ function applyContextWindow(
   session.maxOutputTokens = model?.maxOutputTokens;
 }
 
+function sessionCwdKey(cwd: string): string {
+  let resolved = NodePath.resolve(cwd);
+  try {
+    resolved = NodeFS.realpathSync.native(resolved);
+  } catch {
+    // Keep the resolved path when the directory does not exist.
+  }
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
 function toInternalError(error: unknown): Error {
   if (error instanceof acp.RequestError) return error;
+  if (error instanceof WorkspaceError) {
+    return new acp.RequestError(-32602, error.message, { detail: error.message });
+  }
   if (error instanceof HarnessError || error instanceof LlmError || error instanceof SessionNotFoundError) {
     return new acp.RequestError(-32603, error.message, { detail: error.message });
   }
   return new acp.RequestError(-32603, errorMessage(error), { detail: errorMessage(error) });
 }
 
+const SESSION_LIST_PAGE_SIZE = 50;
+
 export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close: () => void } {
+  const store = new SessionStore(config.dataDir);
   const catalog = new ModelCatalog(config, (message) => debugLog(config, message));
-  const core = new HarnessCore(config, new SessionStore(config.dataDir), catalog);
+  const core = new HarnessCore(config, store, catalog);
   const mcpManager = new McpManager((message) => debugLog(config, message));
   void catalog.ensureLoaded();
   const sessions = new Map<string, AgentSession>();
   const activePromptControllers = new Map<string, AbortController>();
   let clientSupportsCompaction = false;
+  let clientSupportsElicitationForm = false;
+  let clientSupportsElicitationUrl = false;
 
   const connectMcpForSession = async (
     session: AgentSession,
@@ -367,6 +529,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       session.id,
       servers,
       session.workspace.cwd,
+      { elicitation: clientSupportsElicitationForm },
     );
   };
 
@@ -381,8 +544,53 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       if (error instanceof SessionNotFoundError) {
         throw acp.RequestError.sessionNotFound(sessionId);
       }
-      throw error;
+      throw toInternalError(error);
     }
+  };
+
+  const loadSessionForRequest = (
+    sessionId: string,
+    cwd: string | undefined,
+    additionalDirectories: string[],
+    clientPrompt: ClientSystemPrompt | undefined,
+  ): AgentSession => {
+    try {
+      return core.loadSession(
+        sessionId,
+        cwd,
+        additionalDirectories,
+        clientPrompt,
+      );
+    } catch (error) {
+      if (error instanceof SessionNotFoundError) {
+        throw acp.RequestError.sessionNotFound(sessionId);
+      }
+      if (error instanceof WorkspaceError) {
+        throw acp.RequestError.invalidParams(
+          { cwd, additionalDirectories },
+          error.message,
+        );
+      }
+      throw toInternalError(error);
+    }
+  };
+
+  const publishSessionUsage = async (
+    client: acp.AgentContext,
+    session: AgentSession,
+  ): Promise<void> => {
+    if (session.contextUsedTokens === undefined) return;
+    await client.notify("session/update", {
+      sessionId: session.id,
+      update: {
+        sessionUpdate: "usage_update",
+        used: Math.max(0, Math.round(session.contextUsedTokens)),
+        size: Math.max(
+          1,
+          Math.round(effectiveContextWindow(config.contextWindow, session.contextWindow)),
+        ),
+      },
+    });
   };
 
   const app = acp
@@ -392,42 +600,48 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       clientSupportsCompaction =
         context.params.clientCapabilities?.session?.compaction !== undefined &&
         context.params.clientCapabilities?.session?.compaction !== null;
+      const elicitation = context.params.clientCapabilities?.elicitation;
+      clientSupportsElicitationForm =
+        elimitForm(elicitation);
+      clientSupportsElicitationUrl = elimitUrl(elicitation);
+      const agentCapabilities = {
+        loadSession: true,
+        promptCapabilities: {
+          image: true,
+          audio: false,
+          embeddedContext: true,
+        },
+        sessionCapabilities: {
+          list: {},
+          delete: {},
+          resume: {},
+          close: {},
+          title: {},
+          fork: {},
+          additionalDirectories: {},
+          systemPrompt: { mode: { override: {} } },
+        },
+      } as unknown as acp.AgentCapabilities;
       return {
         protocolVersion: 1,
-        agentCapabilities: {
-          loadSession: true,
-          promptCapabilities: {
-            image: false,
-            audio: false,
-            embeddedContext: true,
-          },
-        },
+        agentCapabilities,
         agentInfo: { name: APP_NAME, title: APP_TITLE, version: VERSION },
       };
     })
     .onRequest("session/new", async (context) => {
-      const { cwd, additionalDirectories } = context.params;
+      const { cwd, additionalDirectories, systemPrompt } = context.params;
       debugLog(config, `session/new cwd=${cwd}`);
-      const session = core.newSession(cwd, additionalDirectories ?? []);
-      sessions.set(session.id, session);
-      await connectMcpForSession(session, context.params.mcpServers);
-      const configOptions = await configOptionsForSession(catalog, session);
-      applyContextWindow(session, config, await catalog.ensureLoaded());
-      await publishAvailableCommands(context.client, session.id);
-      return {
-        sessionId: session.id,
-        configOptions,
-      };
-    })
-    .onRequest("session/load", async (context) => {
-      const { sessionId, cwd, additionalDirectories } = context.params;
-      debugLog(config, `session/load ${sessionId}`);
+      const clientPrompt = parseClientSystemPrompt(systemPrompt);
+      const additional = optionalStringArray(additionalDirectories, "additionalDirectories");
       let session: AgentSession;
       try {
-        session = core.loadSession(sessionId, cwd, additionalDirectories);
+        session = core.newSession(cwd, additional, clientPrompt);
       } catch (error) {
-        if (error instanceof SessionNotFoundError) {
-          throw acp.RequestError.sessionNotFound(sessionId);
+        if (error instanceof WorkspaceError) {
+          throw acp.RequestError.invalidParams(
+            { cwd, additionalDirectories: additional },
+            error.message,
+          );
         }
         throw toInternalError(error);
       }
@@ -435,33 +649,69 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       await connectMcpForSession(session, context.params.mcpServers);
       const configOptions = await configOptionsForSession(catalog, session);
       applyContextWindow(session, config, await catalog.ensureLoaded());
+      core.persistSession(session);
+      await publishAvailableCommands(context.client, session.id);
+      return {
+        sessionId: session.id,
+        configOptions,
+      };
+    })
+    .onRequest("session/load", async (context) => {
+      const { sessionId, cwd, additionalDirectories, systemPrompt } = context.params;
+      debugLog(config, `session/load ${sessionId}`);
+      const clientPrompt = parseClientSystemPrompt(systemPrompt);
+      const additional = optionalStringArray(additionalDirectories, "additionalDirectories");
+      const session = loadSessionForRequest(sessionId, cwd, additional, clientPrompt);
+      sessions.set(session.id, session);
+      await connectMcpForSession(session, context.params.mcpServers);
+      const configOptions = await configOptionsForSession(catalog, session);
+      applyContextWindow(session, config, await catalog.ensureLoaded());
       for (const entry of session.transcript) {
-        await context.client.notify("session/update", {
-          _meta: { isReplay: true },
-          sessionId: session.id,
-          update: {
-            sessionUpdate: entry.role === "user" ? "user_message_chunk" : "agent_message_chunk",
-            messageId: entry.id,
-            content: { type: "text", text: entry.text },
-          },
-        });
+        const sessionUpdate = entry.role === "user" ? "user_message_chunk" : "agent_message_chunk";
+        if (entry.text.length > 0 || (entry.images ?? []).length === 0) {
+          await context.client.notify("session/update", {
+            _meta: { isReplay: true },
+            sessionId: session.id,
+            update: {
+              sessionUpdate,
+              messageId: entry.id,
+              content: { type: "text", text: entry.text },
+            },
+          });
+        }
+        for (const image of entry.images ?? []) {
+          await context.client.notify("session/update", {
+            _meta: { isReplay: true },
+            sessionId: session.id,
+            update: {
+              sessionUpdate,
+              messageId: entry.id,
+              content: {
+                type: "image",
+                data: image.data,
+                mimeType: image.mimeType,
+              },
+            },
+          });
+        }
       }
       await publishAvailableCommands(context.client, session.id);
-      if (session.contextUsedTokens !== undefined) {
-        await context.client.notify("session/update", {
-          sessionId: session.id,
-          update: {
-            sessionUpdate: "usage_update",
-            used: Math.max(0, Math.round(session.contextUsedTokens)),
-            size: Math.max(
-              1,
-              Math.round(
-                effectiveContextWindow(config.contextWindow, session.contextWindow),
-              ),
-            ),
-          },
-        });
-      }
+      await publishSessionUsage(context.client, session);
+      return { configOptions };
+    })
+    .onRequest("session/resume", async (context) => {
+      const { sessionId, cwd, additionalDirectories, systemPrompt } = context.params;
+      debugLog(config, `session/resume ${sessionId}`);
+      const clientPrompt = parseClientSystemPrompt(systemPrompt);
+      const additional = optionalStringArray(additionalDirectories, "additionalDirectories");
+      const session = loadSessionForRequest(sessionId, cwd, additional, clientPrompt);
+      sessions.set(session.id, session);
+      await connectMcpForSession(session, context.params.mcpServers);
+      const configOptions = await configOptionsForSession(catalog, session);
+      applyContextWindow(session, config, await catalog.ensureLoaded());
+      core.persistSession(session);
+      await publishAvailableCommands(context.client, session.id);
+      await publishSessionUsage(context.client, session);
       return { configOptions };
     })
     .onRequest("session/set_config_option", async (context) => {
@@ -532,7 +782,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         });
       }
       const session = getSession(sessionId);
-      const text = promptToText(prompt);
+      const content = promptToContent(prompt);
       const controller = new AbortController();
       const abortFromRequest = () => controller.abort();
       if (context.signal.aborted) {
@@ -544,8 +794,12 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       try {
         const stopReason = await core.prompt(
           session,
-          { text },
-          makeAcpHost(context.client, sessionId, config, clientSupportsCompaction),
+          content,
+          makeAcpHost(context.client, sessionId, config, {
+            supportsCompaction: clientSupportsCompaction,
+            supportsElicitationForm: clientSupportsElicitationForm,
+            supportsElicitationUrl: clientSupportsElicitationUrl,
+          }),
           controller.signal,
         );
         return { stopReason };
@@ -561,13 +815,164 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         }
       }
     })
+    .onRequest("session/list", (context) => {
+      const cwd = context.params.cwd;
+      if (cwd !== undefined && cwd !== null && typeof cwd !== "string") {
+        throw acp.RequestError.invalidParams({ cwd }, "cwd must be a string.");
+      }
+      if (typeof cwd === "string" && !NodePath.isAbsolute(cwd)) {
+        throw acp.RequestError.invalidParams({ cwd }, "cwd must be an absolute path.");
+      }
+      let offset = 0;
+      const cursor = context.params.cursor;
+      if (cursor !== undefined && cursor !== null) {
+        if (typeof cursor !== "string" || !/^\d+$/u.test(cursor)) {
+          throw acp.RequestError.invalidParams({ cursor }, "Invalid session list cursor.");
+        }
+        offset = Number(cursor);
+      }
+      const all = store.list().filter((session) => {
+        if (typeof cwd !== "string") return true;
+        return sessionCwdKey(session.cwd) === sessionCwdKey(cwd);
+      });
+      const page = all.slice(offset, offset + SESSION_LIST_PAGE_SIZE);
+      const nextOffset = offset + page.length;
+      return {
+        sessions: page.map((session) => ({
+          sessionId: session.id,
+          cwd: session.cwd,
+          ...(session.additionalDirectories.length > 0
+            ? { additionalDirectories: session.additionalDirectories }
+            : {}),
+          ...(session.title === undefined ? {} : { title: session.title }),
+          updatedAt: session.updatedAt,
+        })),
+        ...(nextOffset < all.length ? { nextCursor: String(nextOffset) } : {}),
+      };
+    })
+    .onRequest("session/delete", (context) => {
+      const sessionId = context.params.sessionId;
+      debugLog(config, `session/delete ${sessionId}`);
+      const active = sessions.get(sessionId);
+      if (active !== undefined) active.deleted = true;
+      activePromptControllers.get(sessionId)?.abort();
+      activePromptControllers.delete(sessionId);
+      sessions.delete(sessionId);
+      mcpManager.closeSession(sessionId);
+      try {
+        store.delete(sessionId);
+      } catch (error) {
+        throw toInternalError(error);
+      }
+      return {};
+    })
+    .onRequest("session/close", (context) => {
+      const sessionId = context.params.sessionId;
+      debugLog(config, `session/close ${sessionId}`);
+      activePromptControllers.get(sessionId)?.abort();
+      activePromptControllers.delete(sessionId);
+      sessions.delete(sessionId);
+      mcpManager.closeSession(sessionId);
+      return {};
+    })
+    .onRequest("session/set_title", async (context) => {
+      const sessionId = context.params.sessionId;
+      if (typeof context.params.title !== "string") {
+        throw acp.RequestError.invalidParams({ title: context.params.title }, "title must be a string.");
+      }
+      const normalized = context.params.title.trim().slice(0, 512);
+      if (normalized.length === 0) {
+        throw acp.RequestError.invalidParams({ title: context.params.title }, "title cannot be empty.");
+      }
+      const active = sessions.get(sessionId);
+      if (active !== undefined) {
+        active.title = normalized;
+        core.persistSession(active);
+        await context.client.notify("session/update", {
+          sessionId,
+          update: { sessionUpdate: "session_info_update", title: normalized },
+        });
+        return { title: normalized };
+      }
+      let stored;
+      try {
+        stored = store.load(sessionId);
+      } catch (error) {
+        if (error instanceof SessionNotFoundError) {
+          throw acp.RequestError.sessionNotFound(sessionId);
+        }
+        throw toInternalError(error);
+      }
+      stored.title = normalized;
+      stored.updatedAt = new Date().toISOString();
+      store.save(stored);
+      return { title: normalized };
+    })
     .onNotification("session/cancel", (context) => {
       const sessionId = context.params.sessionId;
       debugLog(config, `session/cancel ${sessionId}`);
       activePromptControllers.get(sessionId)?.abort();
+    })
+    .onRequest("session/fork", (params: unknown) => params, async (context) => {
+      const raw = context.params;
+      if (!isRecord(raw)) {
+        throw acp.RequestError.invalidParams(undefined, "session/fork params must be an object.");
+      }
+      const sessionId = raw.sessionId;
+      const cwd = raw.cwd;
+      if (typeof sessionId !== "string" || typeof cwd !== "string") {
+        throw acp.RequestError.invalidParams(raw, "session/fork requires sessionId and cwd.");
+      }
+      const additional = optionalStringArray(raw.additionalDirectories, "additionalDirectories");
+      const clientPrompt = parseClientSystemPrompt(raw.systemPrompt as acp.SystemPrompt | undefined);
+      let source = sessions.get(sessionId);
+      if (source === undefined) {
+        try {
+          source = core.loadSession(sessionId, cwd, additional, clientPrompt);
+        } catch (error) {
+          if (error instanceof SessionNotFoundError) {
+            throw acp.RequestError.sessionNotFound(sessionId);
+          }
+          if (error instanceof WorkspaceError) {
+            throw acp.RequestError.invalidParams({ cwd, additionalDirectories: additional }, error.message);
+          }
+          throw toInternalError(error);
+        }
+      }
+      let forked: AgentSession;
+      try {
+        forked = core.forkSession(source, cwd, additional, clientPrompt);
+      } catch (error) {
+        if (error instanceof WorkspaceError) {
+          throw acp.RequestError.invalidParams({ cwd, additionalDirectories: additional }, error.message);
+        }
+        throw toInternalError(error);
+      }
+      sessions.set(forked.id, forked);
+      await connectMcpForSession(
+        forked,
+        Array.isArray(raw.mcpServers) ? (raw.mcpServers as acp.McpServer[]) : [],
+      );
+      const configOptions = await configOptionsForSession(catalog, forked);
+      applyContextWindow(forked, config, await catalog.ensureLoaded());
+      core.persistSession(forked);
+      await publishAvailableCommands(context.client, forked.id);
+      return { sessionId: forked.id, configOptions };
     });
 
   return { app, close: () => mcpManager.closeAll() };
+}
+
+function elimitForm(elicitation: unknown): boolean {
+  if (!isRecord(elicitation)) return false;
+  const form = elicitation.form;
+  return form !== undefined && form !== null;
+}
+
+function elimitUrl(elicitation: unknown): boolean {
+  if (!isRecord(elicitation)) return false;
+  const url = elicitation.url;
+  return url !== undefined && url !== null;
 }
 
 export async function runAcpServer(config: HarnessConfig): Promise<void> {

@@ -1,5 +1,29 @@
 import { truncateMiddle } from "./tools.js";
-import type { ToolDefinition, WireMessage } from "./types.js";
+import type {
+  ToolDefinition,
+  WireContent,
+  WireContentPart,
+  WireImage,
+  WireMessage,
+} from "./types.js";
+
+export function wireContentText(content: WireContent): string {
+  if (typeof content === "string") return content;
+  if (content === null) return "";
+  const parts: string[] = [];
+  for (const part of content) {
+    if (part.type === "text") parts.push(part.text);
+    else if (part.type === "image") parts.push(`[image attachment: ${part.mimeType}]`);
+  }
+  return parts.join("\n");
+}
+
+export function wireContentImages(content: WireContent): WireImage[] {
+  if (!Array.isArray(content)) return [];
+  return content
+    .filter((part): part is Extract<WireContentPart, { type: "image" }> => part.type === "image")
+    .map((part) => ({ mimeType: part.mimeType, data: part.data }));
+}
 
 export const DEFAULT_CONTEXT_WINDOW = 128_000;
 export const DEFAULT_RESERVE_MIN_TOKENS = 16_384;
@@ -99,7 +123,17 @@ export function estimateTokens(text: string): number {
 }
 
 export function estimateMessageTokens(message: WireMessage): number {
-  let chars = (message.content?.length ?? 0) + 16;
+  let chars = 16;
+  if (typeof message.content === "string") {
+    chars += message.content.length;
+  } else if (Array.isArray(message.content)) {
+    let images = 0;
+    for (const part of message.content) {
+      if (part.type === "text") chars += part.text.length;
+      else if (part.type === "image") images += 1;
+    }
+    return Math.ceil(chars / 4) + images * 1_500 + 4;
+  }
   if (message.tool_calls !== undefined) {
     for (const call of message.tool_calls) {
       chars += call.function.name.length + call.function.arguments.length + 24;
@@ -175,17 +209,21 @@ export function serializeTranscriptLevel(
   const parts: string[] = [];
   const toolNames = new Map<string, string>();
   for (const message of messages) {
+    const textContent = wireContentText(message.content);
+    const imageCount = wireContentImages(message.content).length;
+    const withImageNote =
+      imageCount > 0 ? `${textContent}${textContent.length > 0 ? "\n" : ""}[${imageCount} image attachment(s)]` : textContent;
     if (message.role === "user") {
       const text =
         level === "user_only"
-          ? truncateMiddle(message.content ?? "", TRANSCRIPT_CLIP_CHARS)
-          : (message.content ?? "");
+          ? truncateMiddle(withImageNote, TRANSCRIPT_CLIP_CHARS)
+          : withImageNote;
       parts.push(`User:\n${text}`);
       continue;
     }
     if (message.role === "assistant") {
       if (level === "user_only") continue;
-      const content = message.content?.trim() ?? "";
+      const content = textContent.trim();
       const calls: string[] = [];
       for (const call of message.tool_calls ?? []) {
         toolNames.set(call.id, call.function.name);
@@ -213,8 +251,8 @@ export function serializeTranscriptLevel(
       }
       const output =
         level === "full"
-          ? (message.content ?? "")
-          : truncateMiddle(message.content ?? "", TRANSCRIPT_CLIP_CHARS);
+          ? withImageNote
+          : truncateMiddle(withImageNote, TRANSCRIPT_CLIP_CHARS);
       parts.push(`Tool result (${toolName}):\n${output}`);
     }
   }

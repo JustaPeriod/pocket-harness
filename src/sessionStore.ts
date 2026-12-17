@@ -1,12 +1,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import type { WireMessage } from "./types.js";
+import type { ClientSystemPrompt, WireImage, WireMessage } from "./types.js";
 
 export interface TranscriptEntry {
   id: string;
   role: "user" | "assistant";
   text: string;
+  images?: WireImage[];
 }
 
 export interface StoredSession {
@@ -16,6 +17,7 @@ export interface StoredSession {
   createdAt: string;
   updatedAt: string;
   title?: string;
+  clientSystemPrompt?: ClientSystemPrompt;
   model?: string;
   reasoningEffort?: string;
   historySummary?: string;
@@ -31,14 +33,38 @@ export class SessionNotFoundError extends Error {
 
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
+function isValidWireImage(value: unknown): value is WireImage {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    typeof (value as { mimeType?: unknown }).mimeType === "string" &&
+    typeof (value as { data?: unknown }).data === "string"
+  );
+}
+
 function isValidTranscriptEntry(value: unknown): value is TranscriptEntry {
   if (value === null || typeof value !== "object") return false;
   const entry = value as Record<string, unknown>;
   return (
     typeof entry.id === "string" &&
     (entry.role === "user" || entry.role === "assistant") &&
-    typeof entry.text === "string"
+    typeof entry.text === "string" &&
+    (entry.images === undefined ||
+      (Array.isArray(entry.images) && entry.images.every(isValidWireImage)))
   );
+}
+
+function parseClientSystemPrompt(value: unknown): ClientSystemPrompt | undefined {
+  if (value === null || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  if (
+    (record.mode !== "append" && record.mode !== "override") ||
+    typeof record.text !== "string" ||
+    record.text.trim().length === 0
+  ) {
+    return undefined;
+  }
+  return { mode: record.mode, text: record.text };
 }
 
 function parseStoredSession(value: unknown): StoredSession {
@@ -67,6 +93,9 @@ function parseStoredSession(value: unknown): StoredSession {
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
     ...(typeof record.title === "string" ? { title: record.title } : {}),
+    ...(parseClientSystemPrompt(record.clientSystemPrompt) === undefined
+      ? {}
+      : { clientSystemPrompt: parseClientSystemPrompt(record.clientSystemPrompt)! }),
     ...(typeof record.model === "string" && record.model.length > 0 ? { model: record.model } : {}),
     ...(typeof record.reasoningEffort === "string"
       ? { reasoningEffort: record.reasoningEffort }
@@ -119,6 +148,45 @@ export class SessionStore {
       throw new Error(`Session file ${filePath} contains a different session id.`);
     }
     return session;
+  }
+
+  list(): StoredSession[] {
+    let names: string[];
+    try {
+      names = fs.readdirSync(this.sessionsDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+    const sessions: StoredSession[] = [];
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      const id = name.slice(0, -5);
+      if (!SESSION_ID_PATTERN.test(id)) continue;
+      try {
+        sessions.push(this.load(id));
+      } catch {
+        // Skip corrupt or unreadable session files instead of failing the list.
+      }
+    }
+    sessions.sort((left, right) => {
+      const updated = right.updatedAt.localeCompare(left.updatedAt);
+      if (updated !== 0) return updated;
+      return left.id.localeCompare(right.id);
+    });
+    return sessions;
+  }
+
+  delete(id: string): boolean {
+    if (!SESSION_ID_PATTERN.test(id)) return false;
+    const filePath = path.join(this.sessionsDir, `${id}.json`);
+    try {
+      fs.unlinkSync(filePath);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
   }
 
   save(session: StoredSession): void {
