@@ -1,3 +1,5 @@
+import * as NodeCrypto from "node:crypto";
+
 import { truncateMiddle } from "./tools.js";
 import type {
   ToolDefinition,
@@ -32,6 +34,10 @@ export const DEFAULT_KEEP_SHARE = 1 / 16;
 export const PRUNE_PROTECT_TOKENS = 40_000;
 export const PRUNE_MIN_SAVING_TOKENS = 200;
 export const TRANSCRIPT_CLIP_CHARS = 2_000;
+export const PRECOMPUTE_MARGIN_SHARE = 0.05;
+export const PRECOMPUTE_MARGIN_MIN_TOKENS = 1_000;
+export const MAX_ARCHIVED_IMAGE_CHARS = 64 * 1024;
+export const MAX_ARCHIVED_IMAGE_TOTAL_CHARS = 512 * 1024;
 
 export const COMPACTION_SYSTEM_PROMPT = [
   "You maintain a concise but complete working summary of a coding-agent conversation.",
@@ -97,6 +103,14 @@ export function compactionThreshold(contextWindow: number, reserveTokens: number
   return Math.max(1, contextWindow - reserveTokens);
 }
 
+export function resolvePrecomputeTrigger(contextWindow: number, threshold: number): number {
+  const margin = Math.max(
+    PRECOMPUTE_MARGIN_MIN_TOKENS,
+    Math.floor(contextWindow * PRECOMPUTE_MARGIN_SHARE),
+  );
+  return Math.max(1, threshold - margin);
+}
+
 export function resolveKeepRecentTokens(
   contextWindow: number,
   configured: number | undefined,
@@ -122,7 +136,8 @@ export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
 
-export function estimateMessageTokens(message: WireMessage): number {
+export function estimateMessageTokens(message: WireMessage, tokenScale = 1): number {
+  const scale = Number.isFinite(tokenScale) && tokenScale > 0 ? tokenScale : 1;
   let chars = 16;
   if (typeof message.content === "string") {
     chars += message.content.length;
@@ -132,14 +147,14 @@ export function estimateMessageTokens(message: WireMessage): number {
       if (part.type === "text") chars += part.text.length;
       else if (part.type === "image") images += 1;
     }
-    return Math.ceil(chars / 4) + images * 1_500 + 4;
+    return Math.ceil((chars / 4) * scale) + images * 1_500 + 4;
   }
   if (message.tool_calls !== undefined) {
     for (const call of message.tool_calls) {
       chars += call.function.name.length + call.function.arguments.length + 24;
     }
   }
-  return Math.ceil(chars / 4) + 4;
+  return Math.ceil((chars / 4) * scale) + 4;
 }
 
 export function withConversationSummary(
@@ -165,6 +180,77 @@ export function estimateRequestTokens(
     tokens += estimateMessageTokens(message);
   }
   return tokens;
+}
+
+function archivedImageMarker(mimeType: string, data: string): string {
+  const bytes = Math.floor((data.length * 3) / 4);
+  const digest = NodeCrypto.createHash("sha256").update(data).digest("hex").slice(0, 16);
+  return `[Archived image omitted to bound session file size: ${mimeType}, ${data.length} base64 chars (about ${bytes} bytes), sha256: ${digest}]`;
+}
+
+function compactMessageArchivedImages(
+  message: WireMessage,
+  budget: { remainingChars: number },
+  cloneUnchanged: boolean,
+): { message: WireMessage; changed: boolean } {
+  const content = message.content;
+  if (!Array.isArray(content)) {
+    return { message: cloneUnchanged ? { ...message } : message, changed: false };
+  }
+  let changed = false;
+  const parts: WireContentPart[] = content.map((part) => {
+    if (part.type !== "image") return part;
+    if (
+      part.data.length <= MAX_ARCHIVED_IMAGE_CHARS &&
+      part.data.length <= budget.remainingChars
+    ) {
+      budget.remainingChars -= part.data.length;
+      return part;
+    }
+    changed = true;
+    return {
+      type: "text" as const,
+      text: archivedImageMarker(part.mimeType, part.data),
+    };
+  });
+  if (!changed && !cloneUnchanged) return { message, changed: false };
+  return { message: { ...message, content: parts }, changed };
+}
+
+export function archivedImageChars(messages: readonly WireMessage[]): number {
+  let total = 0;
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      if (part.type === "image") total += part.data.length;
+    }
+  }
+  return total;
+}
+
+export function archiveMessagesForStorage(
+  existing: readonly WireMessage[],
+  incoming: readonly WireMessage[],
+): WireMessage[] {
+  const budget = {
+    remainingChars: Math.max(0, MAX_ARCHIVED_IMAGE_TOTAL_CHARS - archivedImageChars(existing)),
+  };
+  return incoming.map(
+    (message) => compactMessageArchivedImages(message, budget, true).message,
+  );
+}
+
+export function compactArchivedImagePayloads(
+  messages: readonly WireMessage[],
+): { messages: WireMessage[]; changed: boolean } {
+  const budget = { remainingChars: MAX_ARCHIVED_IMAGE_TOTAL_CHARS };
+  let changed = false;
+  const compacted = messages.map((message) => {
+    const result = compactMessageArchivedImages(message, budget, false);
+    if (result.changed) changed = true;
+    return result.message;
+  });
+  return { messages: compacted, changed };
 }
 
 export function splitCompletedHistory(

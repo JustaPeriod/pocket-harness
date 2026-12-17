@@ -17,8 +17,10 @@ import {
   COMPACTION_SYSTEM_PROMPT,
   PRUNE_MIN_SAVING_TOKENS,
   PRUNE_PROTECT_TOKENS,
+  archiveMessagesForStorage,
   buildCompactionUserMessage,
   collectGroundingFacts,
+  compactArchivedImagePayloads,
   compactionThreshold,
   effectiveContextWindow,
   estimateMessageTokens,
@@ -26,6 +28,7 @@ import {
   estimateTokens,
   resolveCompactionReserve,
   resolveKeepRecentTokens,
+  resolvePrecomputeTrigger,
   resolveSummaryMaxTokens,
   selectCompactionTranscript,
   splitCompletedHistory,
@@ -48,6 +51,7 @@ import {
   TOOL_DEFINITIONS,
   describeToolCall,
   executeTool,
+  parseAskUserArgs,
   parseToolArguments,
   toolKindForName,
   toolResultForAcp,
@@ -55,6 +59,7 @@ import {
 import type {
   AgentHost,
   ClientSystemPrompt,
+  ElicitationRequest,
   McpToolBinding,
   PermissionOutcome,
   PromptContent,
@@ -75,6 +80,21 @@ export class HarnessError extends Error {
 const MAX_COMPACTION_OUTPUT_RETRIES = 2;
 const MIN_COMPACTION_OUTPUT_TOKENS = 64;
 
+export interface PrecomputedCompaction {
+  messages: WireMessage[];
+  fingerprints: string[];
+  historySummary: string | undefined;
+  summary: string;
+}
+
+interface PrecomputeInFlight {
+  messages: WireMessage[];
+  fingerprints: string[];
+  historySummary: string | undefined;
+  controller: AbortController;
+  promise: Promise<string | undefined>;
+}
+
 export interface AgentSession {
   id: string;
   cwd: string;
@@ -92,8 +112,11 @@ export interface AgentSession {
   compactionOutputCap?: { model: string; tokens: number };
   historySummary?: string;
   contextUsedTokens?: number;
-  providerContextTokens?: number;
-  providerContextMessageCount?: number;
+  providerPromptTokens?: number;
+  providerPromptMessageCount?: number;
+  tokenEstimateRatio?: number;
+  precomputedCompaction?: PrecomputedCompaction;
+  precomputeInFlight?: PrecomputeInFlight;
   messages: WireMessage[];
   archivedMessages: WireMessage[];
   transcript: TranscriptEntry[];
@@ -168,6 +191,27 @@ function titleFromPrompt(text: string): string | undefined {
   return firstLine.length <= 100 ? firstLine : `${firstLine.slice(0, 97)}...`;
 }
 
+function messageFingerprint(message: WireMessage): string {
+  let contentChars = 0;
+  let images = 0;
+  if (typeof message.content === "string") {
+    contentChars = message.content.length;
+  } else if (Array.isArray(message.content)) {
+    for (const part of message.content) {
+      if (part.type === "text") contentChars += part.text.length;
+      else {
+        images += 1;
+        contentChars += part.data.length;
+      }
+    }
+  }
+  let callChars = 0;
+  for (const call of message.tool_calls ?? []) {
+    callChars += call.function.name.length + call.function.arguments.length;
+  }
+  return `${message.role}:${contentChars}:${images}:${callChars}:${message.tool_call_id?.length ?? 0}`;
+}
+
 export class HarnessCore {
   constructor(
     readonly config: HarnessConfig,
@@ -219,6 +263,8 @@ export class HarnessCore {
         : stored.additionalDirectories;
     const workspace = new Workspace(effectiveCwd, effectiveAdditional);
     const effectiveSystemPrompt = clientSystemPrompt ?? stored.clientSystemPrompt;
+    const storedArchived = stored.archivedMessages ?? [];
+    const archivedMessages = compactArchivedImagePayloads(storedArchived).messages;
     const session: AgentSession = {
       ...stored,
       cwd: workspace.cwd,
@@ -235,7 +281,7 @@ export class HarnessCore {
         ? {}
         : { contextWindow: this.config.contextWindow }),
       messages: stored.messages,
-      archivedMessages: [...(stored.archivedMessages ?? [])],
+      archivedMessages: [...archivedMessages],
       transcript: stored.transcript,
       mcpTools: [],
       deleted: false,
@@ -282,12 +328,15 @@ export class HarnessCore {
       ...(source.contextUsedTokens === undefined
         ? {}
         : { contextUsedTokens: source.contextUsedTokens }),
-      ...(source.providerContextTokens === undefined
+      ...(source.providerPromptTokens === undefined
         ? {}
-        : { providerContextTokens: source.providerContextTokens }),
-      ...(source.providerContextMessageCount === undefined
+        : { providerPromptTokens: source.providerPromptTokens }),
+      ...(source.providerPromptMessageCount === undefined
         ? {}
-        : { providerContextMessageCount: source.providerContextMessageCount }),
+        : { providerPromptMessageCount: source.providerPromptMessageCount }),
+      ...(source.tokenEstimateRatio === undefined
+        ? {}
+        : { tokenEstimateRatio: source.tokenEstimateRatio }),
       messages: structuredClone(source.messages),
       archivedMessages: structuredClone(source.archivedMessages),
       transcript: structuredClone(source.transcript),
@@ -312,8 +361,10 @@ export class HarnessCore {
     if (session.model === model) return;
     session.model = model;
     session.compactionOutputCap = undefined;
-    session.providerContextTokens = undefined;
-    session.providerContextMessageCount = undefined;
+    session.providerPromptTokens = undefined;
+    session.providerPromptMessageCount = undefined;
+    session.tokenEstimateRatio = undefined;
+    this.resetPrecompute(session, true);
   }
 
   async prompt(
@@ -392,9 +443,11 @@ export class HarnessCore {
         const thoughtId = newId("thought");
         let result: LlmResult | undefined;
         let overflowRecoveries = 0;
+        let localRequestTokens = 0;
         while (result === undefined) {
           await this.autoCompactIfNeeded(session, host, signal, requestConfig, tools);
           throwIfAborted(signal);
+          localRequestTokens = this.localContextTokens(session, tools);
           const modelMessages: WireMessage[] = [
             {
               role: "system",
@@ -451,26 +504,23 @@ export class HarnessCore {
           assistantMessage.tool_calls = toolCallsToWire(result.toolCalls);
         }
         session.messages.push(assistantMessage);
-        const providerTotal =
-          result.usage?.totalTokens ??
-          (result.usage?.promptTokens !== undefined && result.usage?.completionTokens !== undefined
-            ? result.usage.promptTokens + result.usage.completionTokens
-            : undefined);
-        if (providerTotal !== undefined) {
-          session.providerContextTokens = providerTotal;
-          session.providerContextMessageCount = session.messages.length;
+        const providerPromptTokens = result.usage?.promptTokens;
+        if (providerPromptTokens !== undefined) {
+          if (localRequestTokens > 0) {
+            const rawRatio = providerPromptTokens / localRequestTokens;
+            if (Number.isFinite(rawRatio) && rawRatio > 0) {
+              session.tokenEstimateRatio = Math.min(4, Math.max(0.25, rawRatio));
+            }
+          }
+          session.providerPromptTokens = providerPromptTokens;
+          session.providerPromptMessageCount = session.messages.length - 1;
         } else {
           this.clearProviderMeasurement(session);
         }
-        const usageTotal =
-          providerTotal ??
-          estimateRequestTokens(
-            session.systemPrompt,
-            session.historySummary,
-            session.messages,
-            tools,
-          );
-        await this.emitUsage(host, session, usageTotal);
+        await this.emitUsage(host, session, this.currentContextTokens(session, tools));
+        if (!signal.aborted) {
+          this.maybeSchedulePrecompute(session, host, requestConfig, tools);
+        }
 
         if (result.toolCalls.length === 0) {
           stopReason = stopReasonForFinish(result.finishReason);
@@ -544,6 +594,14 @@ export class HarnessCore {
           break;
         }
       }
+      if (stopReason !== "cancelled" && !signal.aborted) {
+        this.maybeSchedulePrecompute(
+          session,
+          host,
+          this.sessionConfig(session),
+          this.sessionTools(session),
+        );
+      }
     } catch (error) {
       if (signal.aborted || isAbortError(error)) {
         stopReason = "cancelled";
@@ -615,8 +673,8 @@ export class HarnessCore {
   }
 
   private clearProviderMeasurement(session: AgentSession): void {
-    session.providerContextTokens = undefined;
-    session.providerContextMessageCount = undefined;
+    session.providerPromptTokens = undefined;
+    session.providerPromptMessageCount = undefined;
   }
 
   private localContextTokens(
@@ -637,22 +695,24 @@ export class HarnessCore {
   ): number {
     const local = this.localContextTokens(session, tools);
     if (
-      session.providerContextTokens === undefined ||
-      session.providerContextMessageCount === undefined ||
-      session.providerContextMessageCount > session.messages.length
+      session.providerPromptTokens === undefined ||
+      session.providerPromptMessageCount === undefined ||
+      session.providerPromptMessageCount > session.messages.length
     ) {
       return local;
     }
+    const tokenScale = session.tokenEstimateRatio ?? 1;
     let extra = 0;
-    for (let index = session.providerContextMessageCount; index < session.messages.length; index++) {
-      extra += estimateMessageTokens(session.messages[index]!);
+    for (let index = session.providerPromptMessageCount; index < session.messages.length; index++) {
+      extra += estimateMessageTokens(session.messages[index]!, tokenScale);
     }
-    return session.providerContextTokens + extra;
+    return session.providerPromptTokens + extra;
   }
 
   private archiveMessages(session: AgentSession, messages: readonly WireMessage[]): void {
-    for (const message of messages) {
-      session.archivedMessages.push({ ...message });
+    const archived = archiveMessagesForStorage(session.archivedMessages, messages);
+    for (const message of archived) {
+      session.archivedMessages.push(message);
     }
   }
 
@@ -663,9 +723,14 @@ export class HarnessCore {
     signal: AbortSignal,
     requestConfig: HarnessConfig,
     instructions?: string,
+    options: { silent?: boolean; historySummary?: string } = {},
   ): Promise<string> {
+    const silent = options.silent === true;
+    const priorSummary = Object.hasOwn(options, "historySummary")
+      ? options.historySummary
+      : session.historySummary;
     const compactionId = newId("compact");
-    await host.emit({ type: "compaction_started", compactionId });
+    if (!silent) await host.emit({ type: "compaction_started", compactionId });
     const policy = this.compactionSettings(session);
     try {
       const catalogModels: CatalogModel[] =
@@ -726,7 +791,7 @@ export class HarnessCore {
         while (true) {
           const transcript = selectCompactionTranscript(
             messagesToCompact,
-            session.historySummary,
+            priorSummary,
             instructions,
             candidateWindowSize,
             outputLimit,
@@ -749,7 +814,7 @@ export class HarnessCore {
                 {
                   role: "user",
                   content: buildCompactionUserMessage({
-                    existingSummary: session.historySummary,
+                    existingSummary: priorSummary,
                     transcriptText: transcript.text,
                     transcriptLevel: transcript.level,
                     instructions,
@@ -762,11 +827,13 @@ export class HarnessCore {
               async (delta) => {
                 if (delta.type !== "text") return;
                 attemptSummary += delta.text;
-                await host.emit({
-                  type: "compaction_summary_delta",
-                  compactionId,
-                  text: delta.text,
-                });
+                if (!silent) {
+                  await host.emit({
+                    type: "compaction_summary_delta",
+                    compactionId,
+                    text: delta.text,
+                  });
+                }
               },
             );
             const summary =
@@ -784,7 +851,9 @@ export class HarnessCore {
                 tokens: Math.min(previousCap, outputLimit),
               };
             }
-            await host.emit({ type: "compaction_completed", compactionId, summary });
+            if (!silent) {
+              await host.emit({ type: "compaction_completed", compactionId, summary });
+            }
             return summary;
           } catch (error) {
             if (signal.aborted || isAbortError(error)) throw error;
@@ -819,16 +888,20 @@ export class HarnessCore {
       throw lastError ?? new Error("No compaction model was available.");
     } catch (error) {
       if (signal.aborted || isAbortError(error)) {
-        await host.emit({
-          type: "compaction_failed",
-          compactionId,
-          error: "Cancelled",
-          cancelled: true,
-        });
+        if (!silent) {
+          await host.emit({
+            type: "compaction_failed",
+            compactionId,
+            error: "Cancelled",
+            cancelled: true,
+          });
+        }
         throw abortError();
       }
       const message = errorMessage(error);
-      await host.emit({ type: "compaction_failed", compactionId, error: message });
+      if (!silent) {
+        await host.emit({ type: "compaction_failed", compactionId, error: message });
+      }
       throw error;
     }
   }
@@ -842,6 +915,7 @@ export class HarnessCore {
     instructions?: string,
   ): Promise<StopReason> {
     if (signal.aborted) return "cancelled";
+    this.resetPrecompute(session, true);
     const policy = this.compactionSettings(session);
     if (session.messages.length === 0) {
       const compactionId = newId("compact");
@@ -907,7 +981,7 @@ export class HarnessCore {
       }
       candidates.push(message);
     }
-    candidates.reverse();
+    // Pruning newest eligible outputs first keeps the longest unchanged prefix for prompt caching.
     let changed = false;
     for (const message of candidates) {
       const estimate = this.currentContextTokens(session, tools);
@@ -923,12 +997,165 @@ export class HarnessCore {
       const placeholder = `[Earlier tool output omitted to fit context. Original length: ${content.length} chars (~${tokens} tokens).]`;
       const saving = tokens - estimateTokens(placeholder);
       if (saving < minSavings) continue;
-      session.archivedMessages.push({ ...message });
+      const archived = archiveMessagesForStorage(session.archivedMessages, [message]);
+      session.archivedMessages.push(...archived);
       message.content = placeholder;
       this.clearProviderMeasurement(session);
       changed = true;
     }
+    if (changed) this.resetPrecompute(session, true);
     return changed;
+  }
+
+  private olderCompletedTurns(
+    session: AgentSession,
+    keepRecentTokens: number,
+  ): { older: WireMessage[]; recent: WireMessage[]; lastUserIndex: number } {
+    const lastUserIndex = session.messages.findLastIndex((message) => message.role === "user");
+    if (lastUserIndex <= 0) return { older: [], recent: [], lastUserIndex };
+    const completed = session.messages.slice(0, lastUserIndex);
+    const { older, recent } = splitCompletedHistory(completed, keepRecentTokens);
+    return { older, recent, lastUserIndex };
+  }
+
+  private resetPrecompute(session: AgentSession, abortInFlight: boolean): void {
+    session.precomputedCompaction = undefined;
+    const inflight = session.precomputeInFlight;
+    if (inflight !== undefined) {
+      session.precomputeInFlight = undefined;
+      if (abortInFlight) inflight.controller.abort();
+    }
+  }
+
+  public cancelBackgroundWork(session: AgentSession): void {
+    this.resetPrecompute(session, true);
+  }
+
+  private precomputeMatches(
+    session: AgentSession,
+    messages: readonly WireMessage[],
+    fingerprints: readonly string[],
+    historySummary: string | undefined,
+    requiredOlder?: readonly WireMessage[],
+  ): boolean {
+    if (session.historySummary !== historySummary) return false;
+    if (messages.length === 0 || session.messages.length < messages.length) return false;
+    if (fingerprints.length !== messages.length) return false;
+    if (requiredOlder !== undefined && requiredOlder.length !== messages.length) return false;
+    for (let index = 0; index < messages.length; index++) {
+      if (session.messages[index] !== messages[index]) return false;
+      if (requiredOlder !== undefined && requiredOlder[index] !== messages[index]) return false;
+      if (messageFingerprint(session.messages[index]!) !== fingerprints[index]) return false;
+    }
+    return true;
+  }
+
+  private awaitPrecompute(
+    inflight: PrecomputeInFlight,
+    signal: AbortSignal,
+  ): Promise<string | undefined> {
+    if (signal.aborted) return Promise.reject(abortError());
+    return new Promise<string | undefined>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        signal.removeEventListener("abort", onAbort);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(abortError());
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      inflight.promise.then(
+        (summary) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(summary);
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(undefined);
+        },
+      );
+    });
+  }
+
+  private maybeSchedulePrecompute(
+    session: AgentSession,
+    host: AgentHost,
+    requestConfig: HarnessConfig,
+    tools: readonly ToolDefinition[],
+  ): void {
+    if (this.config.autoCompact === false) return;
+    if (this.config.precomputeCompaction === false) return;
+    if (session.deleted === true) return;
+    const policy = this.compactionSettings(session);
+    const estimate = this.currentContextTokens(session, tools);
+    if (estimate > policy.threshold) return;
+    if (estimate < resolvePrecomputeTrigger(policy.windowSize, policy.threshold)) return;
+    const { older } = this.olderCompletedTurns(session, policy.keepRecentTokens);
+    if (older.length === 0) return;
+    const fingerprints = older.map(messageFingerprint);
+    const historySummary = session.historySummary;
+    const cached = session.precomputedCompaction;
+    if (
+      cached !== undefined &&
+      this.precomputeMatches(session, cached.messages, cached.fingerprints, cached.historySummary, older)
+    ) {
+      return;
+    }
+    const inflight = session.precomputeInFlight;
+    if (
+      inflight !== undefined &&
+      this.precomputeMatches(session, inflight.messages, inflight.fingerprints, inflight.historySummary, older)
+    ) {
+      return;
+    }
+    this.resetPrecompute(session, true);
+    const controller = new AbortController();
+    const snapshot = [...older];
+    const state: PrecomputeInFlight = {
+      messages: snapshot,
+      fingerprints,
+      historySummary,
+      controller,
+      promise: Promise.resolve(undefined),
+    };
+    session.precomputeInFlight = state;
+    state.promise = (async (): Promise<string | undefined> => {
+      try {
+        const summary = await this.runCompaction(
+          session,
+          snapshot,
+          host,
+          controller.signal,
+          requestConfig,
+          undefined,
+          { silent: true, historySummary },
+        );
+        if (session.precomputeInFlight === state && session.deleted !== true && !controller.signal.aborted) {
+          session.precomputedCompaction = {
+            messages: snapshot,
+            fingerprints,
+            historySummary,
+            summary,
+          };
+          host.debug?.("Compaction summary precomputed in the background.");
+        }
+        return summary;
+      } catch (error) {
+        if (!controller.signal.aborted && !isAbortError(error)) {
+          host.debug?.(`Background compaction precompute failed: ${errorMessage(error)}`);
+        }
+        return undefined;
+      } finally {
+        if (session.precomputeInFlight === state) session.precomputeInFlight = undefined;
+      }
+    })();
   }
 
   private async compactOlderCompletedTurns(
@@ -938,12 +1165,34 @@ export class HarnessCore {
     signal: AbortSignal,
     requestConfig: HarnessConfig,
   ): Promise<boolean> {
-    const lastUserIndex = session.messages.findLastIndex((message) => message.role === "user");
-    if (lastUserIndex <= 0) return false;
-    const completed = session.messages.slice(0, lastUserIndex);
-    const { older, recent } = splitCompletedHistory(completed, keepRecentTokens);
+    const { older, recent, lastUserIndex } = this.olderCompletedTurns(session, keepRecentTokens);
     if (older.length === 0) return false;
-    const summary = await this.runCompaction(session, older, host, signal, requestConfig);
+    let summary: string | undefined;
+    const cached = session.precomputedCompaction;
+    if (
+      cached !== undefined &&
+      this.precomputeMatches(session, cached.messages, cached.fingerprints, cached.historySummary, older)
+    ) {
+      summary = cached.summary;
+    } else {
+      const inflight = session.precomputeInFlight;
+      if (
+        inflight !== undefined &&
+        this.precomputeMatches(session, inflight.messages, inflight.fingerprints, inflight.historySummary, older)
+      ) {
+        const precomputed = await this.awaitPrecompute(inflight, signal);
+        if (precomputed !== undefined) summary = precomputed;
+      }
+    }
+    if (summary === undefined) {
+      this.resetPrecompute(session, true);
+      summary = await this.runCompaction(session, older, host, signal, requestConfig);
+    } else {
+      this.resetPrecompute(session, true);
+      const compactionId = newId("compact");
+      await host.emit({ type: "compaction_started", compactionId });
+      await host.emit({ type: "compaction_completed", compactionId, summary });
+    }
     session.historySummary = summary;
     this.archiveMessages(session, older);
     session.messages = [...recent, ...session.messages.slice(lastUserIndex)];
@@ -961,7 +1210,10 @@ export class HarnessCore {
     if (this.config.autoCompact === false) return;
     const policy = this.compactionSettings(session);
     const initialEstimate = this.currentContextTokens(session, tools);
-    if (initialEstimate <= policy.threshold) return;
+    if (initialEstimate <= policy.threshold) {
+      this.maybeSchedulePrecompute(session, host, requestConfig, tools);
+      return;
+    }
 
     let compacted = false;
     try {
@@ -992,6 +1244,7 @@ export class HarnessCore {
       this.clearProviderMeasurement(session);
       await this.emitUsage(host, session, this.localContextTokens(session, tools));
       this.persistSession(session, host);
+      this.maybeSchedulePrecompute(session, host, requestConfig, tools);
     }
   }
 
@@ -1053,6 +1306,7 @@ export class HarnessCore {
       if (lastUserIndex >= 0 && lastUserIndex < session.messages.length - 1) {
         const tail = session.messages.slice(lastUserIndex + 1);
         try {
+          this.resetPrecompute(session, true);
           const summary = await this.runCompaction(session, tail, host, signal, requestConfig);
           session.historySummary = summary;
           this.archiveMessages(session, tail);
@@ -1070,6 +1324,7 @@ export class HarnessCore {
       this.clearProviderMeasurement(session);
       await this.emitUsage(host, session, this.localContextTokens(session, tools));
       this.persistSession(session, host);
+      this.maybeSchedulePrecompute(session, host, requestConfig, tools);
     }
     return changed && this.localContextTokens(session, tools) < policy.windowSize;
   }
@@ -1115,6 +1370,108 @@ export class HarnessCore {
       return outcome.isError && !outcome.text.startsWith("Error:")
         ? `Error: ${outcome.text}`
         : outcome.text;
+    } catch (error) {
+      if (signal.aborted || isAbortError(error)) {
+        await host.emit({
+          type: "tool_call_update",
+          toolCallId: call.id,
+          status: "failed",
+          content: textUpdate("Cancelled."),
+        });
+        throw abortError();
+      }
+      const message = errorMessage(error);
+      await host.emit({
+        type: "tool_call_update",
+        toolCallId: call.id,
+        status: "failed",
+        content: textUpdate(`Error: ${message}`),
+      });
+      return `Error: ${message}`;
+    }
+  }
+
+  private async runAskUserToolCall(
+    call: LlmToolCall,
+    args: Record<string, unknown>,
+    host: AgentHost,
+    signal: AbortSignal,
+  ): Promise<string> {
+    const input = parseAskUserArgs(args);
+    const answerSchema =
+      input.choices === undefined
+        ? { type: "string", title: "Answer" }
+        : {
+            type: "string",
+            title: "Answer",
+            oneOf: input.choices.map((choice) => ({ const: choice, title: choice })),
+          };
+    const request: ElicitationRequest = {
+      mode: "form",
+      message: input.question,
+      requestedSchema: {
+        type: "object",
+        properties: { answer: answerSchema },
+        required: ["answer"],
+      },
+    };
+    await host.emit({
+      type: "tool_call_update",
+      toolCallId: call.id,
+      status: "in_progress",
+    });
+    if (host.elicit === undefined) {
+      const message = "Interactive questions are not available in this client.";
+      await host.emit({
+        type: "tool_call_update",
+        toolCallId: call.id,
+        status: "failed",
+        content: textUpdate(`Error: ${message}`),
+      });
+      return `Error: ${message}`;
+    }
+    try {
+      throwIfAborted(signal);
+      const outcome = await host.elicit(request, signal, call.id);
+      throwIfAborted(signal);
+      if (outcome.action === "accept") {
+        const rawAnswer = outcome.content?.answer;
+        let output: string;
+        if (typeof rawAnswer === "string" && rawAnswer.trim().length > 0) {
+          output = `User answered: ${rawAnswer}`;
+        } else if (rawAnswer !== undefined && rawAnswer !== null) {
+          output = `User answered: ${String(rawAnswer)}`;
+        } else {
+          output = "The user accepted the question but did not provide an answer.";
+        }
+        await host.emit({
+          type: "tool_call_update",
+          toolCallId: call.id,
+          status: "completed",
+          content: textUpdate(output),
+          rawOutput: {
+            action: outcome.action,
+            ...(outcome.content === undefined ? {} : { content: outcome.content }),
+          },
+        });
+        return output;
+      }
+      const declined = outcome.action === "decline";
+      const message = declined
+        ? "The user declined to answer the question."
+        : "The user cancelled the question.";
+      const output = `Error: ${message}`;
+      await host.emit({
+        type: "tool_call_update",
+        toolCallId: call.id,
+        status: "failed",
+        content: textUpdate(output),
+        rawOutput: {
+          action: outcome.action,
+          ...(outcome.content === undefined ? {} : { content: outcome.content }),
+        },
+      });
+      return output;
     } catch (error) {
       if (signal.aborted || isAbortError(error)) {
         await host.emit({
@@ -1206,6 +1563,10 @@ export class HarnessCore {
       rawInput: descriptor.rawInput,
       ...(locations === undefined ? {} : { locations }),
     });
+
+    if (descriptor.name === "ask_user") {
+      return await this.runAskUserToolCall(call, args, host, signal);
+    }
 
     if (descriptor.requiresPermission) {
       let outcome: PermissionOutcome;

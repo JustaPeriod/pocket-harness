@@ -137,6 +137,63 @@ async function startFakeModel() {
     calls.push(body);
     const userText = lastUserText(body);
 
+    if (typeof userText === "string" && userText.startsWith("Ask user ")) {
+      const specs = {
+        "Ask user choice": {
+          id: "call_ask_user_choice",
+          args: { question: "Pick a color", choices: ["red", "blue"] },
+        },
+        "Ask user text": {
+          id: "call_ask_user_text",
+          args: { question: "What is your name?" },
+        },
+        "Ask user decline": {
+          id: "call_ask_user_decline",
+          args: { question: "Proceed with plan?", choices: ["yes", "no"] },
+        },
+        "Ask user cancel": {
+          id: "call_ask_user_cancel",
+          args: { question: "Still there?" },
+        },
+      };
+      const spec = specs[userText];
+      if (spec !== undefined && !hasToolResultAfterLastUser(body)) {
+        response.writeHead(200, { "Content-Type": "text/event-stream" });
+        response.write(
+          sse({
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: spec.id,
+                      type: "function",
+                      function: {
+                        name: "ask_user",
+                        arguments: JSON.stringify(spec.args),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+        response.write(
+          sse({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }),
+        );
+        finishStream(response);
+        return;
+      }
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(sse({ choices: [{ index: 0, delta: { content: "Asked handled." } }] }));
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+      finishStream(response);
+      return;
+    }
+
     if (Array.isArray(body.tools) && body.tools.length === 0) {
       const lastMessage = Array.isArray(body.messages) ? body.messages.at(-1) : undefined;
       const instructionText =
@@ -710,6 +767,7 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
     assert.equal(writeCall.reasoning_effort, "max");
     const advertisedTools = writeCall.tools.map((tool) => tool.function.name);
     assert.ok(advertisedTools.includes("read_file"));
+    assert.ok(advertisedTools.includes("ask_user"));
     assert.ok(advertisedTools.includes("t3_thread_read"));
     assert.ok(advertisedTools.includes("send_to_user"));
     assert.ok(advertisedTools.includes("t3-code__read_file"));
@@ -730,7 +788,7 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
           message.params.update.sessionUpdate === "usage_update",
       );
     assert.ok(firstUsageUpdate, "expected an ACP usage_update after the model response");
-    assert.equal(firstUsageUpdate.params.update.used, 120);
+    assert.equal(firstUsageUpdate.params.update.used, 107);
     assert.equal(firstUsageUpdate.params.update.size, 65536);
     assert.equal(
       fs.readFileSync(path.join(workspace, "hello.txt"), "utf8"),
@@ -787,7 +845,7 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
         message.method === "session/update" &&
         message.params.update.sessionUpdate === "usage_update",
     );
-    assert.equal(replayUsage.params.update.used, 120);
+    assert.equal(replayUsage.params.update.used, 107);
     assert.equal(replayUsage.params.update.size, 65536);
     assert.ok(
       replay.some(
@@ -1148,6 +1206,150 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
       .at(-1);
     assert.match(elicitToolResult.content, /accept/);
     assert.match(elicitToolResult.content, /chosen/);
+
+    const permissionCount = () =>
+      client.incomingRequests.filter((entry) => entry.method === "session/request_permission").length;
+    const askUserUpdates = (start, toolCallId, status) =>
+      client.notifications
+        .slice(start)
+        .find(
+          (message) =>
+            message.method === "session/update" &&
+            message.params.update.sessionUpdate === "tool_call_update" &&
+            message.params.update.toolCallId === toolCallId &&
+            message.params.update.status === status,
+        );
+    const askUserToolResult = (userText) =>
+      model.calls
+        .filter((call) => lastUserText(call) === userText && hasToolResultAfterLastUser(call))
+        .at(-1)
+        ?.messages.filter((message) => message.role === "tool")
+        .at(-1);
+
+    const permissionBaseline = permissionCount();
+    const askRequests = [];
+    client.elicitationHandler = (request) => {
+      askRequests.push(request);
+      return { action: "accept", content: { answer: "blue" } };
+    };
+    const choiceStart = client.notifications.length;
+    const choiceResult = await client.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: "Ask user choice" }],
+    });
+    assert.equal(choiceResult.stopReason, "end_turn");
+    assert.equal(assistantTextSince(client, choiceStart), "Asked handled.");
+    const choiceRequest = askRequests.at(-1);
+    assert.ok(choiceRequest, "expected ask_user choice elicitation");
+    assert.equal(choiceRequest.method, "elicitation/create");
+    assert.equal(choiceRequest.params.sessionId, sessionId);
+    assert.equal(choiceRequest.params.mode, "form");
+    assert.equal(choiceRequest.params.message, "Pick a color");
+    assert.equal(choiceRequest.params.toolCallId, "call_ask_user_choice");
+    assert.equal(choiceRequest.params.requestedSchema.type, "object");
+    assert.deepEqual(choiceRequest.params.requestedSchema.required, ["answer"]);
+    assert.equal(choiceRequest.params.requestedSchema.properties.answer.type, "string");
+    assert.deepEqual(choiceRequest.params.requestedSchema.properties.answer.oneOf, [
+      { const: "red", title: "red" },
+      { const: "blue", title: "blue" },
+    ]);
+    const choiceToolCall = client.notifications
+      .slice(choiceStart)
+      .find(
+        (message) =>
+          message.method === "session/update" &&
+          message.params.update.sessionUpdate === "tool_call" &&
+          message.params.update.toolCallId === "call_ask_user_choice",
+      );
+    assert.ok(choiceToolCall, "expected an ACP tool_call for ask_user");
+    assert.equal(choiceToolCall.params.update.name, "ask_user");
+    assert.equal(choiceToolCall.params.update.kind, "other");
+    assert.equal(choiceToolCall.params.update.status, "pending");
+    assert.equal(choiceToolCall.params.update.title, "Ask user: Pick a color");
+    const choiceCompleted = askUserUpdates(choiceStart, "call_ask_user_choice", "completed");
+    assert.ok(choiceCompleted, "expected ask_user completed update");
+    assert.match(choiceCompleted.params.update.content[0].content.text, /User answered: blue/);
+    const choiceToolResult = askUserToolResult("Ask user choice");
+    assert.ok(choiceToolResult);
+    assert.equal(choiceToolResult.tool_call_id, "call_ask_user_choice");
+    assert.match(choiceToolResult.content, /User answered: blue/);
+    assert.equal(permissionCount(), permissionBaseline);
+
+    askRequests.length = 0;
+    client.elicitationHandler = (request) => {
+      askRequests.push(request);
+      return { action: "accept", content: { answer: "Ada" } };
+    };
+    const textStart = client.notifications.length;
+    const textResult = await client.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: "Ask user text" }],
+    });
+    assert.equal(textResult.stopReason, "end_turn");
+    assert.equal(assistantTextSince(client, textStart), "Asked handled.");
+    const textRequest = askRequests.at(-1);
+    assert.ok(textRequest);
+    assert.equal(textRequest.params.message, "What is your name?");
+    assert.equal(textRequest.params.toolCallId, "call_ask_user_text");
+    assert.equal(textRequest.params.requestedSchema.properties.answer.type, "string");
+    assert.equal("oneOf" in textRequest.params.requestedSchema.properties.answer, false);
+    assert.equal("enum" in textRequest.params.requestedSchema.properties.answer, false);
+    const textToolResult = askUserToolResult("Ask user text");
+    assert.ok(textToolResult);
+    assert.match(textToolResult.content, /User answered: Ada/);
+    assert.equal(permissionCount(), permissionBaseline);
+
+    askRequests.length = 0;
+    client.elicitationHandler = (request) => {
+      askRequests.push(request);
+      return { action: "decline" };
+    };
+    const declineStart = client.notifications.length;
+    const declineResult = await client.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: "Ask user decline" }],
+    });
+    assert.equal(declineResult.stopReason, "end_turn");
+    assert.equal(assistantTextSince(client, declineStart), "Asked handled.");
+    const declineRequest = askRequests.at(-1);
+    assert.ok(declineRequest);
+    assert.equal(declineRequest.params.message, "Proceed with plan?");
+    assert.equal(declineRequest.params.toolCallId, "call_ask_user_decline");
+    assert.deepEqual(declineRequest.params.requestedSchema.properties.answer.oneOf, [
+      { const: "yes", title: "yes" },
+      { const: "no", title: "no" },
+    ]);
+    const declinedUpdate = askUserUpdates(declineStart, "call_ask_user_decline", "failed");
+    assert.ok(declinedUpdate);
+    assert.match(declinedUpdate.params.update.content[0].content.text, /declined/);
+    const declineToolResult = askUserToolResult("Ask user decline");
+    assert.ok(declineToolResult);
+    assert.match(declineToolResult.content, /declined/);
+    assert.equal(permissionCount(), permissionBaseline);
+
+    askRequests.length = 0;
+    client.elicitationHandler = (request) => {
+      askRequests.push(request);
+      return { action: "cancel" };
+    };
+    const cancelAskStart = client.notifications.length;
+    const cancelAskResult = await client.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: "Ask user cancel" }],
+    });
+    assert.equal(cancelAskResult.stopReason, "end_turn");
+    assert.equal(assistantTextSince(client, cancelAskStart), "Asked handled.");
+    const cancelAskRequest = askRequests.at(-1);
+    assert.ok(cancelAskRequest);
+    assert.equal(cancelAskRequest.params.message, "Still there?");
+    assert.equal(cancelAskRequest.params.toolCallId, "call_ask_user_cancel");
+    const cancelledUpdate = askUserUpdates(cancelAskStart, "call_ask_user_cancel", "failed");
+    assert.ok(cancelledUpdate);
+    assert.match(cancelledUpdate.params.update.content[0].content.text, /cancelled/);
+    const cancelAskToolResult = askUserToolResult("Ask user cancel");
+    assert.ok(cancelAskToolResult);
+    assert.match(cancelAskToolResult.content, /cancelled/);
+    assert.equal(permissionCount(), permissionBaseline);
 
     const listed = await client.request("session/list", { cwd: workspace });
     const listedSession = listed.sessions.find((session) => session.sessionId === sessionId);

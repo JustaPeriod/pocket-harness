@@ -854,7 +854,10 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       const sessionId = context.params.sessionId;
       debugLog(config, `session/delete ${sessionId}`);
       const active = sessions.get(sessionId);
-      if (active !== undefined) active.deleted = true;
+      if (active !== undefined) {
+        active.deleted = true;
+        core.cancelBackgroundWork(active);
+      }
       activePromptControllers.get(sessionId)?.abort();
       activePromptControllers.delete(sessionId);
       sessions.delete(sessionId);
@@ -869,6 +872,8 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     .onRequest("session/close", (context) => {
       const sessionId = context.params.sessionId;
       debugLog(config, `session/close ${sessionId}`);
+      const active = sessions.get(sessionId);
+      if (active !== undefined) core.cancelBackgroundWork(active);
       activePromptControllers.get(sessionId)?.abort();
       activePromptControllers.delete(sessionId);
       sessions.delete(sessionId);

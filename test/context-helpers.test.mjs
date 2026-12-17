@@ -4,10 +4,15 @@ import assert from "node:assert/strict";
 import { HarnessCore } from "../dist/agent.js";
 import {
   COMPACTION_SYSTEM_PROMPT,
+  MAX_ARCHIVED_IMAGE_CHARS,
+  MAX_ARCHIVED_IMAGE_TOTAL_CHARS,
+  archiveMessagesForStorage,
   buildCompactionUserMessage,
   collectGroundingFacts,
+  compactArchivedImagePayloads,
   compactionThreshold,
   estimateMessageTokens,
+  resolvePrecomputeTrigger,
   resolveCompactionReserve,
   resolveKeepRecentTokens,
   resolveSummaryMaxTokens,
@@ -29,6 +34,8 @@ test("compaction defaults scale from a 1,048,576 token window", () => {
   assert.equal(resolveCompactionReserve(100_000, "20%", undefined), 20_000);
   assert.equal(resolveCompactionReserve(100_000, 30_000, 40_000), 40_000);
   assert.equal(resolveSummaryMaxTokens(131_072, 8_192, undefined), 4_096);
+  assert.equal(resolvePrecomputeTrigger(65_536, 49_152), 45_876);
+  assert.equal(resolvePrecomputeTrigger(1_048_576, 891_290), 838_862);
 });
 
 test("history split keeps whole recent turns and supports full compaction", () => {
@@ -164,4 +171,93 @@ test("tool pruning protects the newest tokens, requires savings, and archives th
   assert.equal(session.messages[3].content, newOutput);
   assert.equal(session.archivedMessages.length, 1);
   assert.equal(session.archivedMessages[0].content, oldOutput);
+});
+
+test("tool pruning runs newest eligible outputs first to preserve the prompt cache prefix", () => {
+  const core = new HarnessCore({}, {});
+  const oldOutput = "A".repeat(8_000);
+  const midOutput = "B".repeat(8_000);
+  const newOutput = "C".repeat(8_000);
+  const session = {
+    systemPrompt: "sys",
+    historySummary: undefined,
+    archivedMessages: [],
+    messages: [
+      { role: "user", content: "current" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id: "old_call",
+            type: "function",
+            function: { name: "read_file", arguments: JSON.stringify({ path: "a" }) },
+          },
+          {
+            id: "mid_call",
+            type: "function",
+            function: { name: "read_file", arguments: JSON.stringify({ path: "b" }) },
+          },
+          {
+            id: "new_call",
+            type: "function",
+            function: { name: "read_file", arguments: JSON.stringify({ path: "c" }) },
+          },
+        ],
+      },
+      { role: "tool", tool_call_id: "old_call", content: oldOutput },
+      { role: "tool", tool_call_id: "mid_call", content: midOutput },
+      { role: "tool", tool_call_id: "new_call", content: newOutput },
+    ],
+  };
+  const initial = core.currentContextTokens(session, []);
+  const changed = core.pruneOldToolOutputs(session, initial - 500, [], {
+    protectTokens: 1_000,
+    minSavingsTokens: 200,
+  });
+  assert.equal(changed, true);
+  assert.equal(session.messages[2].content, oldOutput);
+  assert.match(session.messages[3].content, /^\[Earlier tool output omitted/);
+  assert.equal(session.messages[4].content, newOutput);
+  assert.equal(session.archivedMessages.length, 1);
+  assert.equal(session.archivedMessages[0].content, midOutput);
+});
+
+test("archived image payloads are bounded per image and per session", () => {
+  const small = {
+    role: "user",
+    content: [
+      { type: "text", text: "see this" },
+      { type: "image", mimeType: "image/png", data: "AAAA" },
+    ],
+  };
+  const huge = {
+    role: "user",
+    content: [
+      { type: "image", mimeType: "image/jpeg", data: "A".repeat(MAX_ARCHIVED_IMAGE_CHARS + 1) },
+    ],
+  };
+  const archived = archiveMessagesForStorage([], [small, huge]);
+  assert.deepEqual(archived[0].content[1], { type: "image", mimeType: "image/png", data: "AAAA" });
+  assert.equal(archived[0].content[0].text, "see this");
+  assert.equal(archived[1].content[0].type, "text");
+  assert.match(archived[1].content[0].text, /Archived image omitted/);
+  assert.match(archived[1].content[0].text, /image\/jpeg/);
+  assert.match(archived[1].content[0].text, /sha256: [0-9a-f]{16}/);
+
+  const perImage = Math.floor(MAX_ARCHIVED_IMAGE_TOTAL_CHARS / 8);
+  const many = Array.from({ length: 9 }, () => ({
+    role: "user",
+    content: [{ type: "image", mimeType: "image/png", data: "B".repeat(perImage) }],
+  }));
+  const compacted = compactArchivedImagePayloads(many);
+  assert.equal(compacted.changed, true);
+  for (let index = 0; index < 8; index++) {
+    assert.equal(compacted.messages[index].content[0].type, "image");
+  }
+  assert.equal(compacted.messages[8].content[0].type, "text");
+  assert.match(compacted.messages[8].content[0].text, /Archived image omitted/);
+  const appended = archiveMessagesForStorage(compacted.messages.slice(0, 8), [many[8]]);
+  assert.equal(appended[0].content[0].type, "text");
+  assert.match(appended[0].content[0].text, /Archived image omitted/);
 });

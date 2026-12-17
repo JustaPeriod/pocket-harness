@@ -70,6 +70,7 @@ export interface HarnessConfig {
   modelEfforts: Record<string, ReasoningEffort[]>;
   contextWindow: number | undefined;
   autoCompact: boolean;
+  precomputeCompaction: boolean;
   compactBuffer: CompactBuffer | undefined;
   keepRecentTokens: number | undefined;
   summaryMaxTokens: number | undefined;
@@ -420,6 +421,7 @@ export function loadConfig(): LoadedConfig {
     modelEfforts: pickModelEffortMap(raw, issues),
     contextWindow: pickNumber("contextWindow", raw, issues, { integer: true, min: 256 }),
     autoCompact: pickBoolean("autoCompact", raw, issues) ?? true,
+    precomputeCompaction: pickBoolean("precomputeCompaction", raw, issues) ?? true,
     compactBuffer: pickCompactBuffer(raw, issues),
     keepRecentTokens: pickNumber("keepRecentTokens", raw, issues, { integer: true, min: 0 }),
     summaryMaxTokens: pickNumber("summaryMaxTokens", raw, issues, { integer: true, min: 1 }),
@@ -508,6 +510,7 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     }`,
     `contextWindow:      ${config.contextWindow ?? "(from model catalog when available)"}`,
     `autoCompact:        ${config.autoCompact}`,
+    `precomputeCompaction: ${config.precomputeCompaction}`,
     `compactBuffer:      ${config.compactBuffer ?? "(15% of window, at least 16384)"}`,
     `keepRecentTokens:   ${config.keepRecentTokens ?? "(1/16 of window, 65536 at 1048576)"}`,
     `summaryMaxTokens:   ${config.summaryMaxTokens ?? "(up to 50% of kept tail, capped by tail)"}`,

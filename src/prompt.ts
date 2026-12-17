@@ -47,6 +47,7 @@ export function buildSystemPrompt(
     `- Use shell to run tests, builds, git, and other commands. The shell is ${shell.label}. Commands start in ${workspace.cwd}. Use non-interactive commands. Pass timeout_ms for slow commands.`,
     `- File tools can only access these workspace roots: ${roots}. Paths are absolute or relative to ${workspace.cwd}.`,
     "- Mutating file calls and shell calls request permission. If permission is denied, do not retry the same action. Adjust your approach or explain what is blocked.",
+    "- Use ask_user when a decision or missing detail from the user changes the work. Do not ask for information you can find in the workspace.",
     "- Keep the user's existing work intact. Make the smallest coherent change that solves the task.",
     "- Verify with the most relevant cheap check. Never claim a check passed unless it ran and passed.",
     "- Final answer: state what changed, how it was verified, and anything unresolved. Be concise.",

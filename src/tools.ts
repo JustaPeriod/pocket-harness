@@ -183,7 +183,66 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "ask_user",
+      description:
+        "Ask the user a question through the client's form UI when a decision or missing detail is needed. Provide optional choices for a fixed selection, or omit choices for free text.",
+      parameters: {
+        type: "object",
+        properties: {
+          question: {
+            type: "string",
+            description: "Question or message to show the user.",
+          },
+          choices: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional choices for a single selection. Omit for free text.",
+          },
+        },
+        required: ["question"],
+        additionalProperties: false,
+      },
+    },
+  },
 ];
+
+export interface AskUserArgs {
+  question: string;
+  choices?: string[];
+}
+
+export function parseAskUserArgs(args: Record<string, unknown>): AskUserArgs {
+  const question = requiredString(args, "question");
+  if (question.trim().length === 0) {
+    throw new ToolInputError('Argument "question" cannot be empty.');
+  }
+  const rawChoices = args.choices;
+  let choices: string[] | undefined;
+  if (rawChoices !== undefined) {
+    if (!Array.isArray(rawChoices)) {
+      throw new ToolInputError('Argument "choices" must be an array of non-empty strings.');
+    }
+    if (rawChoices.length > 50) {
+      throw new ToolInputError('Argument "choices" accepts at most 50 entries.');
+    }
+    const parsed: string[] = [];
+    for (const entry of rawChoices) {
+      if (typeof entry !== "string" || entry.trim().length === 0) {
+        throw new ToolInputError('Argument "choices" must be an array of non-empty strings.');
+      }
+      const trimmed = entry.trim();
+      if (!parsed.includes(trimmed)) parsed.push(trimmed);
+    }
+    if (parsed.length > 0) choices = parsed;
+  }
+  return {
+    question: question.trim(),
+    ...(choices === undefined ? {} : { choices }),
+  };
+}
 
 interface ShellInfo {
   executable: string;
@@ -432,6 +491,19 @@ export function describeToolCall(
         kind: "execute",
         rawInput: { command, ...(args.timeout_ms === undefined ? {} : { timeout_ms: args.timeout_ms }) },
         requiresPermission: true,
+      };
+    }
+    case "ask_user": {
+      const input = parseAskUserArgs(args);
+      return {
+        name,
+        title: `Ask user: ${quotedPreview(input.question, 80)}`,
+        kind: "other",
+        rawInput: {
+          question: input.question,
+          ...(input.choices === undefined ? {} : { choices: input.choices }),
+        },
+        requiresPermission: false,
       };
     }
     default:
@@ -909,6 +981,8 @@ export async function executeTool(
         return await toolEditFile(args, context);
       case "shell":
         return await toolShell(args, context);
+      case "ask_user":
+        throw new ToolInputError("ask_user requires an interactive client host.");
       default:
         throw new ToolInputError(`Unknown tool "${name}".`);
     }
@@ -939,6 +1013,8 @@ export function toolKindForName(name: string): ToolKind {
       return "edit";
     case "shell":
       return "execute";
+    case "ask_user":
+      return "other";
     default:
       return "other";
   }

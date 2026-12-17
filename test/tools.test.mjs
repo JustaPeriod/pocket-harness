@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import {
+  TOOL_DEFINITIONS,
   ToolInputError,
   describeToolCall,
   detectShell,
@@ -72,6 +73,44 @@ test("workspace confines paths and follows extra roots and symlinks", () => {
   } finally {
     removeDir(root);
     removeDir(outside);
+  }
+});
+
+test("ask_user describes as a permission-free form tool and validates input", () => {
+  const root = tempDir("ask");
+  try {
+    const workspace = new Workspace(root);
+    const choicesDescriptor = describeToolCall(
+      "ask_user",
+      { question: "Pick one", choices: ["a", "b", "a"] },
+      workspace,
+    );
+    assert.equal(choicesDescriptor.kind, "other");
+    assert.equal(choicesDescriptor.requiresPermission, false);
+    assert.equal(choicesDescriptor.title, "Ask user: Pick one");
+    assert.deepEqual(choicesDescriptor.rawInput, {
+      question: "Pick one",
+      choices: ["a", "b"],
+    });
+    const freeDescriptor = describeToolCall("ask_user", { question: "What now?" }, workspace);
+    assert.equal(freeDescriptor.requiresPermission, false);
+    assert.deepEqual(freeDescriptor.rawInput, { question: "What now?" });
+    assert.throws(() => describeToolCall("ask_user", {}, workspace), ToolInputError);
+    assert.throws(
+      () => describeToolCall("ask_user", { question: "   " }, workspace),
+      ToolInputError,
+    );
+    assert.throws(
+      () => describeToolCall("ask_user", { question: "Q", choices: "a" }, workspace),
+      ToolInputError,
+    );
+    assert.throws(
+      () => describeToolCall("ask_user", { question: "Q", choices: ["a", ""] }, workspace),
+      ToolInputError,
+    );
+    assert.ok(TOOL_DEFINITIONS.some((definition) => definition.function.name === "ask_user"));
+  } finally {
+    removeDir(root);
   }
 });
 

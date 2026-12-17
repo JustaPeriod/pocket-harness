@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { HarnessCore } from "../dist/agent.js";
+import { estimateMessageTokens } from "../dist/context.js";
 import { SessionStore } from "../dist/sessionStore.js";
 
 function sse(payload) {
@@ -63,7 +64,7 @@ async function startFakeModel() {
     response.write(
       sse({
         choices: [],
-        usage: { prompt_tokens: 25_000, completion_tokens: 27_000, total_tokens: 52_000 },
+        usage: { prompt_tokens: 48_000, completion_tokens: 27_000, total_tokens: 75_000 },
       }),
     );
     response.end("data: [DONE]\n\n");
@@ -126,10 +127,16 @@ test("core tracks usage and compacts old turns automatically and on /compact", a
     const firstUsage = events
       .filter((event) => event.type === "usage_update")
       .at(-1);
-    assert.equal(firstUsage.used, 52000);
+    const firstAnswer = `First question answer ${"x".repeat(20_000)}`;
+    const expectedFirstUsage =
+      48_000 + estimateMessageTokens({ role: "assistant", content: firstAnswer }, session.tokenEstimateRatio);
+    assert.equal(firstUsage.used, expectedFirstUsage);
+    assert.ok(firstUsage.used < 75_000, "completion and reasoning tokens should not inflate context usage");
     assert.equal(firstUsage.size, 65536);
     assert.equal(events.some((event) => event.type === "compaction_started"), false);
-    assert.equal(session.contextUsedTokens, 52000);
+    assert.equal(session.contextUsedTokens, expectedFirstUsage);
+    assert.equal(session.providerPromptTokens, 48_000);
+    assert.equal(session.providerPromptMessageCount, 1);
 
     const secondStop = await core.prompt(session, { text: "Second question" }, host, signal);
     assert.equal(secondStop, "end_turn");
