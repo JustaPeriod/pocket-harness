@@ -1,0 +1,507 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import type { CompactBuffer } from "./context.js";
+import { APP_NAME } from "./version.js";
+
+export const REASONING_EFFORTS = ["off", "low", "medium", "high", "xhigh", "max"] as const;
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
+export type CompactionEffortSetting = "inherit" | ReasoningEffort;
+
+export function parseReasoningEffort(value: unknown): ReasoningEffort | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase();
+  return (REASONING_EFFORTS as readonly string[]).includes(normalized)
+    ? (normalized as ReasoningEffort)
+    : undefined;
+}
+
+export function parseModelReasoningEffort(value: unknown): ReasoningEffort | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase().replace(/[_\s]+/gu, "-");
+  const aliases: Record<string, ReasoningEffort> = {
+    none: "off",
+    disabled: "off",
+    minimal: "low",
+    min: "low",
+    "extra-high": "xhigh",
+    "x-high": "xhigh",
+    xhigh: "xhigh",
+    maximum: "max",
+  };
+  const aliased = aliases[normalized];
+  if (aliased !== undefined) return aliased;
+  return parseReasoningEffort(normalized);
+}
+
+export function parseCompactionEffortSetting(value: unknown): CompactionEffortSetting | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "inherit" || normalized === "inherited") return "inherit";
+  return parseModelReasoningEffort(normalized);
+}
+
+export interface HarnessConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  reasoningEffort: ReasoningEffort | undefined;
+  compactionModel: string[];
+  compactionModels: Record<string, string[]>;
+  modelRoles: Record<string, string[]>;
+  compactionEffort: CompactionEffortSetting;
+  modelEfforts: Record<string, ReasoningEffort[]>;
+  contextWindow: number | undefined;
+  autoCompact: boolean;
+  compactBuffer: CompactBuffer | undefined;
+  keepRecentTokens: number | undefined;
+  summaryMaxTokens: number | undefined;
+  maxSteps: number;
+  maxTokens: number | undefined;
+  temperature: number | undefined;
+  requestTimeoutMs: number;
+  shellTimeoutMs: number;
+  dataDir: string;
+  debug: boolean;
+}
+
+export interface LoadedConfig {
+  config: HarnessConfig;
+  sources: string[];
+  issues: string[];
+  warnings: string[];
+}
+
+const PROJECT_ROOT = fileURLToPath(new URL("..", import.meta.url));
+const USER_HOME_DIR = path.join(os.homedir(), ".pocket-harness");
+
+function parseBoolean(value: string): boolean | undefined {
+  const normalized = value.trim().toLowerCase();
+  if (["1", "true", "yes", "on"].includes(normalized)) return true;
+  if (["0", "false", "no", "off"].includes(normalized)) return false;
+  return undefined;
+}
+
+function loadDotEnv(filePath: string, loaded: string[]): void {
+  if (!fs.existsSync(filePath)) return;
+  let text: string;
+  try {
+    text = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return;
+  }
+  loaded.push(filePath);
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0 || line.startsWith("#")) continue;
+    const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+    if (!match) continue;
+    const key = match[1]!;
+    let value = match[2]!.trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      value = value.slice(1, -1);
+    } else {
+      const commentAt = value.indexOf(" #");
+      if (commentAt >= 0) value = value.slice(0, commentAt).trimEnd();
+    }
+    if (process.env[key] === undefined) process.env[key] = value;
+  }
+}
+
+function readJsonObject(filePath: string, loaded: string[], issues: string[]): Record<string, unknown> {
+  if (!fs.existsSync(filePath)) return {};
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      issues.push(`${filePath} must contain a JSON object.`);
+      return {};
+    }
+    loaded.push(filePath);
+    return parsed as Record<string, unknown>;
+  } catch (error) {
+    issues.push(`Could not read ${filePath}: ${errorMessage(error)}`);
+    return {};
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function envValue(name: string): string | undefined {
+  const value = process.env[name];
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  return trimmed.length === 0 ? undefined : trimmed;
+}
+
+function envName(key: string): string {
+  return `POCKET_HARNESS_${key.replace(/[A-Z]/g, (letter) => `_${letter}`).toUpperCase()}`;
+}
+
+function pickString(
+  key: string,
+  raw: Record<string, unknown>,
+  issues: string[],
+): string | undefined {
+  const fromEnv = envValue(envName(key));
+  if (fromEnv !== undefined) return fromEnv;
+  const value = raw[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") {
+    issues.push(`${envName(key)} must be a string.`);
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length === 0 ? undefined : trimmed;
+}
+
+function pickNumber(
+  key: string,
+  raw: Record<string, unknown>,
+  issues: string[],
+  options: { integer?: boolean; min?: number; max?: number } = {},
+): number | undefined {
+  const fromEnv = envValue(envName(key));
+  const candidate: unknown = fromEnv !== undefined ? Number(fromEnv) : raw[key];
+  if (candidate === undefined) return undefined;
+  if (typeof candidate !== "number" || !Number.isFinite(candidate)) {
+    issues.push(`${envName(key)} must be a number.`);
+    return undefined;
+  }
+  if (options.integer && !Number.isInteger(candidate)) {
+    issues.push(`${envName(key)} must be an integer.`);
+    return undefined;
+  }
+  if (options.min !== undefined && candidate < options.min) {
+    issues.push(`${envName(key)} must be at least ${options.min}.`);
+    return undefined;
+  }
+  if (options.max !== undefined && candidate > options.max) {
+    issues.push(`${envName(key)} must be at most ${options.max}.`);
+    return undefined;
+  }
+  return candidate;
+}
+
+function pickCompactBuffer(
+  raw: Record<string, unknown>,
+  issues: string[],
+): CompactBuffer | undefined {
+  const fromEnv = envValue("POCKET_HARNESS_COMPACT_BUFFER");
+  const candidate: unknown = fromEnv !== undefined ? fromEnv : raw.compactBuffer;
+  if (candidate === undefined) return undefined;
+  if (typeof candidate === "number") {
+    if (Number.isFinite(candidate) && candidate >= 0) return candidate;
+    issues.push(
+      "POCKET_HARNESS_COMPACT_BUFFER must be a non-negative token count or a percentage from 1% to 99%.",
+    );
+    return undefined;
+  }
+  if (typeof candidate !== "string") {
+    issues.push(
+      "POCKET_HARNESS_COMPACT_BUFFER must be a non-negative token count or a percentage from 1% to 99%.",
+    );
+    return undefined;
+  }
+  const trimmed = candidate.trim();
+  if (trimmed.length === 0) return undefined;
+  if (/^\d+(?:\.\d+)?$/u.test(trimmed)) {
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric) && numeric >= 0) return numeric;
+  }
+  const percent = /^(\d+(?:\.\d+)?)%$/u.exec(trimmed);
+  if (percent !== null) {
+    const value = Number(percent[1]);
+    if (Number.isFinite(value) && value >= 1 && value < 100) return `${value}%`;
+  }
+  issues.push(
+    "POCKET_HARNESS_COMPACT_BUFFER must be a non-negative token count or a percentage from 1% to 99%.",
+  );
+  return undefined;
+}
+
+function parseModelRefList(
+  value: unknown,
+  label: string,
+  issues: string[],
+): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length === 0 ? [] : [trimmed];
+  }
+  if (Array.isArray(value)) {
+    const refs: string[] = [];
+    for (const entry of value) {
+      if (typeof entry !== "string" || entry.trim().length === 0) {
+        issues.push(`${label} entries must be non-empty strings.`);
+        continue;
+      }
+      refs.push(entry.trim());
+    }
+    return refs;
+  }
+  issues.push(`${label} must be a model id or an array of model ids.`);
+  return undefined;
+}
+
+function pickModelRefList(
+  key: string,
+  raw: Record<string, unknown>,
+  issues: string[],
+): string[] {
+  const fromEnv = envValue(envName(key));
+  if (fromEnv !== undefined) {
+    const refs = fromEnv
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0);
+    if (refs.length > 0) return refs;
+  }
+  return parseModelRefList(raw[key], envName(key), issues) ?? [];
+}
+
+function pickModelRefMap(
+  key: string,
+  raw: Record<string, unknown>,
+  issues: string[],
+): Record<string, string[]> {
+  const value = raw[key];
+  if (value === undefined) return {};
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    issues.push(`${key} must be an object mapping names to model ids or arrays of model ids.`);
+    return {};
+  }
+  const result: Record<string, string[]> = {};
+  for (const [name, entry] of Object.entries(value as Record<string, unknown>)) {
+    const trimmedName = name.trim();
+    if (trimmedName.length === 0) continue;
+    const refs = parseModelRefList(entry, `${key}.${name}`, issues);
+    if (refs !== undefined && refs.length > 0) result[trimmedName] = refs;
+  }
+  return result;
+}
+
+function pickModelEffortMap(
+  raw: Record<string, unknown>,
+  issues: string[],
+): Record<string, ReasoningEffort[]> {
+  const value = raw.modelEfforts;
+  if (value === undefined) return {};
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    issues.push("modelEfforts must be an object mapping model ids to arrays of effort levels.");
+    return {};
+  }
+  const result: Record<string, ReasoningEffort[]> = {};
+  for (const [modelId, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (!Array.isArray(entry)) {
+      issues.push(`modelEfforts.${modelId} must be an array of effort levels.`);
+      continue;
+    }
+    const efforts: ReasoningEffort[] = [];
+    for (const effortValue of entry) {
+      const effort = parseModelReasoningEffort(effortValue);
+      if (effort === undefined) {
+        issues.push(`modelEfforts.${modelId} contains an unknown effort level: ${String(effortValue)}`);
+        continue;
+      }
+      if (!efforts.includes(effort)) efforts.push(effort);
+    }
+    if (efforts.length > 0) result[modelId.trim()] = efforts;
+  }
+  return result;
+}
+
+function pickCompactionEffort(
+  raw: Record<string, unknown>,
+  issues: string[],
+): CompactionEffortSetting {
+  const fromEnv = envValue("POCKET_HARNESS_COMPACTION_EFFORT");
+  const candidate: unknown = fromEnv !== undefined ? fromEnv : raw.compactionEffort;
+  if (candidate === undefined) return "inherit";
+  const parsed = parseCompactionEffortSetting(candidate);
+  if (parsed !== undefined) return parsed;
+  issues.push(
+    "POCKET_HARNESS_COMPACTION_EFFORT must be inherit, off, low, medium, high, xhigh, or max.",
+  );
+  return "inherit";
+}
+
+function pickBoolean(
+  key: string,
+  raw: Record<string, unknown>,
+  issues: string[],
+): boolean | undefined {
+  const fromEnv = envValue(envName(key));
+  if (fromEnv !== undefined) {
+    const parsed = parseBoolean(fromEnv);
+    if (parsed === undefined) {
+      issues.push(`${envName(key)} must be true/false or 1/0.`);
+      return undefined;
+    }
+    return parsed;
+  }
+  const value = raw[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    issues.push(`${envName(key)} must be a boolean.`);
+    return undefined;
+  }
+  return value;
+}
+
+export function loadConfig(): LoadedConfig {
+  const sources: string[] = [];
+  const issues: string[] = [];
+  const warnings: string[] = [];
+
+  loadDotEnv(path.join(PROJECT_ROOT, ".env"), sources);
+  loadDotEnv(path.join(USER_HOME_DIR, ".env"), sources);
+
+  const dataDirInput =
+    envValue("POCKET_HARNESS_DATA_DIR") ??
+    path.join(os.homedir(), APP_NAME);
+  const dataDir = path.isAbsolute(dataDirInput)
+    ? dataDirInput
+    : path.resolve(os.homedir(), dataDirInput);
+
+  const raw: Record<string, unknown> = {
+    ...readJsonObject(path.join(USER_HOME_DIR, "config.json"), sources, issues),
+    ...readJsonObject(path.join(PROJECT_ROOT, "config.json"), sources, issues),
+  };
+
+  const reasoningRaw = pickString("reasoningEffort", raw, issues);
+  const reasoningEffort = parseReasoningEffort(reasoningRaw);
+  if (reasoningRaw !== undefined && reasoningEffort === undefined) {
+    issues.push(`POCKET_HARNESS_REASONING_EFFORT must be one of ${REASONING_EFFORTS.join(", ")}.`);
+  }
+
+  const parsed: HarnessConfig = {
+    baseUrl: pickString("baseUrl", raw, issues) ?? "",
+    apiKey: pickString("apiKey", raw, issues) ?? "",
+    model: pickString("model", raw, issues) ?? "",
+    reasoningEffort,
+    compactionModel: pickModelRefList("compactionModel", raw, issues),
+    compactionModels: pickModelRefMap("compactionModels", raw, issues),
+    modelRoles: pickModelRefMap("modelRoles", raw, issues),
+    compactionEffort: pickCompactionEffort(raw, issues),
+    modelEfforts: pickModelEffortMap(raw, issues),
+    contextWindow: pickNumber("contextWindow", raw, issues, { integer: true, min: 256 }),
+    autoCompact: pickBoolean("autoCompact", raw, issues) ?? true,
+    compactBuffer: pickCompactBuffer(raw, issues),
+    keepRecentTokens: pickNumber("keepRecentTokens", raw, issues, { integer: true, min: 0 }),
+    summaryMaxTokens: pickNumber("summaryMaxTokens", raw, issues, { integer: true, min: 1 }),
+    maxSteps: pickNumber("maxSteps", raw, issues, { integer: true, min: 1, max: 200 }) ?? 32,
+    maxTokens: pickNumber("maxTokens", raw, issues, { integer: true, min: 1 }),
+    temperature: pickNumber("temperature", raw, issues, { min: 0, max: 2 }),
+    requestTimeoutMs:
+      pickNumber("requestTimeoutMs", raw, issues, { integer: true, min: 1000 }) ?? 180_000,
+    shellTimeoutMs:
+      pickNumber("shellTimeoutMs", raw, issues, { integer: true, min: 1000 }) ?? 120_000,
+    dataDir,
+    debug: pickBoolean("debug", raw, issues) ?? false,
+  };
+
+  if (parsed.baseUrl.length === 0) {
+    issues.push("POCKET_HARNESS_BASE_URL is not set.");
+  } else {
+    try {
+      const url = new URL(parsed.baseUrl);
+      if (url.protocol !== "http:" && url.protocol !== "https:") {
+        issues.push("POCKET_HARNESS_BASE_URL must start with http:// or https://.");
+      }
+    } catch {
+      issues.push("POCKET_HARNESS_BASE_URL is not a valid URL.");
+    }
+  }
+  if (parsed.model.length === 0) {
+    issues.push("POCKET_HARNESS_MODEL is not set.");
+  }
+  if (parsed.apiKey.length === 0 && parsed.baseUrl.length > 0) {
+    try {
+      const host = new URL(parsed.baseUrl).hostname.toLowerCase();
+      const local = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+      if (!local) warnings.push("POCKET_HARNESS_API_KEY is empty; remote endpoints usually need one.");
+    } catch {
+      // The URL issue is already reported above.
+    }
+  }
+
+  return { config: parsed, sources, issues, warnings };
+}
+
+export function configIssues(config: HarnessConfig, issues: string[]): string[] {
+  const all = [...issues];
+  if (config.baseUrl.length === 0 && !all.some((issue) => issue.includes("BASE_URL"))) {
+    all.push("POCKET_HARNESS_BASE_URL is not set.");
+  }
+  if (config.model.length === 0 && !all.some((issue) => issue.includes("_MODEL"))) {
+    all.push("POCKET_HARNESS_MODEL is not set.");
+  }
+  return all;
+}
+
+export function formatConfigForDoctor(loaded: LoadedConfig): string {
+  const { config } = loaded;
+  const lines = [
+    `baseUrl:            ${config.baseUrl || "(unset)"}`,
+    `model:              ${config.model || "(unset)"}`,
+    `apiKey:             ${config.apiKey ? `set (${config.apiKey.length} chars)` : "(unset)"}`,
+    `reasoningEffort:    ${config.reasoningEffort ?? "(provider default)"}`,
+    `compactionModel:    ${config.compactionModel.length > 0 ? config.compactionModel.join(", ") : "(active session model)"}`,
+    `compactionModels:   ${
+      Object.keys(config.compactionModels).length > 0
+        ? Object.entries(config.compactionModels)
+            .map(([source, targets]) => `${source} -> ${targets.join(", ")}`)
+            .join("; ")
+        : "(none)"
+    }`,
+    `modelRoles:         ${
+      Object.keys(config.modelRoles).length > 0
+        ? Object.entries(config.modelRoles)
+            .map(([role, targets]) => `${role} -> ${targets.join(", ")}`)
+            .join("; ")
+        : "(none)"
+    }`,
+    `compactionEffort:   ${config.compactionEffort}`,
+    `modelEfforts:       ${
+      Object.keys(config.modelEfforts).length > 0
+        ? Object.entries(config.modelEfforts)
+            .map(([model, efforts]) => `${model} -> ${efforts.join(", ")}`)
+            .join("; ")
+        : "(catalog when available)"
+    }`,
+    `contextWindow:      ${config.contextWindow ?? "(from model catalog when available)"}`,
+    `autoCompact:        ${config.autoCompact}`,
+    `compactBuffer:      ${config.compactBuffer ?? "(15% of window, at least 16384)"}`,
+    `keepRecentTokens:   ${config.keepRecentTokens ?? "(1/16 of window, 65536 at 1048576)"}`,
+    `summaryMaxTokens:   ${config.summaryMaxTokens ?? "(up to 50% of kept tail, capped by tail)"}`,
+    `maxSteps:           ${config.maxSteps}`,
+    `maxTokens:          ${config.maxTokens ?? "(provider default)"}`,
+    `temperature:        ${config.temperature ?? "(provider default)"}`,
+    `requestTimeoutMs:   ${config.requestTimeoutMs}`,
+    `shellTimeoutMs:     ${config.shellTimeoutMs}`,
+    `dataDir:            ${config.dataDir}`,
+    `debug:              ${config.debug}`,
+    `config sources:     ${loaded.sources.length > 0 ? loaded.sources.join(", ") : "(none)"}`,
+  ];
+  if (loaded.issues.length > 0) {
+    lines.push("", "Issues:");
+    for (const issue of loaded.issues) lines.push(`  - ${issue}`);
+  }
+  if (loaded.warnings.length > 0) {
+    lines.push("", "Warnings:");
+    for (const warning of loaded.warnings) lines.push(`  - ${warning}`);
+  }
+  return lines.join("\n");
+}
+
+export function projectRoot(): string {
+  return PROJECT_ROOT;
+}

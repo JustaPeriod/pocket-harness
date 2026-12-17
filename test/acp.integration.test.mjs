@@ -1,0 +1,880 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as http from "node:http";
+import * as os from "node:os";
+import * as path from "node:path";
+import * as readline from "node:readline";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CLI = path.join(ROOT, "dist", "cli.js");
+const FAKE_MCP_SERVER = path.join(ROOT, "test", "fixtures", "fake-mcp-server.mjs");
+
+function fakeMcpServers(logPath) {
+  return [
+    {
+      name: "t3-code",
+      command: process.execPath,
+      args: [FAKE_MCP_SERVER],
+      env: [{ name: "FAKE_MCP_LOG", value: logPath }],
+    },
+  ];
+}
+
+async function readRequestBody(request) {
+  let text = "";
+  for await (const chunk of request) text += chunk.toString();
+  return text.length === 0 ? undefined : JSON.parse(text);
+}
+
+function sse(payload) {
+  return `data: ${JSON.stringify(payload)}\n\n`;
+}
+
+function finishStream(response) {
+  response.write(
+    sse({
+      choices: [],
+      usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+    }),
+  );
+  response.end("data: [DONE]\n\n");
+}
+
+function lastUserText(body) {
+  for (let index = body.messages.length - 1; index >= 0; index--) {
+    const message = body.messages[index];
+    if (message.role === "user") return message.content;
+  }
+  return "";
+}
+
+function hasToolResultAfterLastUser(body) {
+  for (let index = body.messages.length - 1; index >= 0; index--) {
+    const message = body.messages[index];
+    if (message.role === "user") return false;
+    if (message.role === "tool") return true;
+  }
+  return false;
+}
+
+async function startFakeModel() {
+  const sockets = new Set();
+  const calls = [];
+  let resolveCancelStarted;
+  const cancelStarted = new Promise((resolve) => {
+    resolveCancelStarted = resolve;
+  });
+
+  const server = http.createServer(async (request, response) => {
+    if (request.method === "GET" && request.url === "/v1/models") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          data: [
+            {
+              id: "fake-model",
+              name: "Fake Model",
+              context_length: 65536,
+              supported_endpoints: ["/chat/completions"],
+            },
+            {
+              id: "other-model",
+              name: "Other Model",
+              context_length: 65536,
+              supported_endpoints: ["/chat/completions", "/responses"],
+            },
+            {
+              id: "messages-only",
+              name: "Messages Only",
+              supported_endpoints: ["/messages"],
+            },
+            {
+              id: "responses-only",
+              name: "Responses Only",
+              supported_endpoints: ["/responses"],
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    const body = await readRequestBody(request);
+    calls.push(body);
+    const userText = lastUserText(body);
+
+    if (Array.isArray(body.tools) && body.tools.length === 0) {
+      const lastMessage = Array.isArray(body.messages) ? body.messages.at(-1) : undefined;
+      const instructionText =
+        typeof lastMessage?.content === "string" ? lastMessage.content : "";
+      const summary = instructionText.includes("preserve tests")
+        ? "Compacted summary: earlier work and tests preserved."
+        : "Compacted summary: earlier work preserved.";
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(sse({ choices: [{ index: 0, delta: { content: summary } }] }));
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+      finishStream(response);
+      return;
+    }
+
+    if (userText === "Cancel me") {
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(
+        sse({
+          choices: [{ index: 0, delta: { content: "Starting a long answer" } }],
+        }),
+      );
+      resolveCancelStarted();
+      return;
+    }
+
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+
+    if (userText === "Create hello.txt") {
+      if (!hasToolResultAfterLastUser(body)) {
+        response.write(
+          sse({
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call_write_1",
+                      type: "function",
+                      function: {
+                        name: "write_file",
+                        arguments: JSON.stringify({
+                          path: "hello.txt",
+                          content: "hello from pocket harness\n",
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+        response.write(
+          sse({
+            choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+          }),
+        );
+        finishStream(response);
+        return;
+      }
+      response.write(
+        sse({
+          choices: [{ index: 0, delta: { content: "Created hello.txt." } }],
+        }),
+      );
+      response.write(
+        sse({
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        }),
+      );
+      finishStream(response);
+      return;
+    }
+
+    if (userText === "Use T3 tool") {
+      if (!hasToolResultAfterLastUser(body)) {
+        response.write(
+          sse({
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call_t3_tool",
+                      type: "function",
+                      function: {
+                        name: "t3_thread_read",
+                        arguments: JSON.stringify({ threadId: "thread-123" }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+        response.write(
+          sse({
+            choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+          }),
+        );
+        finishStream(response);
+        return;
+      }
+      response.write(
+        sse({
+          choices: [{ index: 0, delta: { content: "T3 tool result received." } }],
+        }),
+      );
+      response.write(
+        sse({
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        }),
+      );
+      finishStream(response);
+      return;
+    }
+
+    if (userText === "Continue after load") {
+      response.write(
+        sse({
+          choices: [{ index: 0, delta: { content: "Continued after load." } }],
+        }),
+      );
+      response.write(
+        sse({
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        }),
+      );
+      finishStream(response);
+      return;
+    }
+
+    response.write(
+      sse({
+        choices: [{ index: 0, delta: { content: "ok" } }],
+      }),
+    );
+    response.write(
+      sse({
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+      }),
+    );
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}/v1`,
+    calls,
+    cancelStarted,
+    async close() {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+class AcpClient {
+  constructor(environment) {
+    this.child = spawn(process.execPath, [CLI, "acp"], {
+      cwd: ROOT,
+      env: { ...process.env, ...environment },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.pending = new Map();
+    this.nextId = 1;
+    this.notifications = [];
+    this.incomingRequests = [];
+    this.waiters = new Set();
+    this.stderr = "";
+    this.parseErrors = [];
+    this.permissionHandler = (request) => ({
+      outcome: { outcome: "selected", optionId: "allow-once" },
+    });
+    this.child.stderr.on("data", (chunk) => {
+      this.stderr += chunk.toString();
+    });
+    this.rl = readline.createInterface({ input: this.child.stdout });
+    this.rl.on("line", (line) => this.onLine(line));
+    this.exited = new Promise((resolve) => {
+      this.child.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+  }
+
+  write(message) {
+    this.child.stdin.write(`${JSON.stringify(message)}\n`);
+  }
+
+  onLine(line) {
+    if (line.trim().length === 0) return;
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch (error) {
+      this.parseErrors.push({ line, error: error.message });
+      return;
+    }
+    if (
+      message.id !== undefined &&
+      message.id !== null &&
+      (Object.prototype.hasOwnProperty.call(message, "result") ||
+        Object.prototype.hasOwnProperty.call(message, "error"))
+    ) {
+      const pending = this.pending.get(message.id);
+      if (pending !== undefined) {
+        this.pending.delete(message.id);
+        clearTimeout(pending.timer);
+        if (message.error !== undefined) {
+          const error = new Error(message.error.message ?? "RPC error");
+          error.code = message.error.code;
+          error.data = message.error.data;
+          pending.reject(error);
+        } else {
+          pending.resolve(message.result);
+        }
+      }
+      return;
+    }
+    if (message.method === undefined) return;
+    if (message.id !== undefined && message.id !== null) {
+      this.incomingRequests.push({ method: message.method, params: message.params });
+      if (message.method === "session/request_permission") {
+        this.write({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: this.permissionHandler({ method: message.method, params: message.params }),
+        });
+      } else {
+        this.write({
+          jsonrpc: "2.0",
+          id: message.id,
+          error: { code: -32601, message: `Method not found: ${message.method}` },
+        });
+      }
+      return;
+    }
+    this.notifications.push(message);
+    for (const waiter of [...this.waiters]) {
+      if (waiter.predicate(message)) {
+        this.waiters.delete(waiter);
+        clearTimeout(waiter.timer);
+        waiter.resolve(message);
+      }
+    }
+  }
+
+  request(method, params, timeoutMs = 10_000) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Timed out waiting for ${method}. stderr:\n${this.stderr}`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.write({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  notify(method, params) {
+    this.write({ jsonrpc: "2.0", method, params });
+  }
+
+  waitForNotification(predicate, timeoutMs = 5000) {
+    const existing = this.notifications.find(predicate);
+    if (existing !== undefined) return Promise.resolve(existing);
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        predicate,
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          this.waiters.delete(waiter);
+          reject(new Error(`Timed out waiting for notification. stderr:\n${this.stderr}`));
+        }, timeoutMs),
+      };
+      this.waiters.add(waiter);
+    });
+  }
+
+  async close() {
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error("Client closed"));
+    }
+    this.pending.clear();
+    this.rl.close();
+    this.child.stdin.end();
+    const exited = await Promise.race([
+      this.exited.then(() => true),
+      new Promise((resolve) => setTimeout(() => resolve(false), 1000)),
+    ]);
+    if (!exited) {
+      this.child.kill();
+      await this.exited;
+    }
+  }
+}
+
+function t3InitializeParams() {
+  return {
+    protocolVersion: 2,
+    capabilities: {},
+    info: { name: "t3-code", version: "0.0.0" },
+    clientCapabilities: {
+      fs: { readTextFile: true, writeTextFile: false },
+      terminal: true,
+      session: { notices: {}, compaction: {} },
+    },
+    clientInfo: { name: "t3-code", version: "0.0.0" },
+  };
+}
+
+function serverEnvironment(baseUrl, dataDir) {
+  return {
+    POCKET_HARNESS_BASE_URL: baseUrl,
+    POCKET_HARNESS_API_KEY: "test-key",
+    POCKET_HARNESS_MODEL: "fake-model",
+    POCKET_HARNESS_REASONING_EFFORT: "high",
+    POCKET_HARNESS_DATA_DIR: dataDir,
+    POCKET_HARNESS_DEBUG: "0",
+  };
+}
+
+test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels turns", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-acp-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-data-"));
+  const mcpLogPath = path.join(dataDir, "mcp-calls.jsonl");
+  const model = await startFakeModel();
+  const env = serverEnvironment(model.baseUrl, dataDir);
+  const mcpServers = fakeMcpServers(mcpLogPath);
+  let client;
+  let secondClient;
+
+  try {
+    client = new AcpClient(env);
+    const initialized = await client.request("initialize", t3InitializeParams());
+    assert.equal(initialized.protocolVersion, 1);
+    assert.equal(initialized.info, undefined);
+    assert.equal(initialized.agentInfo.name, "pocket-harness");
+    assert.equal(initialized.agentCapabilities.loadSession, true);
+    assert.equal(initialized.agentCapabilities.promptCapabilities.embeddedContext, true);
+
+    const newSession = await client.request("session/new", {
+      cwd: workspace,
+      mcpServers,
+    });
+    assert.match(newSession.sessionId, /^ph_[a-z0-9]+$/u);
+    const commandsNotification = client.notifications.find(
+      (message) =>
+        message.method === "session/update" &&
+        message.params.update.sessionUpdate === "available_commands_update",
+    );
+    assert.ok(commandsNotification, "expected advertised ACP commands");
+    assert.deepEqual(
+      commandsNotification.params.update.availableCommands.map((command) => command.name),
+      ["compact"],
+    );
+    const modelOption = newSession.configOptions.find((option) => option.id === "model");
+    assert.ok(modelOption, "expected a model config option");
+    assert.equal(modelOption.category, "model");
+    assert.equal(modelOption.type, "select");
+    assert.equal(modelOption.currentValue, "fake-model");
+    assert.deepEqual(
+      modelOption.options.map((option) => option.value),
+      ["fake-model", "other-model"],
+    );
+    const effortOption = newSession.configOptions.find(
+      (option) => option.id === "reasoning_effort",
+    );
+    assert.ok(effortOption, "expected a reasoning effort config option");
+    assert.equal(effortOption.category, "thought_level");
+    assert.equal(effortOption.currentValue, "high");
+    assert.deepEqual(
+      effortOption.options.map((option) => option.value),
+      ["off", "low", "medium", "high", "xhigh", "max"],
+    );
+
+    const switchedModel = await client.request("session/set_config_option", {
+      sessionId: newSession.sessionId,
+      configId: "model",
+      value: "other-model",
+    });
+    assert.equal(
+      switchedModel.configOptions.find((option) => option.id === "model").currentValue,
+      "other-model",
+    );
+    const switchedEffort = await client.request("session/set_config_option", {
+      sessionId: newSession.sessionId,
+      configId: "reasoning_effort",
+      value: "max",
+    });
+    assert.equal(
+      switchedEffort.configOptions.find((option) => option.id === "reasoning_effort")
+        .currentValue,
+      "max",
+    );
+    await assert.rejects(
+      client.request("session/set_config_option", {
+        sessionId: newSession.sessionId,
+        configId: "model",
+        value: "messages-only",
+      }),
+      (error) => error.code === -32602,
+    );
+    await assert.rejects(
+      client.request("session/set_config_option", {
+        sessionId: newSession.sessionId,
+        configId: "reasoning_effort",
+        value: "none",
+      }),
+      (error) => error.code === -32602,
+    );
+
+    const promptPromise = client.request("session/prompt", {
+      sessionId: newSession.sessionId,
+      prompt: [{ type: "text", text: "Create hello.txt" }],
+    });
+    const promptResult = await promptPromise;
+    assert.equal(promptResult.stopReason, "end_turn");
+
+    const permission = client.incomingRequests.find(
+      (entry) => entry.method === "session/request_permission",
+    );
+    assert.ok(permission, `expected permission request; stderr:\n${client.stderr}`);
+    assert.equal(permission.params.sessionId, newSession.sessionId);
+    assert.equal(permission.params.toolCall.kind, "edit");
+    assert.equal(permission.params.toolCall.name, undefined);
+    assert.equal(
+      permission.params.toolCall.locations[0].path,
+      path.join(fs.realpathSync.native(workspace), "hello.txt"),
+    );
+    assert.equal(
+      permission.params.toolCall.rawInput.path,
+      path.join(fs.realpathSync.native(workspace), "hello.txt"),
+    );
+
+    const toolCallNotification = await client.waitForNotification(
+      (message) =>
+        message.method === "session/update" &&
+        message.params.update.sessionUpdate === "tool_call" &&
+        message.params.update.name === "write_file" &&
+        message.params.update.status === "pending",
+    );
+    const toolCallId = toolCallNotification.params.update.toolCallId;
+    assert.equal(toolCallNotification.params.update.kind, "edit");
+
+    const completedToolCall = await client.waitForNotification(
+      (message) =>
+        message.method === "session/update" &&
+        message.params.update.sessionUpdate === "tool_call_update" &&
+        message.params.update.toolCallId === toolCallId &&
+        message.params.update.status === "completed",
+    );
+    assert.equal(completedToolCall.params.update.content[0].type, "diff");
+    assert.equal(completedToolCall.params.update.content[0].newText, "hello from pocket harness\n");
+    assert.equal(
+      completedToolCall.params.update.content[0].path,
+      path.join(fs.realpathSync.native(workspace), "hello.txt"),
+    );
+
+    const finalText = client.notifications
+      .filter(
+        (message) =>
+          message.method === "session/update" &&
+          message.params.update.sessionUpdate === "agent_message_chunk",
+      )
+      .map((message) => message.params.update.content.text)
+      .join("");
+    const writeCall = model.calls.find(
+      (call) =>
+        lastUserText(call) === "Create hello.txt" && !hasToolResultAfterLastUser(call),
+    );
+    assert.ok(writeCall, "expected the first model call for the write turn");
+    assert.equal(writeCall.model, "other-model");
+    assert.equal(writeCall.reasoning_effort, "max");
+    const advertisedTools = writeCall.tools.map((tool) => tool.function.name);
+    assert.ok(advertisedTools.includes("read_file"));
+    assert.ok(advertisedTools.includes("t3_thread_read"));
+    assert.ok(advertisedTools.includes("send_to_user"));
+    assert.ok(advertisedTools.includes("t3-code__read_file"));
+    const t3ToolDefinition = writeCall.tools.find(
+      (tool) => tool.function.name === "t3_thread_read",
+    );
+    assert.equal(t3ToolDefinition.function.description, "Read a T3 Code thread and return its state.");
+    assert.equal(t3ToolDefinition.function.parameters.properties.threadId.type, "string");
+    assert.deepEqual(t3ToolDefinition.function.parameters.required, ["threadId"]);
+    const builtinReadFile = writeCall.tools.find((tool) => tool.function.name === "read_file");
+    assert.match(builtinReadFile.function.description, /Read a text file/);
+    assert.equal(finalText, "Created hello.txt.");
+    const firstUsageUpdate = [...client.notifications]
+      .reverse()
+      .find(
+        (message) =>
+          message.method === "session/update" &&
+          message.params.update.sessionUpdate === "usage_update",
+      );
+    assert.ok(firstUsageUpdate, "expected an ACP usage_update after the model response");
+    assert.equal(firstUsageUpdate.params.update.used, 120);
+    assert.equal(firstUsageUpdate.params.update.size, 65536);
+    assert.equal(
+      fs.readFileSync(path.join(workspace, "hello.txt"), "utf8"),
+      "hello from pocket harness\n",
+    );
+    assert.deepEqual(client.parseErrors, []);
+
+    await client.close();
+    client = undefined;
+
+    secondClient = new AcpClient(env);
+    const secondInit = await secondClient.request("initialize", t3InitializeParams());
+    assert.equal(secondInit.protocolVersion, 1);
+
+    await assert.rejects(
+      secondClient.request("session/load", {
+        sessionId: "missing_session",
+        cwd: workspace,
+        mcpServers: [],
+      }),
+      (error) => {
+        assert.equal(error.code, -32002);
+        return true;
+      },
+    );
+
+    const loadStart = secondClient.notifications.length;
+    const loaded = await secondClient.request("session/load", {
+      sessionId: newSession.sessionId,
+      cwd: workspace,
+      mcpServers,
+    });
+    assert.equal(
+      loaded.configOptions.find((option) => option.id === "model").currentValue,
+      "other-model",
+    );
+    assert.equal(
+      loaded.configOptions.find((option) => option.id === "reasoning_effort").currentValue,
+      "max",
+    );
+    const replay = secondClient.notifications.slice(loadStart);
+    const replayUser = replay.find(
+      (message) => message.params.update.sessionUpdate === "user_message_chunk",
+    );
+    const replayAssistant = replay.find(
+      (message) => message.params.update.sessionUpdate === "agent_message_chunk",
+    );
+    assert.equal(replayUser.params.update.content.text, "Create hello.txt");
+    assert.equal(replayUser.params._meta.isReplay, true);
+    assert.equal(replayAssistant.params.update.content.text, "Created hello.txt.");
+    assert.equal(replayAssistant.params._meta.isReplay, true);
+    const replayUsage = replay.find(
+      (message) =>
+        message.method === "session/update" &&
+        message.params.update.sessionUpdate === "usage_update",
+    );
+    assert.equal(replayUsage.params.update.used, 120);
+    assert.equal(replayUsage.params.update.size, 65536);
+    assert.ok(
+      replay.some(
+        (message) =>
+          message.method === "session/update" &&
+          message.params.update.sessionUpdate === "available_commands_update",
+      ),
+    );
+
+    const offEffort = await secondClient.request("session/set_config_option", {
+      sessionId: newSession.sessionId,
+      configId: "reasoning_effort",
+      value: "off",
+    });
+    assert.equal(
+      offEffort.configOptions.find((option) => option.id === "reasoning_effort").currentValue,
+      "off",
+    );
+
+    const afterLoadStart = secondClient.notifications.length;
+    const continued = await secondClient.request("session/prompt", {
+      sessionId: newSession.sessionId,
+      prompt: [{ type: "text", text: "Continue after load" }],
+    });
+    assert.equal(continued.stopReason, "end_turn");
+    const continuedText = secondClient.notifications
+      .slice(afterLoadStart)
+      .filter(
+        (message) =>
+          message.method === "session/update" &&
+          message.params.update.sessionUpdate === "agent_message_chunk",
+      )
+      .map((message) => message.params.update.content.text)
+      .join("");
+    assert.equal(continuedText, "Continued after load.");
+    const continuationCall = model.calls.at(-1);
+    assert.equal(continuationCall.model, "other-model");
+    assert.equal(Object.hasOwn(continuationCall, "reasoning_effort"), false);
+    assert.ok(
+      continuationCall.messages.some(
+        (message) => message.role === "user" && message.content === "Create hello.txt",
+      ),
+    );
+    assert.ok(
+      continuationCall.messages.some(
+        (message) => message.role === "assistant" && message.content === "Created hello.txt.",
+      ),
+    );
+
+    const t3PromptStart = secondClient.notifications.length;
+    const t3Prompt = secondClient.request("session/prompt", {
+      sessionId: newSession.sessionId,
+      prompt: [{ type: "text", text: "Use T3 tool" }],
+    });
+    assert.equal((await t3Prompt).stopReason, "end_turn");
+    const t3Notifications = secondClient.notifications.slice(t3PromptStart);
+    const t3Call = t3Notifications.find(
+      (message) =>
+        message.method === "session/update" &&
+        message.params.update.sessionUpdate === "tool_call" &&
+        message.params.update.name === "t3_thread_read",
+    );
+    assert.ok(t3Call, "expected an ACP tool_call for the MCP tool");
+    assert.equal(t3Call.params.update.title, "Read thread");
+    assert.equal(t3Call.params.update.kind, "read");
+    assert.deepEqual(t3Call.params.update.rawInput, { threadId: "thread-123" });
+    const t3Completed = t3Notifications.find(
+      (message) =>
+        message.method === "session/update" &&
+        message.params.update.sessionUpdate === "tool_call_update" &&
+        message.params.update.toolCallId === "call_t3_tool" &&
+        message.params.update.status === "completed",
+    );
+    assert.ok(t3Completed, "expected a completed ACP update for the MCP tool");
+    assert.match(t3Completed.params.update.content[0].content.text, /"threadId":"thread-123"/);
+    const t3FinalText = t3Notifications
+      .filter(
+        (message) =>
+          message.method === "session/update" &&
+          message.params.update.sessionUpdate === "agent_message_chunk",
+      )
+      .map((message) => message.params.update.content.text)
+      .join("");
+    assert.equal(t3FinalText, "T3 tool result received.");
+    const t3ResultCall = model.calls.find(
+      (call) => lastUserText(call) === "Use T3 tool" && hasToolResultAfterLastUser(call),
+    );
+    assert.ok(t3ResultCall, "expected the follow-up model call after the T3 tool result");
+    const t3ToolMessage = t3ResultCall.messages.filter((message) => message.role === "tool").at(-1);
+    assert.match(t3ToolMessage.content, /"threadId":"thread-123"/);
+    const loggedMcpCalls = fs
+      .readFileSync(mcpLogPath, "utf8")
+      .trim()
+      .split(/\r?\n/u)
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(loggedMcpCalls, [{ tool: "t3_thread_read", args: { threadId: "thread-123" } }]);
+
+    const compactStart = secondClient.notifications.length;
+    const compactPrompt = secondClient.request("session/prompt", {
+      sessionId: newSession.sessionId,
+      prompt: [{ type: "text", text: "/compact" }],
+    });
+    assert.equal((await compactPrompt).stopReason, "end_turn");
+    const compactNotes = secondClient.notifications.slice(compactStart);
+    const compactStarted = compactNotes.find(
+      (message) =>
+        message.method === "session/update" &&
+        message.params.update.sessionUpdate === "compaction_update" &&
+        message.params.update.status === "in_progress",
+    );
+    assert.ok(compactStarted, "expected compaction in_progress update");
+    const compactChunk = compactNotes.find(
+      (message) =>
+        message.method === "session/update" &&
+        message.params.update.sessionUpdate === "compaction_summary_chunk",
+    );
+    assert.ok(compactChunk, "expected streamed compaction summary chunks");
+    assert.match(compactChunk.params.update.content.text, /Compacted summary/);
+    const compactCompleted = compactNotes.find(
+      (message) =>
+        message.method === "session/update" &&
+        message.params.update.sessionUpdate === "compaction_update" &&
+        message.params.update.status === "completed",
+    );
+    assert.equal(
+      compactCompleted.params.update.summary[0].text,
+      "Compacted summary: earlier work preserved.",
+    );
+    const compactUsage = compactNotes
+      .filter(
+        (message) =>
+          message.method === "session/update" &&
+          message.params.update.sessionUpdate === "usage_update",
+      )
+      .at(-1);
+    assert.ok(compactUsage, "expected a usage update after manual compaction");
+    assert.equal(compactUsage.params.update.size, 65536);
+    assert.ok(compactUsage.params.update.used < 65536);
+    const summarizerCall = model.calls.at(-1);
+    assert.equal(summarizerCall.tools.length, 0);
+    assert.match(summarizerCall.messages[0].content, /working summary of a coding-agent conversation/);
+    const compactInput = summarizerCall.messages.at(-1).content;
+    assert.match(compactInput, /Create hello\.txt/);
+    assert.match(compactInput, /thread-123/);
+
+    const afterCompactStart = secondClient.notifications.length;
+    const afterCompact = await secondClient.request("session/prompt", {
+      sessionId: newSession.sessionId,
+      prompt: [{ type: "text", text: "After compact" }],
+    });
+    assert.equal(afterCompact.stopReason, "end_turn");
+    const afterCompactCall = model.calls.at(-1);
+    const afterCompactSystem = afterCompactCall.messages.find(
+      (message) => message.role === "system",
+    ).content;
+    assert.match(afterCompactSystem, /Compacted summary: earlier work preserved\./);
+    assert.deepEqual(
+      afterCompactCall.messages
+        .filter((message) => message.role === "user")
+        .map((message) => message.content),
+      ["After compact"],
+    );
+    assert.equal(
+      afterCompactCall.messages.some((message) => message.role === "tool"),
+      false,
+    );
+    const afterCompactText = secondClient.notifications
+      .slice(afterCompactStart)
+      .filter(
+        (message) =>
+          message.method === "session/update" &&
+          message.params.update.sessionUpdate === "agent_message_chunk",
+      )
+      .map((message) => message.params.update.content.text)
+      .join("");
+    assert.equal(afterCompactText, "ok");
+
+    const cancelStart = secondClient.notifications.length;
+    const cancelPrompt = secondClient.request("session/prompt", {
+      sessionId: newSession.sessionId,
+      prompt: [{ type: "text", text: "Cancel me" }],
+    });
+    await model.cancelStarted;
+    await secondClient.waitForNotification(
+      (message) =>
+        message.method === "session/update" &&
+        message.params.update.sessionUpdate === "agent_message_chunk" &&
+        message.params.update.content.text === "Starting a long answer",
+    );
+    secondClient.notify("session/cancel", { sessionId: newSession.sessionId });
+    const cancelled = await cancelPrompt;
+    assert.equal(cancelled.stopReason, "cancelled");
+
+    const cancelledToolCalls = secondClient.notifications
+      .slice(cancelStart)
+      .filter(
+        (message) =>
+          message.method === "session/update" &&
+          ["pending", "in_progress"].includes(message.params.update.status),
+      );
+    assert.equal(cancelledToolCalls.length, 0);
+  } finally {
+    await client?.close();
+    await secondClient?.close();
+    await model.close();
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

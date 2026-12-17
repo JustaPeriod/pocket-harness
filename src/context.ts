@@ -1,0 +1,315 @@
+import { truncateMiddle } from "./tools.js";
+import type { ToolDefinition, WireMessage } from "./types.js";
+
+export const DEFAULT_CONTEXT_WINDOW = 128_000;
+export const DEFAULT_RESERVE_MIN_TOKENS = 16_384;
+export const DEFAULT_RESERVE_SHARE = 0.15;
+export const DEFAULT_KEEP_SHARE = 1 / 16;
+export const PRUNE_PROTECT_TOKENS = 40_000;
+export const PRUNE_MIN_SAVING_TOKENS = 200;
+export const TRANSCRIPT_CLIP_CHARS = 2_000;
+
+export const COMPACTION_SYSTEM_PROMPT = [
+  "You maintain a concise but complete working summary of a coding-agent conversation.",
+  "Fold the supplied conversation and grounding facts into the existing summary when one is present.",
+  "Preserve the user's goals and constraints, files inspected or changed with paths, key code findings, commands and test results, decisions, errors, and unresolved work.",
+  "Keep concrete identifiers, URLs, tool names, and numbers. Do not invent details. Do not call tools.",
+  "Return only the updated summary as Markdown with these sections, omitting empty sections:",
+  "## Goals and constraints",
+  "## Files and workspace",
+  "## Changes made",
+  "## Commands and verification",
+  "## Decisions and findings",
+  "## Open work",
+].join("\n");
+
+export type CompactBuffer = number | string;
+
+export type CompactionTranscriptLevel =
+  | "full"
+  | "outputs_clipped"
+  | "outputs_removed"
+  | "user_only"
+  | "omitted";
+
+const TRANSCRIPT_LEVELS: readonly CompactionTranscriptLevel[] = [
+  "full",
+  "outputs_clipped",
+  "outputs_removed",
+  "user_only",
+  "omitted",
+];
+
+export function effectiveContextWindow(
+  configContextWindow: number | undefined,
+  sessionContextWindow: number | undefined,
+): number {
+  return configContextWindow ?? sessionContextWindow ?? DEFAULT_CONTEXT_WINDOW;
+}
+
+export function resolveCompactionReserve(
+  contextWindow: number,
+  compactBuffer: CompactBuffer | undefined,
+  maxOutputTokens: number | undefined,
+): number {
+  const outputRoom = Math.max(0, maxOutputTokens ?? 0);
+  let reserve: number;
+  if (typeof compactBuffer === "number") {
+    reserve = Math.max(compactBuffer, outputRoom);
+  } else if (typeof compactBuffer === "string") {
+    const percent = Number(compactBuffer.replace(/%$/u, ""));
+    reserve = Math.max(Math.floor((contextWindow * percent) / 100), outputRoom);
+  } else {
+    reserve = Math.max(
+      Math.floor(contextWindow * DEFAULT_RESERVE_SHARE),
+      DEFAULT_RESERVE_MIN_TOKENS,
+      outputRoom,
+    );
+  }
+  return Math.min(Math.max(1, reserve), Math.max(1, contextWindow - 1));
+}
+
+export function compactionThreshold(contextWindow: number, reserveTokens: number): number {
+  return Math.max(1, contextWindow - reserveTokens);
+}
+
+export function resolveKeepRecentTokens(
+  contextWindow: number,
+  configured: number | undefined,
+): number {
+  const requested = configured ?? Math.floor(contextWindow * DEFAULT_KEEP_SHARE);
+  return Math.max(0, Math.min(requested, Math.max(0, contextWindow - 1)));
+}
+
+export function resolveSummaryMaxTokens(
+  contextWindow: number,
+  keepRecentTokens: number,
+  configured: number | undefined,
+): number {
+  const cap =
+    keepRecentTokens > 0
+      ? Math.max(1, Math.floor(keepRecentTokens / 2))
+      : Math.max(1, Math.floor(contextWindow / 32));
+  return configured === undefined ? cap : Math.max(1, Math.min(configured, cap));
+}
+
+export function estimateTokens(text: string): number {
+  if (text.length === 0) return 0;
+  return Math.ceil(text.length / 4);
+}
+
+export function estimateMessageTokens(message: WireMessage): number {
+  let chars = (message.content?.length ?? 0) + 16;
+  if (message.tool_calls !== undefined) {
+    for (const call of message.tool_calls) {
+      chars += call.function.name.length + call.function.arguments.length + 24;
+    }
+  }
+  return Math.ceil(chars / 4) + 4;
+}
+
+export function withConversationSummary(
+  systemPrompt: string,
+  historySummary: string | undefined,
+): string {
+  const summary = historySummary?.trim();
+  if (summary === undefined || summary.length === 0) return systemPrompt;
+  return `${systemPrompt}\n\nSummary of earlier conversation (older messages were compacted to save context):\n${summary}`;
+}
+
+export function estimateRequestTokens(
+  systemPrompt: string,
+  historySummary: string | undefined,
+  messages: readonly WireMessage[],
+  tools: readonly ToolDefinition[],
+): number {
+  let tokens =
+    estimateTokens(withConversationSummary(systemPrompt, historySummary)) +
+    estimateTokens(JSON.stringify(tools)) +
+    16;
+  for (const message of messages) {
+    tokens += estimateMessageTokens(message);
+  }
+  return tokens;
+}
+
+export function splitCompletedHistory(
+  messages: readonly WireMessage[],
+  keepRecentTokens: number,
+): { older: WireMessage[]; recent: WireMessage[] } {
+  if (messages.length === 0) return { older: [], recent: [] };
+  const turnStarts: number[] = [];
+  for (let index = 0; index < messages.length; index++) {
+    if (messages[index]!.role === "user") turnStarts.push(index);
+  }
+  if (turnStarts.length === 0 || keepRecentTokens <= 0) {
+    return { older: [...messages], recent: [] };
+  }
+  let recentStart = messages.length;
+  let tailTokens = 0;
+  for (let turn = turnStarts.length - 1; turn >= 0; turn--) {
+    const start = turnStarts[turn]!;
+    const end = turn + 1 < turnStarts.length ? turnStarts[turn + 1]! : messages.length;
+    let turnTokens = 0;
+    for (let index = start; index < end; index++) {
+      turnTokens += estimateMessageTokens(messages[index]!);
+    }
+    if (tailTokens + turnTokens <= keepRecentTokens) {
+      tailTokens += turnTokens;
+      recentStart = start;
+    } else {
+      break;
+    }
+  }
+  return {
+    older: messages.slice(0, recentStart),
+    recent: messages.slice(recentStart),
+  };
+}
+
+export function serializeTranscriptLevel(
+  messages: readonly WireMessage[],
+  level: CompactionTranscriptLevel,
+): string {
+  if (level === "omitted") return "[Earlier conversation omitted from the summary request.]";
+  const parts: string[] = [];
+  const toolNames = new Map<string, string>();
+  for (const message of messages) {
+    if (message.role === "user") {
+      const text =
+        level === "user_only"
+          ? truncateMiddle(message.content ?? "", TRANSCRIPT_CLIP_CHARS)
+          : (message.content ?? "");
+      parts.push(`User:\n${text}`);
+      continue;
+    }
+    if (message.role === "assistant") {
+      if (level === "user_only") continue;
+      const content = message.content?.trim() ?? "";
+      const calls: string[] = [];
+      for (const call of message.tool_calls ?? []) {
+        toolNames.set(call.id, call.function.name);
+        const args =
+          level === "full"
+            ? call.function.arguments
+            : truncateMiddle(call.function.arguments, TRANSCRIPT_CLIP_CHARS);
+        calls.push(`${call.function.name}(${args})`);
+      }
+      const sections: string[] = [];
+      if (content.length > 0) sections.push(content);
+      if (calls.length > 0) sections.push(`[called tools]\n${calls.join("\n")}`);
+      if (sections.length > 0) parts.push(`Assistant:\n${sections.join("\n")}`);
+      continue;
+    }
+    if (message.role === "tool") {
+      if (level === "user_only") continue;
+      const toolName =
+        message.tool_call_id === undefined
+          ? "unknown"
+          : (toolNames.get(message.tool_call_id) ?? message.tool_call_id);
+      if (level === "outputs_removed") {
+        parts.push(`Tool result (${toolName}): [tool output omitted]`);
+        continue;
+      }
+      const output =
+        level === "full"
+          ? (message.content ?? "")
+          : truncateMiddle(message.content ?? "", TRANSCRIPT_CLIP_CHARS);
+      parts.push(`Tool result (${toolName}):\n${output}`);
+    }
+  }
+  return parts.join("\n\n");
+}
+
+export function selectCompactionTranscript(
+  messages: readonly WireMessage[],
+  existingSummary: string | undefined,
+  instructions: string | undefined,
+  contextWindow: number,
+  summaryMaxTokens: number,
+): { text: string; level: CompactionTranscriptLevel } {
+  const fixedTokens =
+    estimateTokens(COMPACTION_SYSTEM_PROMPT) +
+    estimateTokens(existingSummary ?? "") +
+    estimateTokens(instructions ?? "") +
+    256;
+  const budget = Math.max(64, contextWindow - summaryMaxTokens - fixedTokens);
+  for (const level of TRANSCRIPT_LEVELS) {
+    if (level === "omitted") break;
+    const text = serializeTranscriptLevel(messages, level);
+    if (estimateTokens(text) <= budget) return { text, level };
+  }
+  return {
+    text: "[Earlier conversation omitted because the transcript exceeded the summarizer context budget.]",
+    level: "omitted",
+  };
+}
+
+export function collectGroundingFacts(messages: readonly WireMessage[]): string[] {
+  const facts: string[] = [];
+  const seen = new Set<string>();
+  const add = (fact: string): void => {
+    if (facts.length >= 80 || facts.join("\n").length > 10_000) return;
+    if (seen.has(fact)) return;
+    seen.add(fact);
+    facts.push(fact);
+  };
+  for (const message of messages) {
+    if (message.role !== "assistant" || message.tool_calls === undefined) continue;
+    for (const call of message.tool_calls) {
+      let args: Record<string, unknown> | undefined;
+      try {
+        const parsed: unknown = JSON.parse(call.function.arguments);
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          args = parsed as Record<string, unknown>;
+        }
+      } catch {
+        args = undefined;
+      }
+      if (args === undefined) continue;
+      const pathValue =
+        typeof args.path === "string"
+          ? args.path
+          : typeof args.filePath === "string"
+            ? args.filePath
+            : typeof args.file_path === "string"
+              ? args.file_path
+              : undefined;
+      if (pathValue !== undefined && pathValue.trim().length > 0) {
+        add(`${call.function.name}: ${pathValue.trim()}`);
+      }
+      if (typeof args.command === "string" && args.command.trim().length > 0) {
+        const command = args.command.replace(/\s+/gu, " ").trim();
+        add(`${call.function.name}: ${truncateMiddle(command, 240)}`);
+      }
+    }
+  }
+  return facts;
+}
+
+export function buildCompactionUserMessage(input: {
+  existingSummary: string | undefined;
+  transcriptText: string;
+  transcriptLevel: CompactionTranscriptLevel;
+  instructions?: string;
+  groundingFacts: readonly string[];
+}): string {
+  const sections: string[] = [];
+  const previous = input.existingSummary?.trim();
+  if (previous !== undefined && previous.length > 0) {
+    sections.push(`Existing summary:\n${previous}`);
+  }
+  if (input.groundingFacts.length > 0) {
+    sections.push(
+      `Grounding facts extracted from tool calls (treat as accurate):\n${input.groundingFacts.map((fact) => `- ${fact}`).join("\n")}`,
+    );
+  }
+  sections.push(
+    `Conversation transcript (detail level: ${input.transcriptLevel}):\n${input.transcriptText}`,
+  );
+  const extra = input.instructions?.trim();
+  if (extra !== undefined && extra.length > 0) {
+    sections.push(`Additional details the user wants preserved:\n${extra}`);
+  }
+  return sections.join("\n\n");
+}
