@@ -8,6 +8,7 @@ import * as readline from "node:readline";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { SessionStore } from "../dist/sessionStore.js";
+import { createAcpApp, makeAcpHost } from "../dist/acp.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = path.join(ROOT, "dist", "cli.js");
@@ -995,6 +996,8 @@ test("ACP suggestions are opt-in, replaced on prompt, and discard stale predicti
     await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Create hello.txt" }] });
     const first = await client.waitForNotification((entry) => entry.params?.update?.sessionUpdate === "prompt_suggestions_update" && entry.params.update.suggestions.length > 0);
     assert.deepEqual(first.params.update.suggestions.map((item) => item.prompt[0].text), ["Run the relevant tests", "Explain the changes"]);
+    const suggestionCall = model.calls.find((call) => call.messages?.[0]?.content?.startsWith?.("Predict up to three short"));
+    assert.equal(suggestionCall.reasoning_effort, "none");
     assert.ok(client.notifications.some((entry) => entry.params?.update?.sessionUpdate === "token_usage"));
     const nextStart = client.notifications.length;
     await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Delay suggestion" }] });
@@ -1146,11 +1149,31 @@ test("ACP Responses prompts support additional audio and embedded document types
       { type: "input_text", text: "Compare these" },
       { type: "input_file", filename: "report.docx", file_data: "data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,BAUG" },
     ]);
+    const normalizedPrompt = [
+      { type: "resource", resource: { uri: "file:///voice.ogg", mimeType: "AUDIO/OGG; codecs=opus", blob: "AQID" } },
+      { type: "resource", resource: { uri: "file:///note", mimeType: "APPLICATION/PDF; charset=utf-8", blob: "BAUG" } },
+      { type: "resource", resource: { uri: "file:///table", mimeType: "text/csv; charset=windows-1250", blob: "BAUG" } },
+      { type: "resource", resource: { uri: "file:///shot", mimeType: "IMAGE/PNG; name=shot.png", blob: "AAEC" } },
+    ];
+    assert.equal((await client.request("session/prompt", { sessionId, prompt: normalizedPrompt })).stopReason, "end_turn");
+    const normalizedRequest = model.calls.filter((call) => Array.isArray(call.input)).at(-1);
+    assert.deepEqual(normalizedRequest.input.at(-1).content, [
+      { type: "input_audio", audio_url: "data:audio/ogg;base64,AQID" },
+      { type: "input_file", filename: "note.pdf", file_data: "data:application/pdf;base64,BAUG" },
+      { type: "input_file", filename: "table.csv", file_data: "data:text/csv;charset=windows-1250;base64,BAUG" },
+      { type: "input_image", image_url: "data:image/png;base64,AAEC" },
+    ]);
     await assert.rejects(client.request("session/prompt", { sessionId, prompt: [{ type: "audio", mimeType: "audio/pcm", data: "AQID" }] }), /WAV, MP3/);
     await client.request("session/close", { sessionId });
     const replayStart = client.notifications.length;
     await client.request("session/load", { sessionId, cwd: workspace, mcpServers: [] });
-    assert.deepEqual(client.notifications.slice(replayStart).filter((entry) => entry.params?.update?.sessionUpdate === "user_message_chunk").map((entry) => entry.params.update.content), prompt);
+    assert.deepEqual(client.notifications.slice(replayStart).filter((entry) => entry.params?.update?.sessionUpdate === "user_message_chunk").map((entry) => entry.params.update.content), [
+      ...prompt,
+      { type: "resource", resource: { uri: "file:///voice.ogg", mimeType: "AUDIO/OGG; codecs=opus", blob: "AQID" } },
+      { type: "resource", resource: { uri: "file:///note", mimeType: "APPLICATION/PDF; charset=utf-8", blob: "BAUG" } },
+      { type: "resource", resource: { uri: "file:///table", mimeType: "text/csv; charset=windows-1250", blob: "BAUG" } },
+      { type: "image", data: "AAEC", mimeType: "IMAGE/PNG; name=shot.png" },
+    ]);
   } finally {
     await client.close();
     await model.close();
@@ -1216,6 +1239,9 @@ test("closing then deleting an ACP session cannot recreate its running subagent"
     prompt.catch(() => {});
     await waitForTestFile(path.join(workspace, "child-started"));
     const childId = client.notifications.find((entry) => entry.params?.update?.sessionUpdate === "subagent_update").params.update.sessionId;
+    new SessionStore(dataDir).delete(childId);
+    assert.equal(new SessionStore(dataDir).exists(childId), false);
+    await assert.rejects(client.request("session/close", { sessionId: childId }), (error) => error.code === -32602 && /Subagent sessions/.test(error.message));
     await client.request("session/close", { sessionId: parent.sessionId });
     await client.request("session/delete", { sessionId: parent.sessionId });
     fs.writeFileSync(path.join(workspace, "child-release"), "release");
@@ -2564,6 +2590,270 @@ test("ACP access_mode switches to full_access, skips tool permission, allows out
     await new Promise((resolve) => modelServer.close(resolve));
     fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     fs.rmSync(outside, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+function connectInProcessAcp(config, onRequest) {
+  const toAgent = new TransformStream();
+  const toClient = new TransformStream();
+  const { app, close } = createAcpApp(config);
+  app.connect({ readable: toAgent.readable, writable: toClient.writable });
+  const writer = toAgent.writable.getWriter();
+  const reader = toClient.readable.getReader();
+  const pending = new Map();
+  const notifications = [];
+  const notificationWaiters = [];
+  let nextId = 1;
+  let closed = false;
+  const pump = (async () => {
+    try {
+      while (!closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value.id !== undefined && value.method === undefined) {
+          const entry = pending.get(value.id);
+          if (entry !== undefined) {
+            pending.delete(value.id);
+            if (value.error !== undefined) entry.reject(Object.assign(new Error(value.error.message), value.error));
+            else entry.resolve(value.result);
+          }
+          continue;
+        }
+        if (value.method !== undefined && value.id !== undefined) {
+          const handler = onRequest;
+          void Promise.resolve(handler ? handler(value.method, value.params, value.id) : { outcome: { outcome: "cancelled" } })
+            .then((result) => writer.write({ jsonrpc: "2.0", id: value.id, result }))
+            .catch((error) => writer.write({ jsonrpc: "2.0", id: value.id, error: { code: -32603, message: error.message } }));
+          continue;
+        }
+        notifications.push(value);
+        for (let i = notificationWaiters.length - 1; i >= 0; i--) {
+          if (notificationWaiters[i].predicate(value)) {
+            notificationWaiters[i].resolve(value);
+            notificationWaiters.splice(i, 1);
+          }
+        }
+      }
+    } catch {
+      // Stream closed during teardown.
+    }
+  })();
+  return {
+    notifications,
+    request(method, params) {
+      const id = nextId++;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        void writer.write({ jsonrpc: "2.0", id, method, params });
+      });
+    },
+    notify(method, params) {
+      void writer.write({ jsonrpc: "2.0", method, params });
+    },
+    waitForNotification(predicate, timeoutMs = 5000) {
+      const existing = notifications.find(predicate);
+      if (existing !== undefined) return Promise.resolve(existing);
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Timed out waiting for ACP notification.")), timeoutMs);
+        notificationWaiters.push({
+          predicate,
+          resolve(value) { clearTimeout(timer); resolve(value); },
+        });
+      });
+    },
+    async close() {
+      closed = true;
+      close();
+      try { await writer.close(); } catch {}
+      try { await reader.cancel(); } catch {}
+      await pump;
+    },
+  };
+}
+
+test("prompt suggestions strip reasoning overrides and fall back when none is rejected", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-sug-reason-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-sug-reason-data-"));
+  const calls = [];
+  let rejectMessage = "Unsupported value: 'none' for reasoning_effort";
+  const server = http.createServer(async (request, response) => {
+    if (request.method === "GET" && request.url === "/v1/models") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ data: [{ id: "fake-model", name: "Fake", context_length: 65536, supported_endpoints: ["/chat/completions"] }] }));
+      return;
+    }
+    const body = await readRequestBody(request);
+    calls.push(body);
+    if (typeof body.messages?.[0]?.content === "string" && body.messages[0].content.startsWith("Predict up to three short")) {
+      if (body.reasoning_effort === "none") {
+        response.writeHead(400, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ error: { message: rejectMessage } }));
+        return;
+      }
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(sse({ choices: [{ index: 0, delta: { content: '["Check logs"]' } }] }));
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+      finishStream(response);
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ index: 0, delta: { content: "Done." } }] }));
+    response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+    finishStream(response);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const client = connectInProcessAcp({
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiKey: "sk-test",
+    model: "fake-model",
+    apiStyle: "chat",
+    reasoningEffort: "high",
+    requestRetries: 0,
+    requestRetryDelayMs: 1,
+    requestTimeoutMs: 5000,
+    shellTimeoutMs: 5000,
+    maxSteps: 4,
+    dataDir,
+    extraBody: { reasoning_effort: "high", thinking: { type: "enabled" }, custom_field: "keep" },
+    chatExtraBody: { reasoning_effort: "high", reasoning: { effort: "high" } },
+    responsesExtraBody: {},
+  });
+  try {
+    const params = t3InitializeParams();
+    params.clientCapabilities.session.promptSuggestions = {};
+    await client.request("initialize", params);
+    const { sessionId } = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Hi" }] });
+    const update = await client.waitForNotification((entry) => entry.params?.update?.sessionUpdate === "prompt_suggestions_update" && entry.params.update.suggestions.length > 0);
+    assert.deepEqual(update.params.update.suggestions.map((item) => item.prompt[0].text), ["Check logs"]);
+    const suggestionCalls = calls.filter((call) => call.messages?.[0]?.content?.startsWith?.("Predict up to three short"));
+    assert.equal(suggestionCalls.length, 2);
+    assert.equal(suggestionCalls[0].reasoning_effort, "none");
+    assert.equal(suggestionCalls[0].reasoning, undefined);
+    assert.equal(suggestionCalls[0].thinking, undefined);
+    assert.equal(suggestionCalls[0].custom_field, "keep");
+    assert.equal(suggestionCalls[1].reasoning_effort, undefined);
+    assert.equal(suggestionCalls[1].reasoning, undefined);
+    assert.equal(suggestionCalls[1].thinking, undefined);
+    assert.equal(suggestionCalls[1].custom_field, "keep");
+
+    rejectMessage = "Request contains an unknown field";
+    const startIdx = client.notifications.length;
+    await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Again" }] });
+    const secondUpdate = await client.waitForNotification((entry) => client.notifications.indexOf(entry) >= startIdx && entry.params?.update?.sessionUpdate === "prompt_suggestions_update" && entry.params.update.suggestions.length > 0);
+    assert.deepEqual(secondUpdate.params.update.suggestions.map((item) => item.prompt[0].text), ["Check logs"]);
+    const afterCalls = calls.filter((call) => call.messages?.[0]?.content?.startsWith?.("Predict up to three short"));
+    assert.equal(afterCalls.length, 4);
+    assert.equal(afterCalls[2].reasoning_effort, "none");
+    assert.equal(afterCalls[3].reasoning_effort, undefined);
+  } finally {
+    await client.close();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("concurrent subagent permission requests keep requires_action until both resolve", async () => {
+  const notifications = [];
+  const pendingRequests = [];
+  let releaseBoth;
+  const bothArrived = new Promise((resolve) => { releaseBoth = resolve; });
+  const fakeClient = {
+    async notify(method, params) {
+      notifications.push({ method, params });
+    },
+    request(method, params) {
+      return new Promise((resolve) => {
+        pendingRequests.push({ method, params, resolve });
+        if (pendingRequests.length === 2) releaseBoth();
+      });
+    },
+  };
+  const host = makeAcpHost(fakeClient, "ph_parent", { debug: false }, {
+    supportsCompaction: false,
+    supportsElicitationForm: true,
+    supportsElicitationUrl: false,
+    supportsSubagents: true,
+    supportsCursors: false,
+    supportsPrivateRewind: false,
+    supportsMcpAttribution: false,
+    supportsTokenUsage: false,
+  });
+  const states = () => notifications
+    .filter((entry) => entry.params?.update?.sessionUpdate === "subagent_update")
+    .map((entry) => entry.params.update.state.state);
+  const child = await host.startSubagent({ sessionId: "ph_child", title: "Concurrent", prompt: "Do both" });
+  const signal = new AbortController().signal;
+  const first = child.host.requestPermission({ toolCallId: "t1", name: "edit", title: "Edit A", kind: "edit", rawInput: {} }, signal);
+  const second = child.host.elicit({ message: "Confirm B", mode: "form", requestedSchema: { type: "object", properties: {} } }, signal, "t2");
+  await bothArrived;
+  assert.deepEqual(states(), ["running", "requires_action"]);
+  const permRequest = pendingRequests.find((entry) => entry.method === "session/request_permission");
+  const elicitRequest = pendingRequests.find((entry) => entry.method === "elicitation/create");
+  permRequest.resolve({ outcome: { outcome: "selected", optionId: "allow-once" } });
+  await first;
+  assert.deepEqual(states(), ["running", "requires_action"]);
+  elicitRequest.resolve({ action: "accept", content: {} });
+  await second;
+  assert.deepEqual(states(), ["running", "requires_action", "running"]);
+  await child.finish("end_turn");
+  assert.deepEqual(states(), ["running", "requires_action", "running", "idle"]);
+});
+
+test("truncated and refused turns with persisted assistant text do not publish an end cursor", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-nonend-cursor-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-nonend-cursor-data-"));
+  let finishReason = "length";
+  const server = http.createServer(async (request, response) => {
+    if (request.method === "GET" && request.url === "/v1/models") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ data: [{ id: "fake-model", name: "Fake", context_length: 65536, supported_endpoints: ["/chat/completions"] }] }));
+      return;
+    }
+    await readRequestBody(request);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ index: 0, delta: { content: "Incomplete reply" }, finish_reason: finishReason }] }));
+    finishStream(response);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const client = connectInProcessAcp({
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiKey: "sk-test",
+    model: "fake-model",
+    apiStyle: "chat",
+    reasoningEffort: "off",
+    requestRetries: 0,
+    requestRetryDelayMs: 1,
+    requestTimeoutMs: 5000,
+    shellTimeoutMs: 5000,
+    maxSteps: 4,
+    dataDir,
+  });
+  try {
+    const params = t3InitializeParams();
+    params.clientCapabilities.session.cursors = {};
+    await client.request("initialize", params);
+    const { sessionId } = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+
+    assert.equal((await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Truncate me" }] })).stopReason, "max_tokens");
+    assert.equal(client.notifications.some((n) => n.params?.update?.sessionUpdate === "cursor_update"), false);
+    finishReason = "content_filter";
+    const beforeRefuse = client.notifications.length;
+    assert.equal((await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Refuse me" }] })).stopReason, "refusal");
+
+    const saved = new SessionStore(dataDir).load(sessionId);
+    assert.equal(saved.transcript.filter((entry) => entry.role === "assistant" && entry.text === "Incomplete reply").length, 2);
+    assert.equal((saved.cursors ?? []).some((cursor) => cursor.endAnchorMessageId !== undefined), false);
+    const secondTurnCursors = client.notifications.slice(beforeRefuse).filter((n) => n.params?.update?.sessionUpdate === "cursor_update");
+    assert.equal(saved.cursors.length, 2);
+    assert.equal(secondTurnCursors.length, 1);
+    assert.equal(secondTurnCursors[0].params.update.cursorId, saved.cursors.at(-1).id);
+  } finally {
+    await client.close();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

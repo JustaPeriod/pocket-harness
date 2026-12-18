@@ -13,9 +13,10 @@ import {
   type HarnessConfig,
   type ReasoningEffort,
 } from "./config.js";
+import { supportedEffortsForModel } from "./compaction.js";
 import { effectiveContextWindow } from "./context.js";
 import { discoverCommands } from "./extensibility.js";
-import { LlmError, normalizeAudioMime, streamChatCompletion, toTokenUsage } from "./llm.js";
+import { LlmError, normalizeAudioMime, normalizeMimeType, streamChatCompletion, toTokenUsage } from "./llm.js";
 import { McpManager, type McpRoot, type McpServerSpec } from "./mcp.js";
 import { isValidAttachmentData, SessionAttachmentLimitError, SessionNotFoundError, SessionStore, type StoredCursor } from "./sessionStore.js";
 import type {
@@ -99,12 +100,13 @@ function promptToContent(blocks: acp.ContentBlock[], apiStyle: HarnessConfig["ap
           addText(`[Embedded resource: ${resource.uri}]\n${resource.text}`);
         } else if ("blob" in resource && typeof resource.blob === "string") {
           const mime = resource.mimeType ?? (resource.uri.toLowerCase().split(/[?#]/u)[0]?.endsWith(".pdf") ? "application/pdf" : "application/octet-stream");
-          if (mime.startsWith("image/")) {
+          const normalizedMime = normalizeMimeType(mime);
+          if (normalizedMime.startsWith("image/")) {
             parts.push({ type: "image", mimeType: mime, data: resource.blob });
-          } else if (mime.startsWith("audio/")) {
+          } else if (normalizedMime.startsWith("audio/")) {
             addAudio(resource.blob, mime, resource.uri);
           } else {
-            if (apiStyle === "chat" && mime !== "application/pdf") {
+            if (apiStyle === "chat" && normalizedMime !== "application/pdf") {
               throw acp.RequestError.invalidParams({ mimeType: mime }, "Chat Completions supports PDF file attachments; use Responses for other file types.");
             }
             validateAttachmentData(resource.blob, mime);
@@ -124,7 +126,7 @@ function promptToContent(blocks: acp.ContentBlock[], apiStyle: HarnessConfig["ap
               "application/json": ".json",
               "text/csv": ".csv",
             };
-            const extension = extensions[mime];
+            const extension = extensions[normalizedMime];
             if (extension !== undefined && !filename.toLowerCase().endsWith(extension)) filename += extension;
             parts.push({ type: "file", mimeType: mime, data: resource.blob, uri: resource.uri, filename });
           }
@@ -224,7 +226,7 @@ interface AcpHostOptions {
   replay?: boolean;
 }
 
-function makeAcpHost(
+export function makeAcpHost(
   client: acp.AgentContext,
   sessionId: string,
   config: HarnessConfig,
@@ -496,10 +498,20 @@ function makeAcpHost(
       await host.emit({ type: "subagent_update", sessionId: child.sessionId, title: child.title, state: "running" });
       await host.emit({ type: "subagent_message", sessionId: child.sessionId, text: child.prompt, messageId: NodeCrypto.randomUUID() });
       const childHost = makeAcpHost(client, child.sessionId, config, { ...options, supportsSubagents: false, supportsCursors: false, cursorDelivery: undefined });
+      let pendingActions = 0;
       const withActionState = async <T>(action: () => Promise<T>): Promise<T> => {
-        await host.emit({ type: "subagent_update", sessionId: child.sessionId, state: "requires_action" });
-        try { return await action(); }
-        finally { await host.emit({ type: "subagent_update", sessionId: child.sessionId, state: "running" }); }
+        pendingActions += 1;
+        try {
+          if (pendingActions === 1) {
+            await host.emit({ type: "subagent_update", sessionId: child.sessionId, state: "requires_action" });
+          }
+          return await action();
+        } finally {
+          pendingActions -= 1;
+          if (pendingActions === 0) {
+            await host.emit({ type: "subagent_update", sessionId: child.sessionId, state: "running" });
+          }
+        }
       };
       return {
         host: {
@@ -750,6 +762,23 @@ function sessionCwdKey(cwd: string): string {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
+const REASONING_BODY_KEYS = new Set(["reasoning_effort", "reasoning", "thinking", "reasoningEffort"]);
+
+function stripReasoningOverrides(extra: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (extra === undefined) return {};
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(extra)) {
+    if (!REASONING_BODY_KEYS.has(key)) cleaned[key] = value;
+  }
+  return cleaned;
+}
+
+function isReasoningParamRejection(error: unknown): boolean {
+  return error instanceof LlmError &&
+    (error.status === 400 || error.status === 422) &&
+    /reasoning|effort|none|unknown field|unknown param|unrecognized|unexpected (?:field|param|property|argument)|extra inputs|unsupported (?:field|param|value)/iu.test(error.message);
+}
+
 function toInternalError(error: unknown): Error {
   if (error instanceof acp.RequestError) return error;
   if (error instanceof SessionAttachmentLimitError) return acp.RequestError.invalidParams(undefined, error.message);
@@ -811,23 +840,51 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       .filter((entry) => (entry.role === "user" || entry.role === "assistant") && entry.text.trim().length > 0)
       .slice(-8)
       .map((entry) => ({ role: entry.role as "user" | "assistant", content: entry.text.slice(0, 8000) }));
-    const requestConfig: HarnessConfig = {
+    const baseExtraBody = stripReasoningOverrides(config.extraBody);
+    const baseChatExtraBody = stripReasoningOverrides(config.chatExtraBody);
+    const baseResponsesExtraBody = stripReasoningOverrides(config.responsesExtraBody);
+    const baseRequestConfig: HarnessConfig = {
       ...config,
       model: session.model,
-      reasoningEffort: session.reasoningEffort,
+      reasoningEffort: "off",
       maxTokens: Math.min(config.maxTokens ?? 160, 160),
       previousResponseId: undefined,
       responsesPreviousResponseId: false,
+      extraBody: baseExtraBody,
+      chatExtraBody: baseChatExtraBody,
+      responsesExtraBody: baseResponsesExtraBody,
     };
     setImmediate(() => {
       if (controller.signal.aborted || suggestionJobs.get(session.id) !== controller) return;
       void (async () => {
         try {
-          const result = await streamChatCompletion(requestConfig, [
-            { role: "system", content: "Predict up to three short, plausible next user prompts for this conversation. Return only a JSON array of strings. Do not answer the conversation." },
+          const models = await catalog.ensureLoaded();
+          if (controller.signal.aborted || suggestionJobs.get(session.id) !== controller || sessions.get(session.id) !== session) return;
+          const catalogModel = models.find((model) => model.id === session.model);
+          const supportedEfforts = supportedEffortsForModel(session.model, config, catalogModel);
+          const messages = [
+            { role: "system" as const, content: "Predict up to three short, plausible next user prompts for this conversation. Return only a JSON array of strings. Do not answer the conversation." },
             ...history,
-            { role: "user", content: "Return the predicted next prompts as a JSON array of strings." },
-          ], [], controller.signal, () => {});
+            { role: "user" as const, content: "Return the predicted next prompts as a JSON array of strings." },
+          ];
+          const primaryConfig: HarnessConfig =
+            supportedEfforts === undefined || supportedEfforts.includes("off")
+              ? config.apiStyle === "responses"
+                ? { ...baseRequestConfig, responsesExtraBody: { ...baseResponsesExtraBody, reasoning: { effort: "none" } } }
+                : { ...baseRequestConfig, chatExtraBody: { ...baseChatExtraBody, reasoning_effort: "none" } }
+              : supportedEfforts.includes("low")
+                ? { ...baseRequestConfig, reasoningEffort: "low" }
+                : baseRequestConfig;
+          let result;
+          try {
+            result = await streamChatCompletion(primaryConfig, messages, [], controller.signal, () => {});
+          } catch (error) {
+            if (controller.signal.aborted || primaryConfig === baseRequestConfig || !isReasoningParamRejection(error)) {
+              throw error;
+            }
+            debugLog(config, `Prompt suggestion request rejected explicit reasoning setting; retrying without it: ${errorMessage(error)}`);
+            result = await streamChatCompletion(baseRequestConfig, messages, [], controller.signal, () => {});
+          }
           if (controller.signal.aborted || suggestionJobs.get(session.id) !== controller || sessions.get(session.id) !== session) return;
           const usage = toTokenUsage(result.usage);
           if (clientSupportsTokenUsage && usage !== undefined) {
@@ -946,11 +1003,25 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     }
   };
 
+  const isLiveSubagent = (sessionId: string): boolean => {
+    for (const session of sessions.values()) {
+      for (const child of session.activeSubagents ?? []) {
+        if (child.id === sessionId) return true;
+      }
+    }
+    for (const { session } of activePrompts.values()) {
+      for (const child of session.activeSubagents ?? []) {
+        if (child.id === sessionId) return true;
+      }
+    }
+    return false;
+  };
+
   const ensureNotSubagent = (sessionId: string): void => {
-    let child = sessions.get(sessionId)?.subagentParentSessionId !== undefined;
+    let child = sessions.get(sessionId)?.subagentParentSessionId !== undefined || isLiveSubagent(sessionId);
     if (!child) {
       try {
-        child = store.load(sessionId).subagentParentSessionId !== undefined;
+        child = store.getSummary(sessionId).subagentParentSessionId !== undefined;
       } catch (error) {
         if (!(error instanceof SessionNotFoundError)) throw error;
       }
@@ -987,12 +1058,14 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   const setArchived = (sessionId: string, archived: boolean): boolean => {
     ensureNotSubagent(sessionId);
     ensureNoSessionTransition(sessionId);
-    let stored;
     try {
-      stored = store.load(sessionId);
-      if ((stored.archived === true) !== archived) {
-        stored.archived = archived;
-        store.save(stored);
+      const summary = store.getSummary(sessionId);
+      if ((summary.archived === true) !== archived) {
+        const stored = store.load(sessionId);
+        if ((stored.archived === true) !== archived) {
+          stored.archived = archived;
+          store.save(stored);
+        }
       }
     } catch (error) {
       if (error instanceof SessionNotFoundError) throw acp.RequestError.sessionNotFound(sessionId);
@@ -1386,8 +1459,10 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
             cursorDelivery: cursorDeliveryFor(sessionId),
           }, session);
         const stopReason = await core.prompt(session, content, host, controller.signal);
-        await core.publishEndCursor(session, host);
-        if (stopReason === "end_turn" && !controller.signal.aborted) publishSuggestions(session, context.client);
+        if (stopReason === "end_turn" && !controller.signal.aborted) {
+          await core.publishEndCursor(session, host);
+          publishSuggestions(session, context.client);
+        }
         return { stopReason };
       } catch (error) {
         if (controller.signal.aborted && !(error instanceof acp.RequestError)) {
@@ -1446,12 +1521,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     })
     .onRequest("session/status", (context) => {
       const { sessionId } = context.params;
-      if (sessions.has(sessionId)) return { status: "open" as const };
-      for (const { session } of activePrompts.values()) {
-        if ([...(session.activeSubagents ?? [])].some((child) => child.id === sessionId)) {
-          return { status: "open" as const };
-        }
-      }
+      if (sessions.has(sessionId) || isLiveSubagent(sessionId)) return { status: "open" as const };
       if (!store.exists(sessionId)) throw acp.RequestError.sessionNotFound(sessionId);
       return { status: "saved" as const };
     })

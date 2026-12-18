@@ -1055,6 +1055,20 @@ export class SessionStore {
     }
   }
 
+  getSummary(id: string): SessionSummary {
+    if (!SESSION_ID_PATTERN.test(id)) {
+      throw new SessionNotFoundError(`Unknown session: ${id}`);
+    }
+    try {
+      return this.readSummary(id);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new SessionNotFoundError(`Unknown session: ${id}`);
+      }
+      throw error;
+    }
+  }
+
   private readSummary(id: string): SessionSummary {
     const signature = this.fileSignature(id);
     try {
@@ -1065,7 +1079,7 @@ export class SessionStore {
       // Missing or stale summary; rebuild it from the snapshot and journal below.
     }
     return this.withLock(id, () => {
-      const result = this.readCompositeLocked(id, false);
+      const result = this.readCompositeLocked(id, false, false);
       const summary = summaryFromSession(result.state);
       this.writeSummary(id, result.state, result.signature);
       return summary;
@@ -1139,6 +1153,7 @@ export class SessionStore {
   private readCompositeLocked(
     id: string,
     repairJournal = true,
+    hydrate = true,
   ): {
     state: StoredSession;
     fingerprints: ArrayFingerprints;
@@ -1250,10 +1265,10 @@ export class SessionStore {
       if (!ATTACHMENT_REF_PATTERN.test(data)) inlineAttachments = true;
       return data;
     });
-    const state = this.hydrateAttachments(id, base);
+    const state = hydrate ? this.hydrateAttachments(id, base) : base;
     return {
       state,
-      fingerprints: computeFingerprints(state),
+      fingerprints: hydrate ? computeFingerprints(state) : { messages: [], archivedMessages: [], transcript: [] },
       signature: this.fileSignature(id),
       journalRecords,
       generation,

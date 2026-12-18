@@ -7,7 +7,7 @@ import * as path from "node:path";
 
 import { HarnessCore } from "../dist/agent.js";
 import { ModelCatalog } from "../dist/catalog.js";
-import { LlmError, isPreviousResponseIdError, streamChatCompletion, toTokenUsage } from "../dist/llm.js";
+import { LlmError, isPreviousResponseIdError, normalizeAudioMime, normalizeMimeType, streamChatCompletion, toTokenUsage } from "../dist/llm.js";
 import { SessionStore } from "../dist/sessionStore.js";
 
 function tempDir(name) {
@@ -167,6 +167,40 @@ test("provider requests encode audio and file attachments for each API style", a
       { type: "input_file", filename: "report.docx", file_data: "data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,BAUG" },
     ]);
     await assert.rejects(streamChatCompletion(config, [{ role: "user", content: responseParts }], [], new AbortController().signal, () => {}), /WAV and MP3/);
+    assert.equal(normalizeMimeType(" APPLICATION/PDF ; charset=utf-8 "), "application/pdf");
+    assert.equal(normalizeAudioMime("AUDIO/OGG; codecs=opus"), "audio/ogg");
+    assert.equal(normalizeAudioMime("audio/x-wav; codecs=1"), "audio/wav");
+    await streamChatCompletion(config, [{ role: "user", content: [
+      { type: "image", data: "AAEC", mimeType: "IMAGE/PNG; name=shot.png" },
+      { type: "audio", data: "AQID", mimeType: "AUDIO/WAV; codecs=1" },
+      { type: "file", data: "BAUG", mimeType: "APPLICATION/PDF; charset=utf-8", filename: "doc.pdf", uri: "file:///doc.pdf" },
+    ] }], [], new AbortController().signal, () => {});
+    assert.deepEqual(server.requests.at(-1).body.messages[0].content, [
+      { type: "image_url", image_url: { url: "data:image/png;base64,AAEC" } },
+      { type: "input_audio", input_audio: { data: "AQID", format: "wav" } },
+      { type: "file", file: { filename: "doc.pdf", file_data: "data:application/pdf;base64,BAUG" } },
+    ]);
+    await streamChatCompletion({ ...config, apiStyle: "responses" }, [{ role: "user", content: [
+      { type: "image", data: "AAEC", mimeType: "IMAGE/PNG; name=shot.png" },
+      { type: "audio", data: "AQID", mimeType: "AUDIO/OGG; codecs=opus" },
+      { type: "file", data: "BAUG", mimeType: "APPLICATION/PDF; charset=utf-8", filename: "doc.pdf", uri: "file:///doc.pdf" },
+      { type: "file", data: "BAUG", mimeType: 'text/csv; name="file;charset=utf-8;notes.csv"; charset=windows-1250', filename: "a.csv", uri: "file:///a.csv" },
+      { type: "file", data: "BAUG", mimeType: 'text/csv; charset="ISO_8859-1:1987"', filename: "b.csv", uri: "file:///b.csv" },
+      { type: "file", data: "6A==", mimeType: 'text/csv; charset="x-custom#1"', filename: "c.csv", uri: "file:///c.csv" },
+    ] }], [], new AbortController().signal, () => {});
+    const encodedContent = server.requests.at(-1).body.input[0].content;
+    assert.deepEqual(encodedContent, [
+      { type: "input_image", image_url: "data:image/png;base64,AAEC" },
+      { type: "input_audio", audio_url: "data:audio/ogg;base64,AQID" },
+      { type: "input_file", filename: "doc.pdf", file_data: "data:application/pdf;base64,BAUG" },
+      { type: "input_file", filename: "a.csv", file_data: "data:text/csv;charset=windows-1250;base64,BAUG" },
+      { type: "input_file", filename: "b.csv", file_data: "data:text/csv;charset=iso_8859-1:1987;base64,BAUG" },
+      { type: "input_file", filename: "c.csv", file_data: "data:text/csv;charset=x-custom%231;base64,6A==" },
+    ]);
+    const decoded = new Uint8Array(await (await fetch(encodedContent.at(-1).file_data)).arrayBuffer());
+    assert.deepEqual([...decoded], [0xe8]);
+    const decodedUrl = new URL(encodedContent.at(-1).file_data);
+    assert.equal(decodedUrl.hash, "");
   } finally {
     await server.close();
   }

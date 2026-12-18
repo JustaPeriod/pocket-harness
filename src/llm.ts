@@ -785,7 +785,7 @@ function chatContentPart(part: WireContentPart): Record<string, unknown> {
   if (part.type === "image") {
     return {
       type: "image_url",
-      image_url: { url: `data:${part.mimeType};base64,${part.data}` },
+      image_url: { url: `data:${normalizeMimeType(part.mimeType)};base64,${part.data}` },
     };
   }
   if (part.type === "audio") {
@@ -796,14 +796,81 @@ function chatContentPart(part: WireContentPart): Record<string, unknown> {
     return { type: "input_audio", input_audio: { data: part.data, format: mime === "audio/wav" ? "wav" : "mp3" } };
   }
   if (part.type === "file") {
-    if (part.mimeType !== "application/pdf") throw new LlmError("Chat Completions supports only PDF file attachments.");
-    return { type: "file", file: { filename: part.filename, file_data: `data:${part.mimeType};base64,${part.data}` } };
+    const mime = normalizeMimeType(part.mimeType);
+    if (mime !== "application/pdf") throw new LlmError("Chat Completions supports only PDF file attachments.");
+    return { type: "file", file: { filename: part.filename, file_data: `data:${mime};base64,${part.data}` } };
   }
   return { type: "text", text: part.text };
 }
 
+export function normalizeMimeType(mimeType: string): string {
+  return mimeType.split(";", 1)[0]!.trim().toLowerCase();
+}
+
+function splitMimeSegments(mimeType: string): string[] {
+  const segments: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  let escaped = false;
+  for (const ch of mimeType) {
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (inQuotes) {
+      if (ch === "\\") {
+        current += ch;
+        escaped = true;
+      } else {
+        current += ch;
+        if (ch === '"') inQuotes = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+      current += ch;
+    } else if (ch === ";") {
+      segments.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  segments.push(current);
+  return segments;
+}
+
+function unquoteMimeValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('"') || !trimmed.endsWith('"') || trimmed.length < 2) {
+    return trimmed;
+  }
+  return trimmed.slice(1, -1).replace(/\\(.)/gu, "$1");
+}
+
+function formatFileDataMime(mimeType: string): string {
+  const [rawBase, ...params] = splitMimeSegments(mimeType);
+  const base = (rawBase ?? "").trim().toLowerCase();
+  if (base === "application/pdf") return base;
+  for (const param of params) {
+    const eq = param.indexOf("=");
+    if (eq < 0) continue;
+    const key = param.slice(0, eq).trim().toLowerCase();
+    if (key !== "charset") continue;
+    const value = unquoteMimeValue(param.slice(eq + 1));
+    // RFC 2978 mime-charset characters (plus ':' used by aliases like ISO_8859-1:1987).
+    if (/^[A-Za-z0-9!#$%&+\-^_`{}~:.]+$/u.test(value)) {
+      const encoded = encodeURIComponent(value.toLowerCase()).replace(/%3A/giu, ":");
+      return `${base};charset=${encoded}`;
+    }
+  }
+  return base;
+}
+
 export function normalizeAudioMime(mimeType: string): string | undefined {
-  switch (mimeType.toLowerCase()) {
+  switch (normalizeMimeType(mimeType)) {
     case "audio/wav":
     case "audio/x-wav": return "audio/wav";
     case "audio/mpeg":
@@ -912,8 +979,8 @@ function responsesInputContent(content: WireMessage["content"]): unknown {
   if (content === null) return "";
   if (typeof content === "string") return content;
   return content.map((part) => {
-    if (part.type === "image") return { type: "input_image", image_url: `data:${part.mimeType};base64,${part.data}` };
-    if (part.type === "file") return { type: "input_file", filename: part.filename, file_data: `data:${part.mimeType};base64,${part.data}` };
+    if (part.type === "image") return { type: "input_image", image_url: `data:${normalizeMimeType(part.mimeType)};base64,${part.data}` };
+    if (part.type === "file") return { type: "input_file", filename: part.filename, file_data: `data:${formatFileDataMime(part.mimeType)};base64,${part.data}` };
     if (part.type === "audio") {
       const mime = normalizeAudioMime(part.mimeType);
       if (mime === undefined) throw new LlmError(`Unsupported audio type: ${part.mimeType}.`);

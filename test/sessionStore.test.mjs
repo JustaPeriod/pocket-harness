@@ -765,3 +765,28 @@ test("session journals ignore stale pre-compaction generations after a crash", (
     removeDir(dataDir);
   }
 });
+
+test("getSummary reads metadata without hydrating attachments and reports missing sessions", () => {
+  const dataDir = tempDir("store-summary-only");
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const id = "ph_summary_only";
+    const audio = { type: "audio", mimeType: "audio/wav", data: Buffer.from("audio-bytes").toString("base64") };
+    store.save(makeSession(id, {
+      subagentParentSessionId: "ph_parent_1",
+      archived: true,
+      messages: [{ role: "user", content: [audio] }],
+      transcript: [{ id: "m1", role: "user", text: "", parts: [audio] }],
+    }));
+    const summaryFile = path.join(dataDir, "sessions", `${id}.summary.json`);
+    if (fs.existsSync(summaryFile)) fs.unlinkSync(summaryFile);
+    fs.rmSync(path.join(dataDir, "sessions", `${id}.attachments`), { recursive: true, force: true });
+    const summary = new SessionStore(dataDir, { snapshotFsync: false }).getSummary(id);
+    assert.equal(summary.subagentParentSessionId, "ph_parent_1");
+    assert.equal(summary.archived, true);
+    assert.throws(() => store.getSummary("ph_missing_1"), SessionNotFoundError);
+    assert.throws(() => store.getSummary("../invalid"), SessionNotFoundError);
+  } finally {
+    removeDir(dataDir);
+  }
+});
