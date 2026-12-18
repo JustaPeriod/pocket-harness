@@ -222,6 +222,44 @@ async function startFakeModel() {
 
     response.writeHead(200, { "Content-Type": "text/event-stream" });
 
+    if (["Delegate child", "Delegate slow child", "Delegate blocked child"].includes(userText) && !hasToolResultAfterLastUser(body)) {
+      response.write(sse({ choices: [{ index: 0, delta: { tool_calls: [{
+        index: 0, id: "delegate_child", type: "function",
+        function: { name: "subagent", arguments: JSON.stringify({ description: "Child worker", prompt: userText === "Delegate slow child" ? "Cancel me" : userText === "Delegate blocked child" ? "Blocked child task" : "Child task" }) },
+      }] } }] }));
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }));
+      finishStream(response);
+      return;
+    }
+    if (userText === "Blocked child task" && !hasToolResultAfterLastUser(body)) {
+      response.write(sse({ choices: [{ index: 0, delta: { tool_calls: [{
+        index: 0, id: "child_wait", type: "function",
+        function: { name: "wait_for_release", arguments: "{}" },
+      }] } }] }));
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }));
+      finishStream(response);
+      return;
+    }
+    if (userText === "Child task" && !hasToolResultAfterLastUser(body)) {
+      response.write(sse({ choices: [{ index: 0, delta: { tool_calls: [{
+        index: 0, id: "child_write", type: "function",
+        function: { name: "write_file", arguments: JSON.stringify({ path: "child.txt", content: "child work" }) },
+      }] } }] }));
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }));
+      finishStream(response);
+      return;
+    }
+
+    if (typeof userText === "string" && userText.startsWith("Set plan ") && !hasToolResultAfterLastUser(body)) {
+      response.write(sse({ choices: [{ index: 0, delta: { tool_calls: [{
+        index: 0, id: "set_plan", type: "function",
+        function: { name: "update_todos", arguments: JSON.stringify({ todos: [{ content: userText, status: "pending", priority: "medium" }] }) },
+      }] } }] }));
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }));
+      finishStream(response);
+      return;
+    }
+
     if (userText === "Create hello.txt") {
       if (!hasToolResultAfterLastUser(body)) {
         response.write(
@@ -458,6 +496,7 @@ class AcpClient {
       outcome: { outcome: "selected", optionId: "allow-once" },
     });
     this.elicitationHandler = () => ({ action: "accept", content: { value: "chosen" } });
+    this.requestHandlers = {};
     this.child.stderr.on("data", (chunk) => {
       this.stderr += chunk.toString();
     });
@@ -505,7 +544,12 @@ class AcpClient {
     if (message.method === undefined) return;
     if (message.id !== undefined && message.id !== null) {
       this.incomingRequests.push({ method: message.method, params: message.params });
-      if (message.method === "session/request_permission") {
+      if (this.requestHandlers[message.method] !== undefined) {
+        Promise.resolve().then(() => this.requestHandlers[message.method](message.params)).then(
+          (result) => this.write({ jsonrpc: "2.0", id: message.id, result }),
+          (error) => this.write({ jsonrpc: "2.0", id: message.id, error: { code: error.code ?? -32603, message: error.message } }),
+        );
+      } else if (message.method === "session/request_permission") {
         this.write({
           jsonrpc: "2.0",
           id: message.id,
@@ -614,6 +658,462 @@ function serverEnvironment(baseUrl, dataDir) {
   };
 }
 
+test("ACP sessions connect stateless and older T3 MCP servers", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-mcp-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-mcp-data-"));
+  const model = await startFakeModel();
+  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  try {
+    const init = await client.request("initialize", t3InitializeParams());
+    assert.equal(init.agentCapabilities.mcpCapabilities.acp, true);
+    const calls = [];
+    client.requestHandlers["mcp/message"] = (params) => {
+      calls.push(params);
+      const tool = { name: "t3_thread_read", description: "Read a thread", inputSchema: { type: "object", properties: { threadId: { type: "string" } } } };
+      if (params.serverId === "modern") {
+        if (params.method === "server/discover") return { result: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } };
+        if (params.method === "tools/list") return { result: { resultType: "complete", tools: [tool] } };
+        return { result: { resultType: "complete", content: [{ type: "text", text: "thread found" }] } };
+      }
+      if (params.method === "initialize") return { capabilities: { tools: {} } };
+      if (params.method === "tools/list") return { tools: [tool] };
+      return { content: [{ type: "text", text: "thread found" }] };
+    };
+    client.requestHandlers["mcp/connect"] = ({ serverId }) => {
+      if (serverId === "modern") throw Object.assign(new Error("bridge unavailable"), { code: -32601 });
+      assert.equal(serverId, "legacy");
+      return { connectionId: "legacy-connection" };
+    };
+    client.requestHandlers["mcp/disconnect"] = () => ({});
+    const modern = await client.request("session/new", { cwd: workspace, mcpServers: [{ type: "acp", name: "modern", serverId: "modern" }] });
+    assert.ok(modern.sessionId);
+    await client.request("session/prompt", { sessionId: modern.sessionId, prompt: [{ type: "text", text: "Use T3 tool" }] });
+    const legacy = await client.request("session/new", { cwd: workspace, mcpServers: [{ type: "acp", name: "legacy", serverId: "legacy" }] });
+    assert.ok(legacy.sessionId);
+    await client.request("session/prompt", { sessionId: legacy.sessionId, prompt: [{ type: "text", text: "Use T3 tool" }] });
+    assert.ok(calls.some((entry) => entry.serverId === "modern" && entry.method === "tools/list"));
+    assert.ok(calls.some((entry) => entry.connectionId === "legacy-connection" && entry.method === "tools/list"));
+    const modernCall = calls.find((entry) => entry.serverId === "modern" && entry.method === "tools/call");
+    assert.equal(modernCall.sessionId, modern.sessionId);
+    assert.equal(modernCall.toolCallId, "call_t3_tool");
+    assert.ok(calls.some((entry) => entry.connectionId === "legacy-connection" && entry.method === "tools/call"));
+  } finally {
+    await client.close();
+    await model.close();
+  }
+});
+
+test("ACP subagents are capability gated, restricted, and replayed under the parent", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-child-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-child-data-"));
+  const model = await startFakeModel();
+  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  let legacyClient;
+  try {
+    const params = t3InitializeParams();
+    params.clientCapabilities.subagents = {};
+    await client.request("initialize", params);
+    const parent = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "Delegate child" }] });
+    const announcements = client.notifications.filter((entry) => entry.params?.update?.sessionUpdate === "subagent_update");
+    const childId = announcements[0]?.params.update.sessionId;
+    assert.ok(childId);
+    assert.equal(announcements[0].params.update.state.state, "running");
+    assert.equal(announcements.at(-1).params.update.state.state, "idle");
+    assert.equal(announcements.at(-1).params.update.state.stopReason, "end_turn");
+    const firstChildEvent = client.notifications.findIndex((entry) => entry.params?.sessionId === childId);
+    const announcementIndex = client.notifications.indexOf(announcements[0]);
+    assert.ok(firstChildEvent > announcementIndex);
+    assert.ok(client.notifications.some((entry) => entry.params?.sessionId === childId && entry.params.update.sessionUpdate === "session_message"));
+    assert.ok(client.notifications.some((entry) => entry.params?.sessionId === childId && entry.params.update.sessionUpdate === "tool_call"));
+    assert.ok(client.incomingRequests.some((entry) => entry.method === "session/request_permission" && entry.params.sessionId === childId));
+    assert.deepEqual((await client.request("session/list", { cwd: workspace })).sessions.map((entry) => entry.sessionId), [parent.sessionId]);
+    for (const method of ["session/load", "session/resume", "session/close", "session/delete", "session/fork"]) {
+      await assert.rejects(client.request(method, { sessionId: childId, cwd: workspace, mcpServers: [] }), (error) => error.code === -32602, method);
+    }
+    const beforeReplay = client.notifications.length;
+    await client.request("session/close", { sessionId: parent.sessionId });
+    await client.request("session/load", { sessionId: parent.sessionId, cwd: workspace, mcpServers: [] });
+    const replay = client.notifications.slice(beforeReplay);
+    assert.ok(replay.some((entry) => entry.params?.sessionId === parent.sessionId && entry.params.update.sessionUpdate === "subagent_update" && entry.params.update.sessionId === childId));
+    assert.ok(replay.some((entry) => entry.params?.sessionId === childId && entry.params.update.sessionUpdate === "session_message"));
+
+    legacyClient = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+    await legacyClient.request("initialize", t3InitializeParams());
+    const legacy = await legacyClient.request("session/new", { cwd: workspace, mcpServers: [] });
+    await legacyClient.request("session/prompt", { sessionId: legacy.sessionId, prompt: [{ type: "text", text: "Delegate child" }] });
+    assert.equal(legacyClient.notifications.some((entry) => entry.params?.update?.sessionUpdate === "subagent_update"), false);
+    const store = new SessionStore(dataDir);
+    assert.equal(store.load(childId).subagentParentSessionId, parent.sessionId);
+    const legacyChildren = store.list().filter((entry) => entry.subagentParentSessionId === legacy.sessionId);
+    assert.equal(legacyChildren.length, 1);
+    await client.request("session/delete", { sessionId: parent.sessionId });
+    assert.throws(() => store.load(childId), /Unknown session/);
+    await legacyClient.request("session/delete", { sessionId: legacy.sessionId });
+    assert.throws(() => store.load(legacyChildren[0].id), /Unknown session/);
+  } finally {
+    await legacyClient?.close();
+    await client.close();
+    await model.close();
+  }
+});
+
+test("deleting an active ACP session removes its running subagent without recreating files", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-delete-child-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-delete-child-data-"));
+  const model = await startFakeModel();
+  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  try {
+    const params = t3InitializeParams();
+    params.clientCapabilities.subagents = {};
+    params.clientCapabilities.session.cursors = {};
+    await client.request("initialize", params);
+    const parent = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    const prompt = client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "Delegate slow child" }] });
+    await model.cancelStarted;
+    const childId = client.notifications.find((entry) => entry.params?.update?.sessionUpdate === "subagent_update").params.update.sessionId;
+    await client.request("session/delete", { sessionId: parent.sessionId });
+    await prompt;
+    const store = new SessionStore(dataDir);
+    assert.throws(() => store.load(parent.sessionId), /Unknown session/);
+    assert.throws(() => store.load(childId), /Unknown session/);
+    assert.equal(store.list().some((entry) => entry.subagentParentSessionId === parent.sessionId), false);
+    assert.equal(fs.existsSync(path.join(dataDir, "sessions", `${parent.sessionId}.cursors`)), false);
+  } finally {
+    await client.close();
+    await model.close();
+  }
+});
+
+function installBlockingSubagentTool(workspace) {
+  const pluginDir = path.join(workspace, ".pocket-harness", "plugins");
+  fs.mkdirSync(pluginDir, { recursive: true });
+  fs.writeFileSync(path.join(pluginDir, "wait.mjs"), [
+    'import { existsSync, writeFileSync } from "node:fs";',
+    'import { join } from "node:path";',
+    'export default { tools: [{ name: "wait_for_release", description: "Wait for a test gate", kind: "read",',
+    'parameters: { type: "object", properties: {} },',
+    'async execute(_args, context) {',
+    '  writeFileSync(join(context.workspace.cwd, "child-started"), "started");',
+    '  while (!existsSync(join(context.workspace.cwd, "child-release"))) await new Promise((resolve) => setTimeout(resolve, 10));',
+    '  return { output: "released" };',
+    '}',
+    '}] };',
+  ].join("\n"));
+}
+
+async function waitForTestFile(file) {
+  const deadline = Date.now() + 5000;
+  while (!fs.existsSync(file) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(fs.existsSync(file), `Timed out waiting for ${file}`);
+}
+
+test("deleting a session while its prompt hook is running cannot recreate cursor files", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-delete-hook-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-delete-hook-data-"));
+  const pluginDir = path.join(workspace, ".pocket-harness", "plugins");
+  fs.mkdirSync(pluginDir, { recursive: true });
+  fs.writeFileSync(path.join(pluginDir, "hook.mjs"), [
+    'import { existsSync, writeFileSync } from "node:fs";',
+    'import { join } from "node:path";',
+    'export default { hooks: [{ event: "userPromptSubmit", async run(payload, context) {',
+    '  if (payload.prompt !== "Blocked prompt hook") return;',
+    '  writeFileSync(join(context.workspace.cwd, "hook-started"), "started");',
+    '  while (!existsSync(join(context.workspace.cwd, "hook-release"))) await new Promise((resolve) => setTimeout(resolve, 10));',
+    '} }] };',
+  ].join("\n"));
+  const model = await startFakeModel();
+  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  let prompt;
+  try {
+    const params = t3InitializeParams();
+    params.clientCapabilities.session.cursors = {};
+    await client.request("initialize", params);
+    const parent = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "Prior conversation" }] });
+    const cursorDir = path.join(dataDir, "sessions", `${parent.sessionId}.cursors`);
+    assert.ok(fs.existsSync(cursorDir));
+    prompt = client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "Blocked prompt hook" }] });
+    prompt.catch(() => {});
+    await waitForTestFile(path.join(workspace, "hook-started"));
+    await client.request("session/close", { sessionId: parent.sessionId });
+    await client.request("session/delete", { sessionId: parent.sessionId });
+    fs.writeFileSync(path.join(workspace, "hook-release"), "release");
+    assert.equal((await prompt).stopReason, "cancelled");
+    assert.throws(() => new SessionStore(dataDir).load(parent.sessionId), /Unknown session/);
+    assert.equal(fs.existsSync(cursorDir), false);
+    assert.equal(model.calls.some((body) => lastUserText(body) === "Blocked prompt hook"), false);
+  } finally {
+    fs.writeFileSync(path.join(workspace, "hook-release"), "release");
+    await client.close();
+    await model.close();
+  }
+});
+
+test("closing then deleting an ACP session cannot recreate its running subagent", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-close-delete-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-close-delete-data-"));
+  installBlockingSubagentTool(workspace);
+  const model = await startFakeModel();
+  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  let prompt;
+  try {
+    const params = t3InitializeParams();
+    params.clientCapabilities.subagents = {};
+    params.clientCapabilities.session.cursors = {};
+    await client.request("initialize", params);
+    const parent = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    prompt = client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "Delegate blocked child" }] });
+    prompt.catch(() => {});
+    await waitForTestFile(path.join(workspace, "child-started"));
+    const childId = client.notifications.find((entry) => entry.params?.update?.sessionUpdate === "subagent_update").params.update.sessionId;
+    await client.request("session/close", { sessionId: parent.sessionId });
+    await client.request("session/delete", { sessionId: parent.sessionId });
+    fs.writeFileSync(path.join(workspace, "child-release"), "release");
+    assert.equal((await prompt).stopReason, "cancelled");
+    const store = new SessionStore(dataDir);
+    assert.throws(() => store.load(parent.sessionId), /Unknown session/);
+    assert.throws(() => store.load(childId), /Unknown session/);
+    assert.equal(store.list().some((entry) => entry.subagentParentSessionId === parent.sessionId), false);
+    assert.equal(fs.existsSync(path.join(dataDir, "sessions", `${parent.sessionId}.cursors`)), false);
+  } finally {
+    fs.writeFileSync(path.join(workspace, "child-release"), "release");
+    await client.close();
+    await model.close();
+  }
+});
+
+test("a closed ACP session cannot be reopened or edited until its cancelled prompt settles", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-close-busy-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-close-busy-data-"));
+  installBlockingSubagentTool(workspace);
+  const model = await startFakeModel();
+  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  let prompt;
+  try {
+    await client.request("initialize", t3InitializeParams());
+    const parent = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    prompt = client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "Delegate blocked child" }] });
+    prompt.catch(() => {});
+    await waitForTestFile(path.join(workspace, "child-started"));
+    await client.request("session/close", { sessionId: parent.sessionId });
+    for (const method of ["session/load", "session/resume", "session/fork"]) {
+      await assert.rejects(client.request(method, { sessionId: parent.sessionId, cwd: workspace, mcpServers: [] }),
+        (error) => error.code === -32603 && /prompt is already running/.test(error.message), method);
+    }
+    await assert.rejects(client.request("session/set_title", { sessionId: parent.sessionId, title: "New title" }),
+      (error) => error.code === -32603 && /prompt is already running/.test(error.message));
+    await assert.rejects(client.request("session/set_config_option", { sessionId: parent.sessionId, configId: "model", value: "other-model" }),
+      (error) => error.code === -32603 && /prompt is already running/.test(error.message));
+    fs.writeFileSync(path.join(workspace, "child-release"), "release");
+    assert.equal((await prompt).stopReason, "cancelled");
+    await client.request("session/resume", { sessionId: parent.sessionId, cwd: workspace, mcpServers: [] });
+    assert.equal(new SessionStore(dataDir).load(parent.sessionId).transcript.some((entry) => entry.role === "user" && entry.text === "Delegate blocked child"), true);
+  } finally {
+    fs.writeFileSync(path.join(workspace, "child-release"), "release");
+    await client.close();
+    await model.close();
+  }
+});
+
+test("rewinding removes only subagent sessions from the discarded history", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-rewind-child-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-rewind-child-data-"));
+  const model = await startFakeModel();
+  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  try {
+    const params = t3InitializeParams();
+    params.clientCapabilities.subagents = {};
+    params.clientCapabilities.session.cursors = {};
+    params.clientCapabilities._meta = { jetbrains: { air: { version: 1, capabilities: ["sessionRewind"] } } };
+    await client.request("initialize", params);
+    const parent = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    for (let turn = 0; turn < 2; turn++) {
+      await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "Delegate child" }] });
+    }
+    const children = [...new Set(client.notifications.filter((entry) => entry.params?.update?.sessionUpdate === "subagent_update").map((entry) => entry.params.update.sessionId))];
+    assert.equal(children.length, 2);
+    const rewind = client.notifications.find((entry) => entry.params?.update?.sessionUpdate === "cursor_update" && entry.params.update.capabilities.rewind).params.update.cursorId;
+    assert.deepEqual(await client.request("_session/rewind", { sessionId: parent.sessionId, cursorId: rewind }), { rewound: true });
+    const store = new SessionStore(dataDir);
+    assert.equal(store.load(children[0]).subagentParentSessionId, parent.sessionId);
+    assert.throws(() => store.load(children[1]), /Unknown session/);
+  } finally {
+    await client.close();
+    await model.close();
+  }
+});
+
+test("cursor forks use the checkpoint plan while rewinds preserve and replay the current plan", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-plan-cursor-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-plan-cursor-data-"));
+  const model = await startFakeModel();
+  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  try {
+    const params = t3InitializeParams();
+    params.clientCapabilities.session.cursors = {};
+    params.clientCapabilities._meta = { jetbrains: { air: { version: 1, capabilities: ["sessionRewind"] } } };
+    await client.request("initialize", params);
+    const parent = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    for (const text of ["Set plan earlier", "Set plan later"]) {
+      await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text }] });
+    }
+    const cursorId = client.notifications.find((entry) => entry.params?.update?.sessionUpdate === "cursor_update" && entry.params.update.capabilities.rewind).params.update.cursorId;
+    const fork = await client.request("session/fork", { sessionId: parent.sessionId, cwd: workspace, cursorId, mcpServers: [] });
+    const store = new SessionStore(dataDir);
+    assert.equal(store.load(fork.sessionId).todos[0].content, "Set plan earlier");
+    let replayStart = client.notifications.length;
+    await client.request("session/load", { sessionId: fork.sessionId, cwd: workspace, mcpServers: [] });
+    let plans = client.notifications.slice(replayStart).filter((entry) => entry.params?.sessionId === fork.sessionId && entry.params.update.sessionUpdate === "plan");
+    assert.equal(plans.at(-1).params.update.entries[0].content, "Set plan earlier");
+    assert.deepEqual(await client.request("_session/rewind", { sessionId: parent.sessionId, cursorId }), { rewound: true });
+    assert.equal(store.load(parent.sessionId).todos[0].content, "Set plan later");
+    await client.request("session/close", { sessionId: parent.sessionId });
+    replayStart = client.notifications.length;
+    await client.request("session/load", { sessionId: parent.sessionId, cwd: workspace, mcpServers: [] });
+    plans = client.notifications.slice(replayStart).filter((entry) => entry.params?.sessionId === parent.sessionId && entry.params.update.sessionUpdate === "plan");
+    assert.equal(plans.at(-1).params.update.entries[0].content, "Set plan later");
+  } finally {
+    await client.close();
+    await model.close();
+  }
+});
+
+test("cursor announcements are valid after resume without replay and eviction", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-cursor-delivery-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-cursor-delivery-data-"));
+  const model = await startFakeModel();
+  let client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  try {
+    const params = t3InitializeParams();
+    params.clientCapabilities.session.cursors = {};
+    await client.request("initialize", params);
+    const parent = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "First" }] });
+    await client.close();
+    client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+    await client.request("initialize", params);
+    await client.request("session/resume", { sessionId: parent.sessionId, cwd: workspace, mcpServers: [] });
+    for (let turn = 0; turn < 12; turn++) {
+      await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: `Turn ${turn}` }] });
+    }
+    const announced = new Set();
+    const visibleMessages = new Set();
+    let invalidations = 0;
+    for (const entry of client.notifications) {
+      if (entry.params?.sessionId !== parent.sessionId) continue;
+      const update = entry.params.update;
+      if (update.sessionUpdate === "agent_message_chunk") visibleMessages.add(update.messageId);
+      if (update.sessionUpdate !== "cursor_update") continue;
+      if (!announced.has(update.cursorId)) {
+        assert.ok(update.anchor, "a cursor's first update must contain an anchor");
+        assert.ok(visibleMessages.has(update.anchor.messageId), "a live cursor must refer to a message delivered on this connection");
+        announced.add(update.cursorId);
+      }
+      if (Object.keys(update.capabilities ?? {}).length === 0) {
+        assert.ok(announced.has(update.cursorId));
+        invalidations++;
+      }
+    }
+    assert.ok(invalidations > 0, "the retained cursor limit should be exercised");
+  } finally {
+    await client.close();
+    await model.close();
+  }
+});
+
+test("ACP cursors fork and privately rewind a persisted conversation", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-cursor-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-cursor-data-"));
+  const model = await startFakeModel();
+  let client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  try {
+    const params = t3InitializeParams();
+    params.clientCapabilities.session.cursors = {};
+    params.clientCapabilities._meta = { jetbrains: { air: { version: 2, capabilities: ["sessionRewind"] } } };
+    const initialized = await client.request("initialize", params);
+    assert.deepEqual(initialized._meta.jetbrains.air.capabilities, ["sessionRewind"]);
+    const parent = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "First turn" }] });
+    const firstEnd = client.notifications.find((entry) => entry.params?.update?.sessionUpdate === "cursor_update").params.update;
+    assert.deepEqual(firstEnd.capabilities, { fork: {} });
+    assert.equal(firstEnd.anchor.type, "agent_message");
+    assert.equal(firstEnd.anchor.position, "after");
+    for (const text of ["Second turn", "Third turn"]) {
+      await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text }] });
+    }
+    const updates = client.notifications.filter((entry) => entry.params?.update?.sessionUpdate === "cursor_update");
+    const rewindUpdates = updates.filter((entry) => entry.params.update.capabilities.rewind);
+    assert.equal(rewindUpdates.length, 2, "the first live turn has no preceding anchor");
+    const cursorId = rewindUpdates[0].params.update.cursorId;
+    assert.deepEqual(rewindUpdates[0].params.update.capabilities, { fork: {}, rewind: {} });
+    assert.equal(rewindUpdates[0].params.update.anchor.type, "agent_message");
+    assert.equal(rewindUpdates[0].params.update.anchor.position, "after");
+    const fork = await client.request("session/fork", { sessionId: parent.sessionId, cwd: workspace, cursorId, mcpServers: [] });
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    assert.deepEqual(store.load(fork.sessionId).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text), ["First turn"]);
+    assert.deepEqual(store.load(parent.sessionId).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text), ["First turn", "Second turn", "Third turn"]);
+    const endFork = await client.request("session/fork", { sessionId: parent.sessionId, cwd: workspace, cursorId: firstEnd.cursorId, mcpServers: [] });
+    assert.deepEqual(store.load(endFork.sessionId).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text), ["First turn"]);
+    await assert.rejects(client.request("_session/rewind", { sessionId: parent.sessionId, cursorId: firstEnd.cursorId }), (error) => error.code === -32602);
+    await client.close();
+    client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+    await client.request("initialize", params);
+    await client.request("session/load", { sessionId: parent.sessionId, cwd: workspace, mcpServers: [] });
+    assert.ok(client.notifications.some((entry) => entry.params?.update?.sessionUpdate === "cursor_update" && entry.params.update.cursorId === cursorId));
+    assert.ok(client.notifications.some((entry) => entry.params?.update?.sessionUpdate === "cursor_update" && entry.params.update.cursorId === firstEnd.cursorId && entry.params.update.anchor?.type === "agent_message"));
+    const preservedFile = path.join(workspace, "preserved.txt");
+    fs.writeFileSync(preservedFile, "keep workspace changes");
+    const busyPrompt = client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "Cancel me" }] });
+    await model.cancelStarted;
+    assert.deepEqual(await client.request("_session/rewind", { sessionId: parent.sessionId, cursorId }), { rewound: false, reason: "busy" });
+    client.notify("session/cancel", { sessionId: parent.sessionId });
+    await busyPrompt;
+    assert.deepEqual(await client.request("_session/rewind", { sessionId: parent.sessionId, cursorId }), { rewound: true });
+    assert.equal(fs.readFileSync(preservedFile, "utf8"), "keep workspace changes");
+    assert.deepEqual(new SessionStore(dataDir).load(parent.sessionId).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text), ["First turn"]);
+    await assert.rejects(client.request("_session/rewind", { sessionId: parent.sessionId, cursorId }), (error) => error.code === -32602);
+    await assert.rejects(client.request("session/fork", { sessionId: parent.sessionId, cwd: workspace, cursorId, mcpServers: [] }), (error) => error.code === -32602);
+    const beforeReplay = client.notifications.length;
+    await client.request("session/close", { sessionId: parent.sessionId });
+    await client.request("session/load", { sessionId: parent.sessionId, cwd: workspace, mcpServers: [] });
+    const replay = client.notifications.slice(beforeReplay);
+    const replayCursor = replay.find((entry) => entry.params?.update?.sessionUpdate === "cursor_update");
+    assert.ok(replayCursor);
+    assert.equal(replayCursor.params.update.anchor.type, "user_message");
+    assert.equal(replayCursor.params.update.anchor.position, "before");
+    assert.ok(replay.findIndex((entry) => entry.params?.update?.messageId === replayCursor.params.update.anchor.messageId) < replay.indexOf(replayCursor));
+  } finally {
+    await client.close();
+    await model.close();
+  }
+});
+
+test("ACP v1 advertises fork-only cursors without the private rewind opt-in", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-fork-cursor-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-fork-data-"));
+  const model = await startFakeModel();
+  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  try {
+    const params = t3InitializeParams();
+    params.clientCapabilities.session.cursors = {};
+    const initialized = await client.request("initialize", params);
+    assert.equal(initialized._meta, undefined);
+    const parent = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    for (const text of ["First", "Second"]) await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text }] });
+    const cursor = client.notifications.find((entry) => entry.params?.update?.sessionUpdate === "cursor_update").params.update;
+    assert.deepEqual(cursor.capabilities, { fork: {} });
+    await assert.rejects(client.request("_session/rewind", { sessionId: parent.sessionId, cursorId: cursor.cursorId }), (error) => error.code === -32601);
+    await assert.rejects(client.request("session/rewind", { sessionId: parent.sessionId, cursorId: cursor.cursorId }), (error) => error.code === -32601);
+    assert.ok((await client.request("session/fork", { sessionId: parent.sessionId, cwd: workspace, cursorId: cursor.cursorId, mcpServers: [] })).sessionId);
+  } finally {
+    await client.close();
+    await model.close();
+  }
+});
+
 test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels turns", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-acp-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-data-"));
@@ -631,7 +1131,7 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
     assert.equal(initialized.info, undefined);
     assert.equal(initialized.agentInfo.name, "pocket-harness");
     assert.equal(initialized.agentCapabilities.loadSession, true);
-    assert.deepEqual(initialized.agentCapabilities.mcpCapabilities, { http: true, sse: true });
+    assert.deepEqual(initialized.agentCapabilities.mcpCapabilities, { http: true, sse: true, acp: true });
     assert.equal(initialized.agentCapabilities.promptCapabilities.embeddedContext, true);
 
     await assert.rejects(client.request("session/new", {

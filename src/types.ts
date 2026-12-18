@@ -89,6 +89,9 @@ export interface ToolContext {
 }
 
 export type AgentEvent =
+  | { type: "subagent_update"; sessionId: string; title?: string; state: "running" | "idle" | "requires_action"; stopReason?: StopReason | "error" }
+  | { type: "subagent_message"; sessionId: string; text: string; messageId: string }
+  | { type: "subagent_event"; sessionId: string; event: AgentEvent }
   | { type: "message_delta"; messageId: string; text: string }
   | { type: "thought_delta"; messageId: string; text: string }
   | {
@@ -155,6 +158,8 @@ export interface ElicitationResponse {
 }
 
 export interface AgentHost {
+  /** ACP session used for tool attribution, when this session is exposed to the client. */
+  mcpSessionId?: string;
   emit(event: AgentEvent): void | Promise<void>;
   requestPermission(request: PermissionRequest, signal: AbortSignal): Promise<PermissionOutcome>;
   elicit?(
@@ -163,6 +168,12 @@ export interface AgentHost {
     toolCallId?: string,
   ): Promise<ElicitationResponse>;
   debug?(message: string): void;
+  startSubagent?(child: { sessionId: string; title: string; prompt: string }): Promise<{
+    host: AgentHost;
+    finish(reason: StopReason | "error"): Promise<void>;
+  }>;
+  cursorCreated?(cursor: { id: string; messageId: string; liveAnchorMessageId?: string; endAnchorMessageId?: string }, invalidated: string[]): Promise<void>;
+  cursorsInvalidated?(ids: string[]): Promise<void>;
 }
 
 export type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled";
@@ -202,5 +213,6 @@ export interface McpToolBinding {
     args: Record<string, unknown>,
     signal: AbortSignal,
     elicit?: (request: ElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>,
+    scope?: { sessionId: string; toolCallId: string },
   ): Promise<McpCallOutcome>;
 }

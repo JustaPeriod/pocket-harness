@@ -2138,6 +2138,10 @@ export class ShellJobManager {
   private readonly jobs = new Map<string, ManagedShellJob>();
   private nextId = 1;
 
+  hasRunningJobs(): boolean {
+    return [...this.jobs.values()].some((job) => job.status === "running");
+  }
+
   start(
     command: string,
     timeoutMs: number,

@@ -1,4 +1,5 @@
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -51,13 +52,29 @@ export interface McpSseServerSpec {
   headers: Array<{ name: string; value: string }>;
 }
 
-export type McpServerSpec = McpStdioServerSpec | McpHttpServerSpec | McpSseServerSpec;
+export interface McpAcpServerSpec {
+  transport: "acp";
+  name: string;
+  serverId: string;
+}
+
+export type McpServerSpec = McpStdioServerSpec | McpHttpServerSpec | McpSseServerSpec | McpAcpServerSpec;
+
+export interface McpAcpTransport {
+  request(method: string, params: unknown, signal: AbortSignal): Promise<unknown>;
+  notify(method: string, params: unknown): Promise<void>;
+  /** T3 Code currently implements an earlier, connection-oriented draft. */
+  allowLegacyT3?: boolean;
+}
+
+type McpRequestScope = { sessionId: string; toolCallId: string };
 
 export interface McpConnectionOptions {
   elicitation?: boolean;
   elicitationUrl?: boolean;
   roots?: readonly McpRoot[];
   sampling?: (request: unknown, signal: AbortSignal) => Promise<unknown>;
+  acpTransport?: McpAcpTransport;
 }
 
 export interface McpConnectOptions extends McpConnectionOptions {
@@ -319,14 +336,14 @@ abstract class McpConnectionBase {
   private nextId = 1;
   protected exited = false;
   protected readonly closeController = new AbortController();
-  private readonly clientCapabilities: Record<string, unknown>;
-  private serverCapabilities: Record<string, unknown> = {};
-  private roots: McpRoot[];
-  private readonly samplingHandler:
+  protected readonly clientCapabilities: Record<string, unknown>;
+  protected serverCapabilities: Record<string, unknown> = {};
+  protected roots: McpRoot[];
+  protected readonly samplingHandler:
     | ((request: unknown, signal: AbortSignal) => Promise<unknown>)
     | undefined;
   private toolsChangedListener: (() => void) | undefined;
-  private readonly activeElicitors: Array<{
+  protected readonly activeElicitors: Array<{
     handler: (request: ElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>;
     signal: AbortSignal;
   }> = [];
@@ -549,7 +566,7 @@ abstract class McpConnectionBase {
   protected request(
     method: string,
     params: unknown,
-    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+    options: { timeoutMs?: number; signal?: AbortSignal; scope?: McpRequestScope } = {},
   ): Promise<unknown> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
@@ -671,14 +688,14 @@ abstract class McpConnectionBase {
     return tools;
   }
 
-  async listResources(signal?: AbortSignal): Promise<McpRemoteResource[]> {
+  async listResources(signal?: AbortSignal, scope?: McpRequestScope): Promise<McpRemoteResource[]> {
     const resources: McpRemoteResource[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < MAX_MCP_PAGES; page++) {
       const result = await this.request(
         "resources/list",
         cursor === undefined ? {} : { cursor },
-        { timeoutMs: HANDSHAKE_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }) },
+        { timeoutMs: HANDSHAKE_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }), ...(scope === undefined ? {} : { scope }) },
       );
       if (!isRecord(result) || !Array.isArray(result.resources)) {
         throw new Error(`MCP server "${this.name}" returned an invalid resources/list response.`);
@@ -695,22 +712,24 @@ abstract class McpConnectionBase {
     return resources;
   }
 
-  async readResource(uri: string, signal?: AbortSignal): Promise<unknown> {
-    return await this.request(
+  async readResource(uri: string, signal?: AbortSignal, scope?: McpRequestScope,
+    elicit?: (request: ElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>): Promise<unknown> {
+    const run = () => this.request(
       "resources/read",
       { uri },
-      { timeoutMs: HANDSHAKE_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }) },
+      { timeoutMs: HANDSHAKE_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }), ...(scope === undefined ? {} : { scope }) },
     );
+    return signal === undefined ? await run() : await this.runInteractive(signal, elicit, run);
   }
 
-  async listPrompts(signal?: AbortSignal): Promise<McpRemotePrompt[]> {
+  async listPrompts(signal?: AbortSignal, scope?: McpRequestScope): Promise<McpRemotePrompt[]> {
     const prompts: McpRemotePrompt[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < MAX_MCP_PAGES; page++) {
       const result = await this.request(
         "prompts/list",
         cursor === undefined ? {} : { cursor },
-        { timeoutMs: HANDSHAKE_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }) },
+        { timeoutMs: HANDSHAKE_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }), ...(scope === undefined ? {} : { scope }) },
       );
       if (!isRecord(result) || !Array.isArray(result.prompts)) {
         throw new Error(`MCP server "${this.name}" returned an invalid prompts/list response.`);
@@ -731,12 +750,15 @@ abstract class McpConnectionBase {
     name: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
+    scope?: McpRequestScope,
+    elicit?: (request: ElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>,
   ): Promise<unknown> {
-    return await this.request(
+    const run = () => this.request(
       "prompts/get",
       { name, arguments: args },
-      { ...(signal === undefined ? {} : { signal }) },
+      { ...(signal === undefined ? {} : { signal }), ...(scope === undefined ? {} : { scope }) },
     );
+    return signal === undefined ? await run() : await this.runInteractive(signal, elicit, run);
   }
 
   private serializeToolCall<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
@@ -798,28 +820,22 @@ abstract class McpConnectionBase {
     });
   }
 
-  async callTool(
-    toolName: string,
-    args: Record<string, unknown>,
+  private async runInteractive<T>(
     signal: AbortSignal,
-    elicit?: (request: ElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>,
-  ): Promise<McpCallOutcome> {
+    elicit: ((request: ElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>) | undefined,
+    run: () => Promise<T>,
+  ): Promise<T> {
     const canElicit = this.clientCapabilities.elicitation !== undefined && elicit !== undefined;
     const needsSerialization =
       this.clientCapabilities.elicitation !== undefined ||
       this.samplingHandler !== undefined ||
       elicit !== undefined;
-    const execute = async (): Promise<McpCallOutcome> => {
+    const execute = async (): Promise<T> => {
       const entry = canElicit ? { handler: elicit, signal } : undefined;
       this.activeCallSignals.push(signal);
       if (entry !== undefined) this.activeElicitors.push(entry);
       try {
-        const rawResult = await this.request(
-          "tools/call",
-          { name: toolName, arguments: args },
-          { signal },
-        );
-        return convertMcpCallResult(rawResult, toolName);
+        return await run();
       } finally {
         const signalIndex = this.activeCallSignals.indexOf(signal);
         if (signalIndex >= 0) this.activeCallSignals.splice(signalIndex, 1);
@@ -832,10 +848,162 @@ abstract class McpConnectionBase {
     return needsSerialization ? await this.serializeToolCall(signal, execute) : await execute();
   }
 
+  async callTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+    elicit?: (request: ElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>,
+    scope?: McpRequestScope,
+  ): Promise<McpCallOutcome> {
+    return await this.runInteractive(signal, elicit, async () => {
+      const result = await this.request("tools/call", { name: toolName, arguments: args },
+        { signal, ...(scope === undefined ? {} : { scope }) });
+      return convertMcpCallResult(result, toolName);
+    });
+  }
+
   close(): void {
     if (this.exited) return;
     this.markClosed(new Error(`MCP server "${this.name}" closed.`));
     this.closeTransport();
+  }
+}
+
+/** ACP's current MCP binding uses independent, stateless MCP requests. */
+class McpAcpConnection extends McpConnectionBase {
+  private readonly transport: McpAcpTransport;
+  private readonly serverId: string;
+  private legacyConnectionId: string | undefined;
+
+  constructor(spec: McpAcpServerSpec, log: ((message: string) => void) | undefined, options: McpConnectionOptions) {
+    super(spec.name, log, options);
+    if (options.acpTransport === undefined) throw new Error("MCP over ACP requires an ACP client connection.");
+    this.transport = options.acpTransport;
+    this.serverId = spec.serverId;
+  }
+
+  protected sendJson(message: unknown): void {
+    if (this.legacyConnectionId === undefined || !isRecord(message) || typeof message.method !== "string") return;
+    // The older T3 bridge only accepts client notifications; it cannot route MCP responses.
+    if (message.id !== undefined) return;
+    void this.transport.notify("mcp/message", {
+      connectionId: this.legacyConnectionId,
+      method: message.method,
+      params: message.params,
+    }).catch(() => {});
+  }
+
+  protected closeTransport(): void {
+    if (this.legacyConnectionId === undefined) return;
+    const connectionId = this.legacyConnectionId;
+    this.legacyConnectionId = undefined;
+    void this.transport.request("mcp/disconnect", { connectionId }, AbortSignal.timeout(5_000)).catch(() => {});
+  }
+
+  override async initialize(): Promise<void> {
+    if (this.transport.allowLegacyT3) {
+      // T3's deployed connection-oriented bridge reports an internal error for
+      // the newer envelope, so detect that bridge by trying its connect method.
+      let connected: unknown;
+      let hasLegacyBridge = true;
+      try {
+        connected = await this.transport.request("mcp/connect", { serverId: this.serverId }, AbortSignal.timeout(HANDSHAKE_TIMEOUT_MS));
+      } catch (error) {
+        const code = isRecord(error) ? error.code : undefined;
+        if (code !== -32601 && code !== -32602) throw error;
+        hasLegacyBridge = false;
+      }
+      if (hasLegacyBridge) {
+        if (!isRecord(connected) || typeof connected.connectionId !== "string") {
+          throw new Error(`MCP server "${this.name}" returned an invalid connection ID.`);
+        }
+        this.legacyConnectionId = connected.connectionId;
+        // The old bridge cannot forward server-initiated requests back to us.
+        delete this.clientCapabilities.roots;
+        delete this.clientCapabilities.elicitation;
+        delete this.clientCapabilities.sampling;
+        await super.initialize();
+        return;
+      }
+    }
+    const result = await this.request("server/discover", {}, { timeoutMs: HANDSHAKE_TIMEOUT_MS });
+    if (!isRecord(result) || !Array.isArray(result.supportedVersions) || !result.supportedVersions.includes("2026-07-28")) {
+      throw new Error(`MCP server "${this.name}" does not support the required stateless protocol version.`);
+    }
+    this.serverCapabilities = isRecord(result.capabilities) ? result.capabilities : {};
+  }
+
+  protected override async request(
+    method: string,
+    params: unknown,
+    options: { timeoutMs?: number; signal?: AbortSignal; scope?: McpRequestScope } = {},
+  ): Promise<unknown> {
+    if (this.exited) throw new Error(`MCP server "${this.name}" is closed.`);
+    const signals = [this.closeController.signal];
+    if (options.signal !== undefined) signals.push(options.signal);
+    if (options.timeoutMs !== undefined) signals.push(AbortSignal.timeout(options.timeoutMs));
+    const signal = AbortSignal.any(signals);
+    if (signal.aborted) throw abortError();
+    if (this.legacyConnectionId !== undefined) {
+      return await this.transport.request("mcp/message", { connectionId: this.legacyConnectionId, method, params }, signal);
+    }
+    const originalParams = isRecord(params) ? params : {};
+    let continuation: Record<string, unknown> = {};
+    for (let round = 0; round < 10; round++) {
+      const response = await this.transport.request("mcp/message", {
+        serverId: this.serverId,
+        requestId: randomUUID(),
+        ...(options.scope ?? {}),
+        method,
+        params: {
+          ...originalParams,
+          ...continuation,
+          _meta: {
+            ...(isRecord(originalParams._meta) ? originalParams._meta : {}),
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": this.clientCapabilities,
+            "io.modelcontextprotocol/clientInfo": { name: APP_NAME, version: VERSION },
+          },
+        },
+      }, signal);
+      if (!isRecord(response) || (!Object.hasOwn(response, "result") && !Object.hasOwn(response, "error"))) {
+        throw new Error(`MCP server "${this.name}" returned an invalid ACP outcome.`);
+      }
+      if (!Object.hasOwn(response, "result")) {
+        const error = isRecord(response.error) ? response.error : {};
+        throw new Error(`MCP server "${this.name}" error: ${typeof error.message === "string" ? error.message : "Unknown error"}`);
+      }
+      const result = response.result;
+      if (!isRecord(result) || result.resultType !== "input_required") return result;
+      if ((result.inputRequests !== undefined && !isRecord(result.inputRequests)) ||
+          (result.requestState !== undefined && typeof result.requestState !== "string") ||
+          (result.inputRequests === undefined && result.requestState === undefined)) {
+        throw new Error(`MCP server "${this.name}" returned invalid input requests.`);
+      }
+      const inputResponses: Record<string, unknown> = {};
+      for (const [id, input] of Object.entries(isRecord(result.inputRequests) ? result.inputRequests : {})) {
+        if (!isRecord(input) || typeof input.method !== "string") throw new Error("Invalid MCP input request.");
+        const inputParams = isRecord(input.params) ? input.params : {};
+        if (input.method === "roots/list") {
+          inputResponses[id] = { roots: this.roots };
+        } else if (input.method === "sampling/createMessage" && this.samplingHandler !== undefined) {
+          inputResponses[id] = await this.samplingHandler(inputParams, signal);
+        } else if (input.method === "elicitation/create") {
+          const active = this.activeElicitors.find((entry) => !entry.signal.aborted);
+          inputResponses[id] = active === undefined ? { action: "decline" } : await active.handler({
+            message: typeof inputParams.message === "string" ? inputParams.message : "The tool needs your input.",
+            ...(typeof inputParams.mode === "string" ? { mode: inputParams.mode } : {}),
+            ...(inputParams.requestedSchema === undefined ? {} : { requestedSchema: inputParams.requestedSchema }),
+            ...(typeof inputParams.url === "string" ? { url: inputParams.url } : {}),
+            ...(typeof inputParams.elicitationId === "string" ? { elicitationId: inputParams.elicitationId } : {}),
+          }, signal);
+        } else {
+          throw new Error(`Unsupported MCP input request: ${input.method}`);
+        }
+      }
+      continuation = { inputResponses, ...(result.requestState === undefined ? {} : { requestState: result.requestState }) };
+    }
+    throw new Error(`MCP server "${this.name}" exceeded the interactive request limit.`);
   }
 }
 
@@ -1244,6 +1412,7 @@ function createConnection(
   log: ((message: string) => void) | undefined,
   options: McpConnectionOptions,
 ): McpConnectionBase {
+  if (spec.transport === "acp") return new McpAcpConnection(spec, log, options);
   if (spec.transport === "http") return new McpHttpConnection(spec, log, options);
   if (spec.transport === "sse") return new McpSseConnection(spec, log, options);
   return new McpStdioConnection(spec as McpStdioServerSpec, cwd, log, options);
@@ -1540,7 +1709,7 @@ function buildBindings(
         kind: inferMcpToolKind(tool),
         readOnly,
         definition,
-        call: (args, signal, elicit) => connection.callTool(tool.name, args, signal, elicit),
+        call: (args, signal, elicit, scope) => connection.callTool(tool.name, args, signal, elicit, scope),
       });
     }
   }
@@ -1635,7 +1804,7 @@ export class McpManager {
             },
           },
         },
-        call: async (args, signal) => {
+        call: async (args, signal, _elicit, scope) => {
           const serverName = optionalStringArg(args, "server");
           const chosen =
             serverName === undefined
@@ -1644,7 +1813,7 @@ export class McpManager {
           const resources: Array<Record<string, unknown>> = [];
           const lines: string[] = [];
           for (const connection of chosen) {
-            const listed = await connection.listResources(signal);
+            const listed = await connection.listResources(signal, scope);
             for (const resource of listed) {
               resources.push({ server: connection.name, ...resource });
               const label = resource.title ?? resource.name ?? resource.uri;
@@ -1682,7 +1851,7 @@ export class McpManager {
             },
           },
         },
-        call: async (args, signal) => {
+        call: async (args, signal, elicit, scope) => {
           const uri = requiredStringArg(args, "uri");
           const serverName = optionalStringArg(args, "server");
           const connection = this.selectConnection(
@@ -1691,7 +1860,7 @@ export class McpManager {
             (candidate) => candidate.supportsResources(),
             "resources",
           );
-          const rawResult = await connection.readResource(uri, signal);
+          const rawResult = await connection.readResource(uri, signal, scope, elicit);
           return convertResourceReadResult(rawResult, uri);
         },
       });
@@ -1719,7 +1888,7 @@ export class McpManager {
             },
           },
         },
-        call: async (args, signal) => {
+        call: async (args, signal, _elicit, scope) => {
           const serverName = optionalStringArg(args, "server");
           const chosen =
             serverName === undefined
@@ -1728,7 +1897,7 @@ export class McpManager {
           const prompts: Array<Record<string, unknown>> = [];
           const lines: string[] = [];
           for (const connection of chosen) {
-            const listed = await connection.listPrompts(signal);
+            const listed = await connection.listPrompts(signal, scope);
             for (const prompt of listed) {
               prompts.push({ server: connection.name, ...prompt });
               const argsLabel =
@@ -1774,7 +1943,7 @@ export class McpManager {
             },
           },
         },
-        call: async (args, signal) => {
+        call: async (args, signal, elicit, scope) => {
           const name = requiredStringArg(args, "name");
           const serverName = optionalStringArg(args, "server");
           const rawArguments = args.arguments;
@@ -1792,7 +1961,7 @@ export class McpManager {
             (candidate) => candidate.supportsPrompts(),
             "prompts",
           );
-          const rawResult = await connection.getPrompt(name, promptArguments, signal);
+          const rawResult = await connection.getPrompt(name, promptArguments, signal, scope, elicit);
           return convertPromptResult(rawResult, name);
         },
       });

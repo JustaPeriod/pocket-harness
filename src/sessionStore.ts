@@ -19,6 +19,13 @@ export interface CacheUsage {
   promptCacheMissTokens?: number;
 }
 
+export interface StoredCursor {
+  id: string;
+  messageId: string;
+  liveAnchorMessageId?: string;
+  endAnchorMessageId?: string;
+}
+
 export interface StoredSession {
   id: string;
   cwd: string;
@@ -38,7 +45,9 @@ export interface StoredSession {
   lastCacheUsage?: CacheUsage;
   todos?: PlanItem[];
   parentSessionId?: string;
+  subagentParentSessionId?: string;
   childSessionIds?: string[];
+  cursors?: StoredCursor[];
   providerResponseId?: string;
   providerResponseNextInputIndex?: number;
   messages: WireMessage[];
@@ -231,6 +240,9 @@ function parseStoredSession(value: unknown): StoredSession {
     ...(typeof record.parentSessionId === "string"
       ? { parentSessionId: record.parentSessionId }
       : {}),
+    ...(typeof record.subagentParentSessionId === "string"
+      ? { subagentParentSessionId: record.subagentParentSessionId }
+      : {}),
     ...(Array.isArray(record.childSessionIds)
       ? {
           childSessionIds: record.childSessionIds.filter(
@@ -238,6 +250,10 @@ function parseStoredSession(value: unknown): StoredSession {
           ),
         }
       : {}),
+    ...(Array.isArray(record.cursors) ? { cursors: record.cursors.filter((entry): entry is StoredCursor =>
+      entry !== null && typeof entry === "object" && typeof entry.id === "string" && typeof entry.messageId === "string" &&
+      (entry.liveAnchorMessageId === undefined || typeof entry.liveAnchorMessageId === "string") &&
+      (entry.endAnchorMessageId === undefined || typeof entry.endAnchorMessageId === "string")) } : {}),
     ...(typeof record.providerResponseId === "string" &&
     record.providerResponseId.length > 0
       ? { providerResponseId: record.providerResponseId }
@@ -276,7 +292,9 @@ function metaFromSession(session: StoredSession): Record<string, unknown> {
   if (session.lastCacheUsage !== undefined) meta.lastCacheUsage = session.lastCacheUsage;
   if (session.todos !== undefined) meta.todos = session.todos;
   if (session.parentSessionId !== undefined) meta.parentSessionId = session.parentSessionId;
+  if (session.subagentParentSessionId !== undefined) meta.subagentParentSessionId = session.subagentParentSessionId;
   if (session.childSessionIds !== undefined) meta.childSessionIds = session.childSessionIds;
+  if (session.cursors !== undefined) meta.cursors = session.cursors;
   if (session.providerResponseId !== undefined) meta.providerResponseId = session.providerResponseId;
   if (session.providerResponseNextInputIndex !== undefined) {
     meta.providerResponseNextInputIndex = session.providerResponseNextInputIndex;
@@ -677,6 +695,34 @@ export class SessionStore {
     return path.join(this.sessionsDir, `${id}.json.lock`);
   }
 
+  private cursorPath(id: string, cursorId: string): string {
+    if (!SESSION_ID_PATTERN.test(id) || !SESSION_ID_PATTERN.test(cursorId)) throw new Error("Invalid session or cursor id.");
+    return path.join(this.sessionsDir, `${id}.cursors`, `${cursorId}.json`);
+  }
+
+  saveCursor(id: string, cursorId: string, checkpoint: unknown): void {
+    const target = this.cursorPath(id, cursorId);
+    this.withLock(id, () => {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      const temp = `${target}.${NodeCrypto.randomUUID()}.tmp`;
+      try {
+        fs.writeFileSync(temp, JSON.stringify(checkpoint), { encoding: "utf8", mode: 0o600 });
+        fs.renameSync(temp, target);
+      } finally {
+        try { fs.unlinkSync(temp); } catch { /* Renamed or never created. */ }
+      }
+    });
+  }
+
+  loadCursor(id: string, cursorId: string): unknown {
+    return JSON.parse(fs.readFileSync(this.cursorPath(id, cursorId), "utf8")) as unknown;
+  }
+
+  deleteCursor(id: string, cursorId: string): void {
+    try { fs.unlinkSync(this.cursorPath(id, cursorId)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  }
+
   private writeSummary(id: string, session: StoredSession, sourceSignature: string): void {
     try {
       const target = this.summaryPath(id);
@@ -915,6 +961,15 @@ export class SessionStore {
     return sessions;
   }
 
+  deleteSubagentSessions(parentId: string, retainedIds: ReadonlySet<string> = new Set()): void {
+    if (!SESSION_ID_PATTERN.test(parentId)) return;
+    for (const child of this.list()) {
+      if (child.subagentParentSessionId === parentId && !retainedIds.has(child.id)) {
+        this.delete(child.id);
+      }
+    }
+  }
+
   delete(id: string): boolean {
     if (!SESSION_ID_PATTERN.test(id)) return false;
     if (!fs.existsSync(this.sessionsDir)) return false;
@@ -936,6 +991,8 @@ export class SessionStore {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
+      // id was validated above; the directory is confined to this session.
+      fs.rmSync(path.join(this.sessionsDir, `${id}.cursors`), { recursive: true, force: true });
       this.cache.delete(id);
       return removed;
     });

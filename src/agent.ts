@@ -62,7 +62,7 @@ import {
   type LlmToolCall,
 } from "./llm.js";
 import { buildSystemPrompt } from "./prompt.js";
-import { SessionStore, type CacheUsage, type StoredSession, type TranscriptEntry } from "./sessionStore.js";
+import { SessionStore, type CacheUsage, type StoredCursor, type StoredSession, type TranscriptEntry } from "./sessionStore.js";
 import {
   ShellJobManager,
   TOOL_DEFINITIONS,
@@ -165,7 +165,9 @@ export interface AgentSession {
   shellJobs: ShellJobManager;
   todos?: PlanItem[];
   parentSessionId?: string;
+  subagentParentSessionId?: string;
   childSessionIds?: string[];
+  cursors?: StoredCursor[];
   activeSubagents?: Set<AgentSession>;
   disabledTools?: string[];
   undoStack?: SessionCheckpoint[];
@@ -269,9 +271,11 @@ function toStoredSession(session: AgentSession): StoredSession {
     ...(session.parentSessionId === undefined
       ? {}
       : { parentSessionId: session.parentSessionId }),
+    ...(session.subagentParentSessionId === undefined ? {} : { subagentParentSessionId: session.subagentParentSessionId }),
     ...(session.childSessionIds === undefined
       ? {}
       : { childSessionIds: session.childSessionIds }),
+    ...(session.cursors === undefined ? {} : { cursors: session.cursors }),
     ...(session.providerResponseState === undefined
       ? {}
       : {
@@ -372,7 +376,7 @@ export class HarnessCore {
     cwd: string,
     additionalDirectories: readonly string[] = [],
     clientSystemPrompt?: ClientSystemPrompt,
-    options?: { disabledTools?: readonly string[]; fullAccess?: boolean },
+    options?: { disabledTools?: readonly string[]; fullAccess?: boolean; subagentParentSessionId?: string },
   ): AgentSession {
     const fullAccess = options?.fullAccess ?? (this.config.fullAccess === true);
     const workspace = new Workspace(cwd, additionalDirectories, {
@@ -396,6 +400,7 @@ export class HarnessCore {
       updatedAt: now,
       ...(clientSystemPrompt === undefined ? {} : { clientSystemPrompt }),
       ...(disabledTools === undefined ? {} : { disabledTools }),
+      ...(options?.subagentParentSessionId === undefined ? {} : { subagentParentSessionId: options.subagentParentSessionId }),
       model: this.config.model,
       reasoningEffort: this.config.reasoningEffort ?? "off",
       fullAccess,
@@ -409,6 +414,7 @@ export class HarnessCore {
       shellJobs: new ShellJobManager(),
       todos: [],
       childSessionIds: [],
+      cursors: [],
       undoStack: [],
       redoStack: [],
       hooks: [],
@@ -463,6 +469,7 @@ export class HarnessCore {
       shellJobs: new ShellJobManager(),
       todos: stored.todos ?? [],
       childSessionIds: stored.childSessionIds ?? [],
+      cursors: stored.cursors ?? [],
       undoStack: [],
       redoStack: [],
       hooks: [],
@@ -538,12 +545,15 @@ export class HarnessCore {
       ...(source.lastCacheUsage === undefined ? {} : { lastCacheUsage: { ...source.lastCacheUsage } }),
       messages: structuredClone(source.messages),
       archivedMessages: forkedArchived,
-      transcript: structuredClone(source.transcript),
+      // Child session IDs are owned by the original session; do not reparent
+      // historical child streams when a conversation is forked.
+      transcript: structuredClone(source.transcript.filter((entry) => !entry.event?.type.startsWith("subagent_"))),
       mcpTools: [],
       shellJobs: new ShellJobManager(),
       todos: structuredClone(source.todos ?? []),
       parentSessionId: source.id,
       childSessionIds: [],
+      cursors: [],
       undoStack: [],
       redoStack: [],
       hooks: [],
@@ -633,19 +643,24 @@ export class HarnessCore {
     if (userText.trim().length === 0 && promptImages.length === 0) {
       throw new HarnessError("Prompt is empty.");
     }
-    if (signal.aborted) {
+    const promptCancelled = () => signal.aborted || session.deleted === true;
+    if (promptCancelled()) {
       return "cancelled";
     }
     if (promptImages.length === 0) {
       const commandText = userText.trim();
       if (commandText === "/undo") {
+        const previousCursors = (session.cursors ?? []).map((cursor) => cursor.id);
         const notice = this.undoSession(session);
+        await host.cursorsInvalidated?.(previousCursors.filter((id) => !session.cursors?.some((cursor) => cursor.id === id)));
         await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
         this.persistSession(session, host);
         return "end_turn";
       }
       if (commandText === "/redo") {
+        const previousCursors = (session.cursors ?? []).map((cursor) => cursor.id);
         const notice = this.redoSession(session);
+        await host.cursorsInvalidated?.(previousCursors.filter((id) => !session.cursors?.some((cursor) => cursor.id === id)));
         await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
         this.persistSession(session, host);
         return "end_turn";
@@ -680,6 +695,7 @@ export class HarnessCore {
       if (signal.aborted || isAbortError(error)) return "cancelled";
       throw error;
     }
+    if (promptCancelled()) return "cancelled";
     const customCommandMatch = /^\/([A-Za-z0-9_-]+)(?:\s+([\s\S]*))?$/u.exec(userText.trim());
     if (customCommandMatch !== null) {
       const commandName = customCommandMatch[1]!.toLowerCase();
@@ -703,6 +719,7 @@ export class HarnessCore {
       if (signal.aborted || isAbortError(error)) return "cancelled";
       throw error;
     }
+    if (promptCancelled()) return "cancelled";
     if (promptHook.denied) {
       const notice = `Prompt blocked by hook: ${promptHook.reason ?? "no reason given"}`;
       await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
@@ -713,11 +730,24 @@ export class HarnessCore {
       userText = `${userText}\n\nAdditional context from hooks:\n${promptHook.output}`;
     }
 
+    const checkpoint = host.cursorCreated === undefined ? undefined : this.makeCheckpoint(session);
+    // A cursor anchored after an assistant message must not skip over later
+    // tool calls or other visible timeline entities in the same turn.
+    let liveAnchorMessageId: string | undefined;
+    if (checkpoint !== undefined) {
+      for (let index = session.transcript.length - 1; index >= 0; index--) {
+        const entry = session.transcript[index]!;
+        if (entry.role === "assistant" && entry.text.length > 0) { liveAnchorMessageId = entry.id; break; }
+        if (entry.event?.type === "message_delta") { liveAnchorMessageId = entry.event.messageId; break; }
+        if (entry.event !== undefined && ["tool_call", "tool_call_update", "thought_delta", "compaction_started", "compaction_completed", "compaction_failed", "subagent_update", "subagent_event", "subagent_message"].includes(entry.event.type)) break;
+      }
+    }
     this.pushUndoCheckpoint(session);
     if (session.title === undefined) {
       session.title = titleFromPrompt(originalUserText);
     }
-    session.transcript.push(transcriptEntry("user", userText, promptImages));
+    const userEntry = transcriptEntry("user", userText, promptImages);
+    session.transcript.push(userEntry);
     session.messages.push({
       role: "user",
       content:
@@ -732,6 +762,22 @@ export class HarnessCore {
               })),
             ],
     });
+    if (checkpoint !== undefined && host.cursorCreated !== undefined) {
+      const cursor: StoredCursor = {
+        id: newId("cur"), messageId: userEntry.id,
+        ...(liveAnchorMessageId === undefined ? {} : { liveAnchorMessageId }),
+      };
+      this.store.saveCursor(session.id, cursor.id, checkpoint);
+      const cursors = session.cursors ?? (session.cursors = []);
+      cursors.push(cursor);
+      const invalidated = cursors.length > 20 ? cursors.splice(0, cursors.length - 20) : [];
+      this.persistSession(session, host);
+      for (const old of invalidated) {
+        try { this.store.deleteCursor(session.id, old.id); }
+        catch (error) { host.debug?.(`Could not remove expired cursor ${old.id}: ${errorMessage(error)}`); }
+      }
+      await host.cursorCreated(cursor, invalidated.map((old) => old.id));
+    }
 
     let stopReason: StopReason = "end_turn";
     let stepNumber = 0;
@@ -1788,6 +1834,7 @@ export class HarnessCore {
       try {
         if (hook.run !== undefined) {
           const result = await hook.run(fullPayload, { workspace: session.workspace, signal });
+          throwIfAborted(signal);
           interpret(result);
           if (denied) break;
           continue;
@@ -1800,6 +1847,7 @@ export class HarnessCore {
           hook.timeoutMs ?? 10_000,
           signal,
         );
+        throwIfAborted(signal);
         if (commandResult.exitCode !== 0 || commandResult.timedOut) {
           const detail =
             (commandResult.stderr || commandResult.stdout).trim().slice(0, 2_000) ||
@@ -1887,6 +1935,116 @@ export class HarnessCore {
     session.redoStack = [];
   }
 
+  async publishEndCursor(session: AgentSession, host: AgentHost): Promise<void> {
+    if (session.deleted === true || host.cursorCreated === undefined) return;
+    let anchorId: string | undefined;
+    let userId: string | undefined;
+    for (let index = session.transcript.length - 1; index >= 0; index--) {
+      const entry = session.transcript[index]!;
+      if (entry.role === "user") { userId = entry.id; break; }
+      if (anchorId === undefined) {
+        if (entry.role === "assistant" && entry.text.length > 0) anchorId = entry.id;
+        else if (entry.event !== undefined && ["message_delta", "tool_call", "tool_call_update", "thought_delta", "compaction_started", "compaction_completed", "compaction_failed", "subagent_update", "subagent_event", "subagent_message"].includes(entry.event.type)) return;
+      }
+    }
+    if (anchorId === undefined || userId === undefined) return;
+    const cursor: StoredCursor = { id: newId("cur"), messageId: userId, endAnchorMessageId: anchorId };
+    this.store.saveCursor(session.id, cursor.id, this.makeCheckpoint(session));
+    const cursors = session.cursors ?? (session.cursors = []);
+    cursors.push(cursor);
+    const invalidated = cursors.length > 20 ? cursors.splice(0, cursors.length - 20) : [];
+    this.persistSession(session, host);
+    for (const old of invalidated) {
+      try { this.store.deleteCursor(session.id, old.id); }
+      catch (error) { host.debug?.(`Could not remove expired cursor ${old.id}: ${errorMessage(error)}`); }
+    }
+    await host.cursorCreated(cursor, invalidated.map((old) => old.id));
+  }
+
+  cursorCheckpoint(session: AgentSession, cursorId: string): SessionCheckpoint {
+    const cursor = session.cursors?.find((entry) => entry.id === cursorId);
+    if (cursor === undefined || !session.transcript.some((entry) => entry.role === "user" && entry.id === cursor.messageId) ||
+        (cursor.endAnchorMessageId !== undefined && !session.transcript.some((entry) => entry.role === "assistant" && entry.id === cursor.endAnchorMessageId))) {
+      throw new HarnessError("Unknown or invalid session cursor.");
+    }
+    let checkpoint: unknown;
+    try { checkpoint = this.store.loadCursor(session.id, cursorId); }
+    catch { throw new HarnessError("Session cursor checkpoint is unavailable."); }
+    if (!isPlainRecord(checkpoint) || !Array.isArray(checkpoint.messages) ||
+        !Array.isArray(checkpoint.archivedMessages) || !Array.isArray(checkpoint.transcript)) {
+      throw new HarnessError("Session cursor checkpoint is invalid.");
+    }
+    return checkpoint as unknown as SessionCheckpoint;
+  }
+
+  applyCursorCheckpoint(session: AgentSession, checkpoint: SessionCheckpoint, preservePlan = false): void {
+    const title = session.title;
+    const todos = session.todos;
+    this.restoreCheckpoint(session, checkpoint);
+    session.title = title;
+    if (preservePlan) session.todos = todos;
+    session.undoStack = [];
+    session.redoStack = [];
+  }
+
+  rewindToCursor(session: AgentSession, cursorId: string): void {
+    if (session.cursors?.find((cursor) => cursor.id === cursorId)?.endAnchorMessageId !== undefined) {
+      throw new HarnessError("This cursor does not support rewind.");
+    }
+    const checkpoint = this.cursorCheckpoint(session, cursorId);
+    const oldCheckpoint = this.makeCheckpoint(session);
+    const oldCursors = session.cursors ?? [];
+    const oldProviderResponseState = session.providerResponseState;
+    const oldUndoStack = session.undoStack;
+    const oldRedoStack = session.redoStack;
+    const index = oldCursors.findIndex((cursor) => cursor.id === cursorId);
+    this.applyCursorCheckpoint(session, checkpoint, true);
+    session.cursors = oldCursors.slice(0, index);
+    try { this.persistSession(session); }
+    catch (error) {
+      this.restoreCheckpoint(session, oldCheckpoint);
+      session.cursors = oldCursors;
+      session.providerResponseState = oldProviderResponseState;
+      session.undoStack = oldUndoStack;
+      session.redoStack = oldRedoStack;
+      throw error;
+    }
+    for (const removed of oldCursors.slice(index)) {
+      try { this.store.deleteCursor(session.id, removed.id); } catch { /* The persisted cursor list is authoritative. */ }
+    }
+    const retainedChildren = new Set<string>();
+    for (const entry of session.transcript) {
+      const event = entry.event;
+      if (event?.type === "subagent_update" || event?.type === "subagent_message" || event?.type === "subagent_event") {
+        retainedChildren.add(event.sessionId);
+      } else if (event?.type === "tool_call_update" && isPlainRecord(event.rawOutput) && typeof event.rawOutput.session_id === "string") {
+        retainedChildren.add(event.rawOutput.session_id);
+      }
+    }
+    try {
+      // CLI sessions may not have ACP event records. Successful subagent tool
+      // output still names the child in the model transcript.
+      for (const child of this.store.list()) {
+        if (child.subagentParentSessionId !== session.id) continue;
+        if (session.messages.some((message) => message.role === "tool" && typeof message.content === "string" && message.content.includes(`Subagent ${child.id} finished:`))) {
+          retainedChildren.add(child.id);
+        }
+      }
+      this.store.deleteSubagentSessions(session.id, retainedChildren);
+    }
+    catch { /* The persisted rewind has already completed; parent deletion can retry cleanup. */ }
+  }
+
+  private pruneCursors(session: AgentSession): StoredCursor[] {
+    const messageIds = new Set(session.transcript.filter((entry) => entry.role === "user").map((entry) => entry.id));
+    const assistantIds = new Set(session.transcript.filter((entry) => entry.role === "assistant").map((entry) => entry.id));
+    const isValid = (cursor: StoredCursor): boolean => messageIds.has(cursor.messageId) &&
+      (cursor.endAnchorMessageId === undefined || assistantIds.has(cursor.endAnchorMessageId));
+    const removed = (session.cursors ?? []).filter((cursor) => !isValid(cursor));
+    session.cursors = (session.cursors ?? []).filter(isValid);
+    return removed;
+  }
+
   public undoSession(session: AgentSession): string {
     const undoStack = session.undoStack ?? [];
     if (undoStack.length === 0) return "Nothing to undo.";
@@ -1894,7 +2052,11 @@ export class HarnessCore {
     redoStack.push(this.makeCheckpoint(session));
     const checkpoint = undoStack.pop()!;
     this.restoreCheckpoint(session, checkpoint);
+    const removed = this.pruneCursors(session);
     this.persistSession(session);
+    for (const cursor of removed) {
+      try { this.store.deleteCursor(session.id, cursor.id); } catch { /* The persisted cursor list is authoritative. */ }
+    }
     return "Undid the previous turn.";
   }
 
@@ -1905,7 +2067,11 @@ export class HarnessCore {
     undoStack.push(this.makeCheckpoint(session));
     const checkpoint = redoStack.pop()!;
     this.restoreCheckpoint(session, checkpoint);
+    const removed = this.pruneCursors(session);
     this.persistSession(session);
+    for (const cursor of removed) {
+      try { this.store.deleteCursor(session.id, cursor.id); } catch { /* The persisted cursor list is authoritative. */ }
+    }
     return "Redid the undone turn.";
   }
 
@@ -2307,7 +2473,8 @@ export class HarnessCore {
           ? undefined
           : (request: Parameters<NonNullable<AgentHost["elicit"]>>[0], elicitSignal: AbortSignal) =>
               host.elicit!(request, elicitSignal, call.id);
-      const outcome = await binding.call(args, signal, elicit);
+      const outcome = await binding.call(args, signal, elicit,
+        host.mcpSessionId === undefined ? undefined : { sessionId: host.mcpSessionId, toolCallId: call.id });
       throwIfAborted(signal);
       if (outcome.images !== undefined) pendingImages.push(...outcome.images);
       await host.emit({
@@ -2392,7 +2559,11 @@ export class HarnessCore {
       status: "in_progress",
     });
     let activeChild: AgentSession | undefined;
+    let exposedChild: Awaited<ReturnType<NonNullable<AgentHost["startSubagent"]>>> | undefined;
+    let childFinished = false;
     try {
+      throwIfAborted(signal);
+      if (session.deleted === true) throw abortError();
       const childDisabledTools = [
         ...new Set([...(session.disabledTools ?? []), "subagent"]),
       ];
@@ -2403,6 +2574,7 @@ export class HarnessCore {
         {
           disabledTools: childDisabledTools,
           fullAccess: session.fullAccess === true,
+          subagentParentSessionId: session.id,
         },
       );
       activeChild = child;
@@ -2420,7 +2592,8 @@ export class HarnessCore {
         child.loadedPluginTools = [...session.loadedPluginTools];
         child.pluginTools = this.bindPluginTools(child.loadedPluginTools, child);
       }
-      const childHost: AgentHost = {
+      exposedChild = await host.startSubagent?.({ sessionId: child.id, title: child.title, prompt: promptText });
+      const childHost: AgentHost = exposedChild?.host ?? {
         emit: async (event) => {
           if (event.type === "tool_call" || event.type === "tool_call_update") {
             await host.emit(event);
@@ -2437,6 +2610,8 @@ export class HarnessCore {
         ...(host.debug === undefined ? {} : { debug: (message) => host.debug!(message) }),
       };
       const stop = await this.prompt(child, { text: promptText }, childHost, signal);
+      await exposedChild?.finish(stop);
+      childFinished = true;
       if (stop === "cancelled" || signal.aborted) throw abortError();
       const lastAssistant = [...child.transcript].reverse().find((entry) => entry.role === "assistant");
       const resultText = lastAssistant?.text.trim() || "(subagent returned no final text)";
@@ -2450,6 +2625,10 @@ export class HarnessCore {
       });
       return output;
     } catch (error) {
+      if (exposedChild !== undefined && !childFinished) {
+        await exposedChild.finish(signal.aborted || isAbortError(error) ? "cancelled" : "error");
+        childFinished = true;
+      }
       if (signal.aborted || isAbortError(error)) {
         await host.emit({
           type: "tool_call_update",

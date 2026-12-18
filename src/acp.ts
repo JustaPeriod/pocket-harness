@@ -1,4 +1,4 @@
-import * as acp from "@agentclientprotocol/sdk";
+import * as acp from "@agentclientprotocol/sdk/unstable";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -17,7 +17,7 @@ import { effectiveContextWindow } from "./context.js";
 import { discoverCommands } from "./extensibility.js";
 import { LlmError } from "./llm.js";
 import { McpManager, type McpRoot, type McpServerSpec } from "./mcp.js";
-import { SessionNotFoundError, SessionStore } from "./sessionStore.js";
+import { SessionNotFoundError, SessionStore, type StoredCursor } from "./sessionStore.js";
 import type {
   AgentEvent,
   AgentHost,
@@ -161,10 +161,20 @@ function optionalStringArray(value: unknown, label: string): string[] | undefine
   return value as string[];
 }
 
+interface AcpCursorDelivery {
+  announced: Set<string>;
+  visibleAgentMessages: Set<string>;
+}
+
 interface AcpHostOptions {
   supportsCompaction: boolean;
   supportsElicitationForm: boolean;
   supportsElicitationUrl: boolean;
+  supportsSubagents: boolean;
+  supportsCursors: boolean;
+  supportsPrivateRewind: boolean;
+  supportsMcpAttribution: boolean;
+  cursorDelivery?: AcpCursorDelivery;
   replay?: boolean;
 }
 
@@ -179,18 +189,49 @@ function makeAcpHost(
     await client.notify("session/update", { sessionId, update, ...(options.replay ? { _meta: { isReplay: true } } : {}) });
   };
 
-  return {
+  const host: AgentHost = {
+    ...(options.supportsMcpAttribution ? { mcpSessionId: sessionId } : {}),
     async emit(event: AgentEvent): Promise<void> {
       if (session !== undefined && !options.replay && event.type !== "usage_update") {
         session.transcript.push({ id: NodeCrypto.randomUUID(), role: "event", text: "", event: structuredClone(event) });
       }
       switch (event.type) {
+        case "subagent_update":
+          if (options.supportsSubagents) {
+            await notifyUpdate({
+              sessionUpdate: "subagent_update",
+              sessionId: event.sessionId,
+              ...(event.title === undefined ? {} : { title: event.title }),
+              state: { state: event.state, ...(event.stopReason === undefined ? {} : { stopReason: event.stopReason }) },
+              capabilities: {},
+            } as acp.SessionUpdate);
+          }
+          return;
+        case "subagent_message":
+          if (options.supportsSubagents) {
+            await client.notify("session/update", {
+              sessionId: event.sessionId,
+              ...(options.replay ? { _meta: { isReplay: true } } : {}),
+              update: {
+                sessionUpdate: "session_message", messageId: event.messageId,
+                senderSessionId: sessionId, recipientSessionId: event.sessionId,
+                content: [{ type: "text", text: event.text }],
+              },
+            });
+          }
+          return;
+        case "subagent_event":
+          if (options.supportsSubagents) {
+            await makeAcpHost(client, event.sessionId, config, { ...options, supportsSubagents: false, supportsCursors: false, cursorDelivery: undefined }).emit(event.event);
+          }
+          return;
         case "message_delta":
           await notifyUpdate({
             sessionUpdate: "agent_message_chunk",
             messageId: event.messageId,
             content: { type: "text", text: event.text },
           });
+          options.cursorDelivery?.visibleAgentMessages.add(event.messageId);
           return;
         case "thought_delta":
           await notifyUpdate({
@@ -394,6 +435,63 @@ function makeAcpHost(
       debugLog(config, message);
     },
   };
+  if (options.supportsSubagents && !options.replay) {
+    host.startSubagent = async (child) => {
+      await host.emit({ type: "subagent_update", sessionId: child.sessionId, title: child.title, state: "running" });
+      await host.emit({ type: "subagent_message", sessionId: child.sessionId, text: child.prompt, messageId: NodeCrypto.randomUUID() });
+      const childHost = makeAcpHost(client, child.sessionId, config, { ...options, supportsSubagents: false, supportsCursors: false, cursorDelivery: undefined });
+      const withActionState = async <T>(action: () => Promise<T>): Promise<T> => {
+        await host.emit({ type: "subagent_update", sessionId: child.sessionId, state: "requires_action" });
+        try { return await action(); }
+        finally { await host.emit({ type: "subagent_update", sessionId: child.sessionId, state: "running" }); }
+      };
+      return {
+        host: {
+          ...(options.supportsMcpAttribution ? { mcpSessionId: child.sessionId } : {}),
+          emit: (event) => host.emit({ type: "subagent_event", sessionId: child.sessionId, event }),
+          requestPermission: (request, signal) => withActionState(() => childHost.requestPermission(request, signal)),
+          elicit: (request, signal, toolCallId) => withActionState(() => childHost.elicit!(request, signal, toolCallId)),
+          debug: (message) => childHost.debug?.(message),
+        },
+        finish: async (stopReason) => {
+          await host.emit({ type: "subagent_update", sessionId: child.sessionId, state: "idle", stopReason });
+        },
+      };
+    };
+  }
+  if (options.supportsCursors && !options.replay) {
+    host.cursorsInvalidated = async (ids) => {
+      for (const cursorId of ids) {
+        if (!options.cursorDelivery?.announced.has(cursorId)) continue;
+        await client.notify("session/update", { sessionId, update: { sessionUpdate: "cursor_update", cursorId, capabilities: {} } } as never);
+        options.cursorDelivery.announced.delete(cursorId);
+      }
+    };
+    host.cursorCreated = async (cursor, invalidated) => {
+      await host.cursorsInvalidated?.(invalidated);
+      const anchor = cursor.endAnchorMessageId ?? cursor.liveAnchorMessageId;
+      if (anchor !== undefined && options.cursorDelivery?.visibleAgentMessages.has(anchor)) {
+        await publishCursor(client, sessionId, cursor, options.supportsPrivateRewind, false, options.cursorDelivery);
+      }
+    };
+  }
+  return host;
+}
+
+async function publishCursor(
+  client: acp.AgentContext, sessionId: string, cursor: StoredCursor, rewind: boolean, replay: boolean, delivery: AcpCursorDelivery,
+): Promise<void> {
+  const anchor = cursor.endAnchorMessageId !== undefined
+    ? { type: "agent_message", messageId: cursor.endAnchorMessageId, position: "after" }
+    : replay
+      ? { type: "user_message", messageId: cursor.messageId, position: "before" }
+      : { type: "agent_message", messageId: cursor.liveAnchorMessageId, position: "after" };
+  await client.notify("session/update", {
+    sessionId,
+    ...(replay ? { _meta: { isReplay: true } } : {}),
+    update: { sessionUpdate: "cursor_update", cursorId: cursor.id, anchor, capabilities: { fork: {}, ...(rewind && cursor.endAnchorMessageId === undefined ? { rewind: {} } : {}) } },
+  } as never);
+  delivery.announced.add(cursor.id);
 }
 
 const EFFORT_LABELS: Record<ReasoningEffort, string> = {
@@ -490,6 +588,13 @@ function mcpServerSpecs(
     const raw = server as unknown as Record<string, unknown>;
     const name = typeof raw.name === "string" && raw.name.trim().length > 0 ? raw.name.trim() : "mcp";
     const type = raw.type;
+    if (type === "acp") {
+      if (typeof raw.serverId !== "string" || raw.serverId.length === 0) {
+        throw acp.RequestError.invalidParams(undefined, `MCP server "${name}" has an invalid server ID.`);
+      }
+      servers.push({ transport: "acp", name, serverId: raw.serverId });
+      continue;
+    }
     if (type === "http" || type === "sse") {
       if (typeof raw.url !== "string" || raw.url.trim().length === 0) {
         throw acp.RequestError.invalidParams(undefined, `MCP server "${name}" has an invalid ${type} URL.`);
@@ -609,15 +714,39 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   const mcpManager = new McpManager((message) => debugLog(config, message));
   void catalog.ensureLoaded();
   const sessions = new Map<string, AgentSession>();
-  const activePromptControllers = new Map<string, AbortController>();
+  const cursorDeliveries = new Map<string, AcpCursorDelivery>();
+  const mcpActiveSessions = new Set<string>();
+  // Keep the session as well as its controller until the prompt has actually
+  // settled, even when the client closes it while cancellation is in flight.
+  const activePrompts = new Map<string, { controller: AbortController; session: AgentSession }>();
   const sessionTransitions = new Set<string>();
   let clientSupportsCompaction = false;
   let clientSupportsElicitationForm = false;
   let clientSupportsElicitationUrl = false;
+  let clientSupportsSubagents = false;
+  let clientSupportsCursors = false;
+  let clientSupportsPrivateRewind = false;
+  let clientIsLegacyT3 = false;
+
+  const cursorDeliveryFor = (sessionId: string): AcpCursorDelivery => {
+    let delivery = cursorDeliveries.get(sessionId);
+    if (delivery === undefined) {
+      delivery = { announced: new Set(), visibleAgentMessages: new Set() };
+      cursorDeliveries.set(sessionId, delivery);
+    }
+    return delivery;
+  };
+
+  const activateMcpAfterResponse = (session: AgentSession): void => {
+    setImmediate(() => {
+      if (sessions.get(session.id) === session) mcpActiveSessions.add(session.id);
+    });
+  };
 
   const connectMcpForSession = async (
     session: AgentSession,
     rawServers: readonly acp.McpServer[] | null | undefined,
+    client: acp.AgentContext,
     connectionId = session.id,
   ): Promise<void> => {
     const servers = mcpServerSpecs(rawServers);
@@ -634,6 +763,12 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         elicitation: clientSupportsElicitationForm,
         elicitationUrl: clientSupportsElicitationUrl,
         roots,
+        acpTransport: {
+          request: (method: string, params: unknown, signal: AbortSignal) =>
+            client.request(method, params, { cancellationSignal: signal, stopWaitingOnCancel: true }),
+          notify: (method: string, params: unknown) => client.notify(method, params),
+          allowLegacyT3: clientIsLegacyT3,
+        },
         onConnectionFailure: (name) => { failedServers.push(name); },
         sampling: (request, signal) => core.sampleMcp(session, request, signal),
         onToolsChanged: (bindings) => {
@@ -653,9 +788,22 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     }
   };
 
+  const ensureNotSubagent = (sessionId: string): void => {
+    let child = sessions.get(sessionId)?.subagentParentSessionId !== undefined;
+    if (!child) {
+      try {
+        child = store.load(sessionId).subagentParentSessionId !== undefined;
+      } catch (error) {
+        if (!(error instanceof SessionNotFoundError)) throw error;
+      }
+    }
+    if (child) throw acp.RequestError.invalidParams({ sessionId }, "Subagent sessions cannot be changed directly.");
+  };
+
   const withSessionTransition = async <T>(sessionId: string, action: () => Promise<T>): Promise<T> => {
+    ensureNotSubagent(sessionId);
     ensureNoSessionTransition(sessionId);
-    if (activePromptControllers.has(sessionId)) {
+    if (activePrompts.has(sessionId)) {
       throw new acp.RequestError(-32603, "A prompt is already running for this session.", { sessionId });
     }
     sessionTransitions.add(sessionId);
@@ -666,10 +814,10 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     }
   };
 
-  const replaceSession = async (session: AgentSession, servers: readonly acp.McpServer[] | null | undefined): Promise<void> => {
+  const replaceSession = async (session: AgentSession, servers: readonly acp.McpServer[] | null | undefined, client: acp.AgentContext): Promise<void> => {
     const stagedId = `staged:${NodeCrypto.randomUUID()}`;
     try {
-      await connectMcpForSession(session, servers, stagedId);
+      await connectMcpForSession(session, servers, client, stagedId);
       core.persistSession(session);
       mcpManager.replaceSession(stagedId, session.id);
     } catch (error) {
@@ -678,13 +826,18 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     }
     const existing = sessions.get(session.id);
     if (existing !== undefined) core.cancelBackgroundWork(existing);
+    mcpActiveSessions.delete(session.id);
     sessions.set(session.id, session);
   };
 
   const getSession = (sessionId: string): AgentSession => {
+    ensureNotSubagent(sessionId);
     ensureNoSessionTransition(sessionId);
     const existing = sessions.get(sessionId);
     if (existing !== undefined) return existing;
+    if (activePrompts.has(sessionId)) {
+      throw new acp.RequestError(-32603, "A prompt is already running for this session.", { sessionId });
+    }
     try {
       const loaded = core.loadSession(sessionId);
       sessions.set(sessionId, loaded);
@@ -748,6 +901,13 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     .agent({ name: APP_NAME })
     .onRequest("initialize", (context) => {
       debugLog(config, "initialize");
+      clientIsLegacyT3 = context.params.clientInfo?.name === "t3-code";
+      clientSupportsSubagents = context.params.clientCapabilities?.subagents != null;
+      clientSupportsCursors = context.params.clientCapabilities?.session?.cursors != null;
+      const metadata = context.params.clientCapabilities?._meta;
+      const jetbrains = isRecord(metadata?.jetbrains) ? metadata.jetbrains : {};
+      const air = isRecord(jetbrains.air) ? jetbrains.air : {};
+      clientSupportsPrivateRewind = clientSupportsCursors && typeof air.version === "number" && Number.isSafeInteger(air.version) && air.version >= 1 && Array.isArray(air.capabilities) && air.capabilities.includes("sessionRewind");
       clientSupportsCompaction =
         context.params.clientCapabilities?.session?.compaction !== undefined &&
         context.params.clientCapabilities?.session?.compaction !== null;
@@ -757,7 +917,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       clientSupportsElicitationUrl = elimitUrl(elicitation);
       const agentCapabilities = {
         loadSession: true,
-        mcpCapabilities: { http: true, sse: true },
+        mcpCapabilities: { http: true, sse: true, acp: true },
         promptCapabilities: {
           image: true,
           audio: false,
@@ -778,6 +938,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         protocolVersion: 1,
         agentCapabilities,
         agentInfo: { name: APP_NAME, title: APP_TITLE, version: VERSION },
+        ...(clientSupportsPrivateRewind ? { _meta: { jetbrains: { air: { version: 1, capabilities: ["sessionRewind"] } } } } : {}),
       };
     })
     .onRequest("session/new", async (context) => {
@@ -798,7 +959,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         throw toInternalError(error);
       }
       try {
-        await connectMcpForSession(session, context.params.mcpServers);
+        await connectMcpForSession(session, context.params.mcpServers, context.client);
       } catch (error) {
         store.delete(session.id);
         throw error;
@@ -809,6 +970,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       applyModelMetadata(session, config, models);
       core.persistSession(session);
       await publishAvailableCommands(context.client, session);
+      activateMcpAfterResponse(session);
       return {
         sessionId: session.id,
         configOptions,
@@ -820,14 +982,22 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       const clientPrompt = parseClientSystemPrompt(systemPrompt);
       const additional = optionalStringArray(additionalDirectories, "additionalDirectories");
       const session = loadSessionForRequest(sessionId, cwd, additional, clientPrompt);
-      await replaceSession(session, context.params.mcpServers);
+      await replaceSession(session, context.params.mcpServers, context.client);
       const models = await catalog.ensureLoaded();
       const configOptions = configOptionsForSession(models, session);
       applyModelMetadata(session, config, models);
+      // A full replay rebuilds the client's cursor and anchor state.
+      cursorDeliveries.delete(session.id);
+      const cursorDelivery = cursorDeliveryFor(session.id);
       const replayHost = makeAcpHost(context.client, session.id, config, {
         supportsCompaction: clientSupportsCompaction,
         supportsElicitationForm: clientSupportsElicitationForm,
         supportsElicitationUrl: clientSupportsElicitationUrl,
+        supportsSubagents: clientSupportsSubagents,
+        supportsCursors: clientSupportsCursors,
+        supportsPrivateRewind: clientSupportsPrivateRewind,
+        supportsMcpAttribution: false,
+        cursorDelivery,
         replay: true,
       });
       const streamedMessageIds = new Set(session.transcript.flatMap((entry) =>
@@ -835,10 +1005,17 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       ));
       for (const entry of session.transcript) {
         if (entry.role === "event") {
-          if (entry.event !== undefined) await replayHost.emit(entry.event);
+          if (entry.event !== undefined && entry.event.type !== "plan_update") await replayHost.emit(entry.event);
           continue;
         }
-        if (entry.role === "assistant" && streamedMessageIds.has(entry.id)) continue;
+        if (entry.role === "assistant" && streamedMessageIds.has(entry.id)) {
+          if (clientSupportsCursors) {
+            for (const cursor of session.cursors ?? []) {
+              if (cursor.endAnchorMessageId === entry.id) await publishCursor(context.client, session.id, cursor, false, true, cursorDelivery);
+            }
+          }
+          continue;
+        }
         const sessionUpdate = entry.role === "user" ? "user_message_chunk" : "agent_message_chunk";
         if (entry.text.length > 0 || (entry.images ?? []).length === 0) {
           await context.client.notify("session/update", {
@@ -866,9 +1043,22 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
             },
           });
         }
+        if (entry.role === "assistant") cursorDelivery.visibleAgentMessages.add(entry.id);
+        if (entry.role === "user" && clientSupportsCursors) {
+          for (const cursor of session.cursors ?? []) {
+            if (cursor.messageId === entry.id && cursor.endAnchorMessageId === undefined) await publishCursor(context.client, session.id, cursor, clientSupportsPrivateRewind, true, cursorDelivery);
+          }
+        }
+        if (entry.role === "assistant" && clientSupportsCursors) {
+          for (const cursor of session.cursors ?? []) {
+            if (cursor.endAnchorMessageId === entry.id) await publishCursor(context.client, session.id, cursor, false, true, cursorDelivery);
+          }
+        }
       }
+      if (session.todos !== undefined) await replayHost.emit({ type: "plan_update", todos: session.todos });
       await publishAvailableCommands(context.client, session);
       await publishSessionUsage(context.client, session);
+      activateMcpAfterResponse(session);
       return { configOptions };
     }))
     .onRequest("session/resume", async (context) => withSessionTransition(context.params.sessionId, async () => {
@@ -877,13 +1067,14 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       const clientPrompt = parseClientSystemPrompt(systemPrompt);
       const additional = optionalStringArray(additionalDirectories, "additionalDirectories");
       const session = loadSessionForRequest(sessionId, cwd, additional, clientPrompt);
-      await replaceSession(session, context.params.mcpServers);
+      await replaceSession(session, context.params.mcpServers, context.client);
       const models = await catalog.ensureLoaded();
       const configOptions = configOptionsForSession(models, session);
       applyModelMetadata(session, config, models);
       core.persistSession(session);
       await publishAvailableCommands(context.client, session);
       await publishSessionUsage(context.client, session);
+      activateMcpAfterResponse(session);
       return { configOptions };
     }))
     .onRequest("session/set_config_option", async (context) => {
@@ -955,7 +1146,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     .onRequest("session/prompt", async (context) => {
       const { sessionId, prompt } = context.params;
       debugLog(config, `session/prompt ${sessionId} (${prompt.length} block(s))`);
-      if (activePromptControllers.has(sessionId)) {
+      if (activePrompts.has(sessionId)) {
         throw new acp.RequestError(-32603, "A prompt is already running for this session.", {
           sessionId,
         });
@@ -969,18 +1160,20 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       } else {
         context.signal.addEventListener("abort", abortFromRequest, { once: true });
       }
-      activePromptControllers.set(sessionId, controller);
+      activePrompts.set(sessionId, { controller, session });
       try {
-        const stopReason = await core.prompt(
-          session,
-          content,
-          makeAcpHost(context.client, sessionId, config, {
+        const host = makeAcpHost(context.client, sessionId, config, {
             supportsCompaction: clientSupportsCompaction,
             supportsElicitationForm: clientSupportsElicitationForm,
             supportsElicitationUrl: clientSupportsElicitationUrl,
-          }, session),
-          controller.signal,
-        );
+            supportsSubagents: clientSupportsSubagents,
+            supportsCursors: clientSupportsCursors,
+            supportsPrivateRewind: clientSupportsPrivateRewind,
+            supportsMcpAttribution: mcpActiveSessions.has(sessionId),
+            cursorDelivery: cursorDeliveryFor(sessionId),
+          }, session);
+        const stopReason = await core.prompt(session, content, host, controller.signal);
+        await core.publishEndCursor(session, host);
         return { stopReason };
       } catch (error) {
         if (controller.signal.aborted && !(error instanceof acp.RequestError)) {
@@ -989,8 +1182,8 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         throw toInternalError(error);
       } finally {
         context.signal.removeEventListener("abort", abortFromRequest);
-        if (activePromptControllers.get(sessionId) === controller) {
-          activePromptControllers.delete(sessionId);
+        if (activePrompts.get(sessionId)?.controller === controller) {
+          activePrompts.delete(sessionId);
         }
       }
     })
@@ -1011,6 +1204,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         offset = Number(cursor);
       }
       const all = store.list().filter((session) => {
+        if (session.subagentParentSessionId !== undefined) return false;
         if (typeof cwd !== "string") return true;
         return sessionCwdKey(session.cwd) === sessionCwdKey(cwd);
       });
@@ -1031,18 +1225,25 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     })
     .onRequest("session/delete", (context) => {
       const sessionId = context.params.sessionId;
+      ensureNotSubagent(sessionId);
       ensureNoSessionTransition(sessionId);
       debugLog(config, `session/delete ${sessionId}`);
-      const active = sessions.get(sessionId);
+      const active = sessions.get(sessionId) ?? activePrompts.get(sessionId)?.session;
       if (active !== undefined) {
         active.deleted = true;
         core.cancelBackgroundWork(active);
+        for (const child of active.activeSubagents ?? []) {
+          child.deleted = true;
+          core.cancelBackgroundWork(child);
+        }
       }
-      activePromptControllers.get(sessionId)?.abort();
-      activePromptControllers.delete(sessionId);
+      activePrompts.get(sessionId)?.controller.abort();
       sessions.delete(sessionId);
+      mcpActiveSessions.delete(sessionId);
+      cursorDeliveries.delete(sessionId);
       mcpManager.closeSession(sessionId);
       try {
+        store.deleteSubagentSessions(sessionId);
         store.delete(sessionId);
       } catch (error) {
         throw toInternalError(error);
@@ -1051,18 +1252,21 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     })
     .onRequest("session/close", (context) => {
       const sessionId = context.params.sessionId;
+      ensureNotSubagent(sessionId);
       ensureNoSessionTransition(sessionId);
       debugLog(config, `session/close ${sessionId}`);
       const active = sessions.get(sessionId);
       if (active !== undefined) core.cancelBackgroundWork(active);
-      activePromptControllers.get(sessionId)?.abort();
-      activePromptControllers.delete(sessionId);
+      activePrompts.get(sessionId)?.controller.abort();
       sessions.delete(sessionId);
+      mcpActiveSessions.delete(sessionId);
+      cursorDeliveries.delete(sessionId);
       mcpManager.closeSession(sessionId);
       return {};
     })
     .onRequest("session/set_title", async (context) => {
       const sessionId = context.params.sessionId;
+      ensureNotSubagent(sessionId);
       ensureNoSessionTransition(sessionId);
       if (typeof context.params.title !== "string") {
         throw acp.RequestError.invalidParams({ title: context.params.title }, "title must be a string.");
@@ -1081,6 +1285,9 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         });
         return { title: normalized };
       }
+      if (activePrompts.has(sessionId)) {
+        throw new acp.RequestError(-32603, "A prompt is already running for this session.", { sessionId });
+      }
       let stored;
       try {
         stored = store.load(sessionId);
@@ -1098,7 +1305,35 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     .onNotification("session/cancel", (context) => {
       const sessionId = context.params.sessionId;
       debugLog(config, `session/cancel ${sessionId}`);
-      activePromptControllers.get(sessionId)?.abort();
+      activePrompts.get(sessionId)?.controller.abort();
+    })
+    .onRequest("_session/rewind", (params: unknown) => params, async (context) => {
+      if (!clientSupportsPrivateRewind) throw new acp.RequestError(-32601, "Method not found.");
+      const raw = context.params;
+      if (!isRecord(raw) || typeof raw.sessionId !== "string" || typeof raw.cursorId !== "string") {
+        throw acp.RequestError.invalidParams(raw, "_session/rewind requires sessionId and cursorId.");
+      }
+      ensureNotSubagent(raw.sessionId);
+      const session = sessions.get(raw.sessionId);
+      if (session === undefined) throw acp.RequestError.sessionNotFound(raw.sessionId);
+      if (sessionTransitions.has(raw.sessionId) || activePrompts.has(raw.sessionId)) return { rewound: false, reason: "busy" };
+      if (session.shellJobs.hasRunningJobs() || (session.activeSubagents?.size ?? 0) > 0) return { rewound: false, reason: "backgroundWork" };
+      sessionTransitions.add(raw.sessionId);
+      try {
+        const previousCursors = session.cursors?.map((cursor) => cursor.id) ?? [];
+        try { core.rewindToCursor(session, raw.cursorId); }
+        catch (error) {
+          if (error instanceof HarnessError) throw acp.RequestError.invalidParams({ cursorId: raw.cursorId }, error.message);
+          throw toInternalError(error);
+        }
+        const delivery = cursorDeliveries.get(raw.sessionId);
+        for (const cursorId of previousCursors) {
+          if (!session.cursors?.some((cursor) => cursor.id === cursorId)) delivery?.announced.delete(cursorId);
+        }
+        return { rewound: true };
+      } finally {
+        sessionTransitions.delete(raw.sessionId);
+      }
     })
     .onRequest("session/fork", (params: unknown) => params, async (context) => {
       const raw = context.params;
@@ -1109,6 +1344,9 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       const cwd = raw.cwd;
       if (typeof sessionId !== "string" || typeof cwd !== "string") {
         throw acp.RequestError.invalidParams(raw, "session/fork requires sessionId and cwd.");
+      }
+      if (raw.cursorId !== undefined && raw.cursorId !== null && typeof raw.cursorId !== "string") {
+        throw acp.RequestError.invalidParams(raw, "cursorId must be a string.");
       }
       return await withSessionTransition(sessionId, async () => {
       const additional = optionalStringArray(raw.additionalDirectories, "additionalDirectories");
@@ -1128,6 +1366,14 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           throw toInternalError(error);
         }
       }
+      let checkpoint;
+      if (typeof raw.cursorId === "string") {
+        try { checkpoint = core.cursorCheckpoint(source, raw.cursorId); }
+        catch (error) {
+          if (error instanceof HarnessError) throw acp.RequestError.invalidParams({ cursorId: raw.cursorId }, error.message);
+          throw toInternalError(error);
+        }
+      }
       let forked: AgentSession;
       try {
         forked = core.forkSession(source, cwd, additional, clientPrompt, { linkParent: false });
@@ -1138,9 +1384,15 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         throw toInternalError(error);
       }
       try {
+        if (checkpoint !== undefined) {
+          core.applyCursorCheckpoint(forked, checkpoint);
+          forked.transcript = forked.transcript.filter((entry) => !entry.event?.type.startsWith("subagent_"));
+          core.persistSession(forked);
+        }
         await connectMcpForSession(
           forked,
           Array.isArray(raw.mcpServers) ? (raw.mcpServers as acp.McpServer[]) : [],
+          context.client,
         );
         if (sourceIsActive) {
           core.linkFork(source, forked);
@@ -1161,6 +1413,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       applyModelMetadata(forked, config, models);
       core.persistSession(forked);
       await publishAvailableCommands(context.client, forked);
+      activateMcpAfterResponse(forked);
       return { sessionId: forked.id, configOptions };
       });
     });
@@ -1168,10 +1421,12 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   return {
     app,
     close: () => {
-      for (const controller of activePromptControllers.values()) controller.abort();
-      activePromptControllers.clear();
+      for (const { controller } of activePrompts.values()) controller.abort();
+      activePrompts.clear();
       for (const session of sessions.values()) core.cancelBackgroundWork(session);
       sessions.clear();
+      cursorDeliveries.clear();
+      mcpActiveSessions.clear();
       mcpManager.closeAll();
     },
   };
