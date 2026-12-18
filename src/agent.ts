@@ -58,7 +58,7 @@ import {
   type LlmToolCall,
 } from "./llm.js";
 import { buildSystemPrompt } from "./prompt.js";
-import { SessionStore, type StoredSession, type TranscriptEntry } from "./sessionStore.js";
+import { SessionStore, type CacheUsage, type StoredSession, type TranscriptEntry } from "./sessionStore.js";
 import {
   ShellJobManager,
   TOOL_DEFINITIONS,
@@ -76,6 +76,7 @@ import type {
   ElicitationRequest,
   McpToolBinding,
   PermissionOutcome,
+  PermissionRequest,
   PlanItem,
   PromptContent,
   StopReason,
@@ -168,13 +169,26 @@ export interface AgentSession {
   extensionsLoaded?: boolean;
   providerResponseState?: { responseId: string; nextInputIndex: number };
   responsesChainingDisabled?: boolean;
-  lastCacheUsage?: {
-    cachedPromptTokens?: number;
-    cacheCreationTokens?: number;
-    promptCacheHitTokens?: number;
-    promptCacheMissTokens?: number;
-  };
+  lastCacheUsage?: CacheUsage;
   deleted?: boolean;
+}
+
+const EXPLORE_DISABLED_TOOLS = [
+  "subagent",
+  "write_file",
+  "edit_file",
+  "edit_batch",
+  "apply_patch",
+  "shell",
+];
+
+function isReadOnlySession(session: AgentSession): boolean {
+  const disabled = session.disabledTools ?? [];
+  return disabled.includes("write_file") || disabled.includes("edit_batch");
+}
+
+function isReadOnlyBinding(binding: McpToolBinding): boolean {
+  return binding.kind === "read" || binding.kind === "search";
 }
 
 function newId(prefix: string): string {
@@ -217,6 +231,10 @@ function toStoredSession(session: AgentSession): StoredSession {
     ...(session.contextUsedTokens === undefined
       ? {}
       : { contextUsedTokens: session.contextUsedTokens }),
+    ...(session.providerPromptTokens === undefined ? {} : { providerPromptTokens: session.providerPromptTokens }),
+    ...(session.providerPromptMessageCount === undefined ? {} : { providerPromptMessageCount: session.providerPromptMessageCount }),
+    ...(session.tokenEstimateRatio === undefined ? {} : { tokenEstimateRatio: session.tokenEstimateRatio }),
+    ...(session.lastCacheUsage === undefined ? {} : { lastCacheUsage: session.lastCacheUsage }),
     ...(session.todos === undefined ? {} : { todos: session.todos }),
     ...(session.parentSessionId === undefined
       ? {}
@@ -293,24 +311,24 @@ function samplingContentToWire(content: unknown): WireContent {
 }
 
 function messageFingerprint(message: WireMessage): string {
-  let contentChars = 0;
-  let images = 0;
-  if (typeof message.content === "string") {
-    contentChars = message.content.length;
-  } else if (Array.isArray(message.content)) {
-    for (const part of message.content) {
-      if (part.type === "text") contentChars += part.text.length;
-      else {
-        images += 1;
-        contentChars += part.data.length;
-      }
-    }
-  }
-  let callChars = 0;
-  for (const call of message.tool_calls ?? []) {
-    callChars += call.function.name.length + call.function.arguments.length;
-  }
-  return `${message.role}:${contentChars}:${images}:${callChars}:${message.tool_call_id?.length ?? 0}`;
+  return NodeCrypto.createHash("sha256").update(JSON.stringify(message)).digest("hex");
+}
+
+function restoreToolImageOrigins(messages: WireMessage[]): WireMessage[] {
+  return messages.map((message, index) => {
+    if (
+      message === null || typeof message !== "object" ||
+      message.role !== "user" || message.origin !== undefined ||
+      messages[index - 1]?.role !== "tool" || !Array.isArray(message.content)
+    ) return message;
+    const [first, ...rest] = message.content;
+    if (
+      first?.type !== "text" ||
+      !/^Images returned by tool .+ \(\d+ image\(s\)\):$/u.test(first.text) ||
+      !rest.some((part) => part !== null && typeof part === "object" && part.type === "image")
+    ) return message;
+    return { ...message, origin: "tool" };
+  });
 }
 
 export class HarnessCore {
@@ -390,7 +408,7 @@ export class HarnessCore {
       ...(this.config.contextWindow === undefined
         ? {}
         : { contextWindow: this.config.contextWindow }),
-      messages: stored.messages,
+      messages: restoreToolImageOrigins(stored.messages),
       archivedMessages: [...archivedMessages],
       transcript: stored.transcript,
       mcpTools: [],
@@ -465,6 +483,7 @@ export class HarnessCore {
       ...(source.tokenEstimateRatio === undefined
         ? {}
         : { tokenEstimateRatio: source.tokenEstimateRatio }),
+      ...(source.lastCacheUsage === undefined ? {} : { lastCacheUsage: { ...source.lastCacheUsage } }),
       messages: structuredClone(source.messages),
       archivedMessages: forkedArchived,
       transcript: structuredClone(source.transcript),
@@ -503,6 +522,7 @@ export class HarnessCore {
       this.store.save(toStoredSession(session));
     } catch (error) {
       host?.debug?.(`Could not save session ${session.id}: ${errorMessage(error)}`);
+      throw error;
     }
   }
 
@@ -813,6 +833,7 @@ export class HarnessCore {
 
         const toolCalls = result.toolCalls;
         let cancelledDuringTools = false;
+        const returnedImages: Array<{ toolName: string; images: WireImage[] }> = [];
         for (let index = 0; index < toolCalls.length; index++) {
           const call = toolCalls[index]!;
           if (signal.aborted) {
@@ -835,18 +856,7 @@ export class HarnessCore {
               content: output,
             });
             if (pendingImages.length > 0) {
-              const parts: WireContentPart[] = [
-                {
-                  type: "text",
-                  text: `Images returned by tool ${call.name} (${pendingImages.length} image(s)):`,
-                },
-                ...pendingImages.map((image) => ({
-                  type: "image" as const,
-                  data: image.data,
-                  mimeType: image.mimeType,
-                })),
-              ];
-              session.messages.push({ role: "user", content: parts });
+              returnedImages.push({ toolName: call.name, images: pendingImages });
             }
           } catch (error) {
             if (signal.aborted || isAbortError(error)) {
@@ -871,6 +881,22 @@ export class HarnessCore {
               content: `Error: ${errorMessage(error)}`,
             });
           }
+        }
+        if (returnedImages.length > 0) {
+          const allImages = returnedImages.flatMap((entry) => entry.images);
+          const names = [...new Set(returnedImages.map((entry) => entry.toolName))].join(", ");
+          const parts: WireContentPart[] = [
+            {
+              type: "text",
+              text: `Images returned by tool ${names} (${allImages.length} image(s)):`,
+            },
+            ...allImages.map((image) => ({
+              type: "image" as const,
+              data: image.data,
+              mimeType: image.mimeType,
+            })),
+          ];
+          session.messages.push({ role: "user", content: parts, origin: "tool" });
         }
         this.persistSession(session, host);
         if (cancelledDuringTools || signal.aborted) {
@@ -909,13 +935,13 @@ export class HarnessCore {
 
   private sessionTools(session: AgentSession): ToolDefinition[] {
     const disabled = new Set(session.disabledTools ?? []);
-    const readOnly = disabled.has("write_file");
+    const readOnly = isReadOnlySession(session);
     const builtins = TOOL_DEFINITIONS.filter((tool) => !disabled.has(tool.function.name));
     const bindings = [...session.mcpTools, ...(session.pluginTools ?? [])].filter(
       (binding) =>
         !disabled.has(binding.modelName) &&
         !disabled.has(binding.mcpName) &&
-        (!readOnly || (binding.kind !== "edit" && binding.kind !== "execute")),
+        (!readOnly || isReadOnlyBinding(binding)),
     );
     return [...builtins, ...bindings.map((binding) => binding.definition)];
   }
@@ -997,13 +1023,12 @@ export class HarnessCore {
     session: AgentSession,
     tools: readonly ToolDefinition[],
   ): number {
-    const local = this.localContextTokens(session, tools);
     if (
       session.providerPromptTokens === undefined ||
       session.providerPromptMessageCount === undefined ||
       session.providerPromptMessageCount > session.messages.length
     ) {
-      return local;
+      return this.localContextTokens(session, tools);
     }
     const tokenScale = session.tokenEstimateRatio ?? 1;
     let extra = 0;
@@ -1286,7 +1311,7 @@ export class HarnessCore {
   ): boolean {
     const protectTokens = options.protectTokens ?? PRUNE_PROTECT_TOKENS;
     const minSavings = options.minSavingsTokens ?? PRUNE_MIN_SAVING_TOKENS;
-    const candidates: WireMessage[] = [];
+    const candidates: Array<{ index: number; message: WireMessage }> = [];
     let protectedTokens = 0;
     for (let index = session.messages.length - 1; index >= 0; index--) {
       const message = session.messages[index]!;
@@ -1297,13 +1322,19 @@ export class HarnessCore {
         protectedTokens += tokens;
         continue;
       }
-      candidates.push(message);
+      candidates.push({ index, message });
     }
     // Pruning newest eligible outputs first keeps the longest unchanged prefix for prompt caching.
     let changed = false;
-    for (const message of candidates) {
-      const estimate = this.currentContextTokens(session, tools);
+    let estimate = this.currentContextTokens(session, tools);
+    let usingProviderEstimate =
+      session.providerPromptTokens !== undefined &&
+      session.providerPromptMessageCount !== undefined &&
+      session.providerPromptMessageCount <= session.messages.length;
+    let localEstimate = usingProviderEstimate ? this.localContextTokens(session, tools) : estimate;
+    for (const candidate of candidates) {
       if (estimate <= threshold) break;
+      const message = candidate.message;
       const content = wireContentText(message.content);
       if (
         content.startsWith("[Earlier tool output omitted") ||
@@ -1316,8 +1347,13 @@ export class HarnessCore {
       const saving = tokens - estimateTokens(placeholder);
       if (saving < minSavings) continue;
       this.appendArchivedMessages(session, [message]);
-      message.content = placeholder;
+      session.messages[candidate.index] = { ...message, content: placeholder };
       this.clearProviderMeasurement(session);
+      localEstimate = Math.max(0, localEstimate - saving);
+      estimate = usingProviderEstimate
+        ? localEstimate
+        : Math.max(0, estimate - saving);
+      usingProviderEstimate = false;
       changed = true;
     }
     if (changed) this.resetPrecompute(session, true);
@@ -1328,7 +1364,9 @@ export class HarnessCore {
     session: AgentSession,
     keepRecentTokens: number,
   ): { older: WireMessage[]; recent: WireMessage[]; lastUserIndex: number } {
-    const lastUserIndex = session.messages.findLastIndex((message) => message.role === "user");
+    const lastUserIndex = session.messages.findLastIndex(
+      (message) => message.role === "user" && message.origin !== "tool",
+    );
     if (lastUserIndex <= 0) return { older: [], recent: [], lastUserIndex };
     const completed = session.messages.slice(0, lastUserIndex);
     const { older, recent } = splitCompletedHistory(completed, keepRecentTokens);
@@ -1405,6 +1443,7 @@ export class HarnessCore {
       mcpName: tool.name,
       title: tool.title ?? tool.name,
       kind: tool.kind ?? "other",
+      requiresPermission: tool.requiresPermission === true,
       definition: {
         type: "function",
         function: {
@@ -1543,9 +1582,9 @@ export class HarnessCore {
 
   private makeCheckpoint(session: AgentSession): SessionCheckpoint {
     return {
-      messages: structuredClone(session.messages),
-      archivedMessages: structuredClone(session.archivedMessages),
-      transcript: structuredClone(session.transcript),
+      messages: [...session.messages],
+      archivedMessages: [...session.archivedMessages],
+      transcript: [...session.transcript],
       ...(session.historySummary === undefined ? {} : { historySummary: session.historySummary }),
       ...(session.contextUsedTokens === undefined
         ? {}
@@ -1560,21 +1599,21 @@ export class HarnessCore {
         ? {}
         : { tokenEstimateRatio: session.tokenEstimateRatio }),
       ...(session.title === undefined ? {} : { title: session.title }),
-      todos: structuredClone(session.todos ?? []),
+      todos: (session.todos ?? []).map((todo) => ({ ...todo })),
     };
   }
 
   private restoreCheckpoint(session: AgentSession, checkpoint: SessionCheckpoint): void {
-    session.messages = structuredClone(checkpoint.messages);
-    session.archivedMessages = structuredClone(checkpoint.archivedMessages);
-    session.transcript = structuredClone(checkpoint.transcript);
+    session.messages = [...checkpoint.messages];
+    session.archivedMessages = [...checkpoint.archivedMessages];
+    session.transcript = [...checkpoint.transcript];
     session.historySummary = checkpoint.historySummary;
     session.contextUsedTokens = checkpoint.contextUsedTokens;
     session.providerPromptTokens = checkpoint.providerPromptTokens;
     session.providerPromptMessageCount = checkpoint.providerPromptMessageCount;
     session.tokenEstimateRatio = checkpoint.tokenEstimateRatio;
     session.title = checkpoint.title;
-    session.todos = structuredClone(checkpoint.todos ?? []);
+    session.todos = (checkpoint.todos ?? []).map((todo) => ({ ...todo }));
     session.providerResponseState = undefined;
     this.resetPrecompute(session, true);
   }
@@ -1879,7 +1918,9 @@ export class HarnessCore {
     }
 
     if (!changed || this.localContextTokens(session, tools) > targetTokens) {
-      const lastUserIndex = session.messages.findLastIndex((message) => message.role === "user");
+      const lastUserIndex = session.messages.findLastIndex(
+        (message) => message.role === "user" && message.origin !== "tool",
+      );
       if (lastUserIndex >= 0 && lastUserIndex < session.messages.length - 1) {
         const tail = session.messages.slice(lastUserIndex + 1);
         try {
@@ -1906,6 +1947,54 @@ export class HarnessCore {
     return changed && this.localContextTokens(session, tools) < policy.windowSize;
   }
 
+  private async requestToolPermission(
+    request: PermissionRequest,
+    host: AgentHost,
+    signal: AbortSignal,
+  ): Promise<string | undefined> {
+    let outcome: PermissionOutcome;
+    try {
+      outcome = await host.requestPermission(request, signal);
+    } catch (error) {
+      if (signal.aborted || isAbortError(error)) {
+        await host.emit({
+          type: "tool_call_update",
+          toolCallId: request.toolCallId,
+          status: "failed",
+          content: textUpdate("Cancelled."),
+        });
+        throw abortError();
+      }
+      const message = `Permission request failed: ${errorMessage(error)}`;
+      await host.emit({
+        type: "tool_call_update",
+        toolCallId: request.toolCallId,
+        status: "failed",
+        content: textUpdate(`Error: ${message}`),
+      });
+      return `Error: ${message}`;
+    }
+    if (outcome === "cancelled" || signal.aborted) {
+      await host.emit({
+        type: "tool_call_update",
+        toolCallId: request.toolCallId,
+        status: "failed",
+        content: textUpdate("Permission request cancelled."),
+      });
+      throw abortError();
+    }
+    if (outcome !== "allow") {
+      await host.emit({
+        type: "tool_call_update",
+        toolCallId: request.toolCallId,
+        status: "failed",
+        content: textUpdate("Permission denied by the user."),
+      });
+      return "Error: Permission denied by the user. Do not retry this exact action unless the user changes their mind; choose another approach or explain what is blocked.";
+    }
+    return undefined;
+  }
+
   private async runMcpToolCall(
     call: LlmToolCall,
     args: Record<string, unknown>,
@@ -1922,6 +2011,20 @@ export class HarnessCore {
       kind: binding.kind,
       rawInput: args,
     });
+    if (binding.requiresPermission === true) {
+      const denied = await this.requestToolPermission(
+        {
+          toolCallId: call.id,
+          name: binding.mcpName,
+          title: binding.title,
+          kind: binding.kind,
+          rawInput: args,
+        },
+        host,
+        signal,
+      );
+      if (denied !== undefined) return denied;
+    }
     await host.emit({
       type: "tool_call_update",
       toolCallId: call.id,
@@ -2019,12 +2122,14 @@ export class HarnessCore {
       toolCallId: call.id,
       status: "in_progress",
     });
+    let activeChild: AgentSession | undefined;
     try {
       const child = this.newSession(
         session.cwd,
         session.additionalDirectories,
         session.clientSystemPrompt,
       );
+      activeChild = child;
       child.model = session.model;
       child.reasoningEffort = session.reasoningEffort;
       if (session.contextWindow !== undefined) child.contextWindow = session.contextWindow;
@@ -2032,8 +2137,7 @@ export class HarnessCore {
       child.title =
         description.length > 100 ? `${description.slice(0, 97)}...` : description || "Subagent";
       child.systemPrompt = buildSystemPrompt(child.workspace, session.clientSystemPrompt);
-      child.disabledTools =
-        agent === "explore" ? ["subagent", "write_file", "edit_file", "shell"] : ["subagent"];
+      child.disabledTools = agent === "explore" ? [...EXPLORE_DISABLED_TOOLS] : ["subagent"];
       const childHost: AgentHost = {
         emit: async (event) => {
           if (event.type === "tool_call" || event.type === "tool_call_update") {
@@ -2083,6 +2187,8 @@ export class HarnessCore {
         content: textUpdate(output),
       });
       return output;
+    } finally {
+      if (activeChild !== undefined) this.cancelBackgroundWork(activeChild);
     }
   }
 
@@ -2240,11 +2346,10 @@ export class HarnessCore {
       return output;
     };
 
+    const readOnly = isReadOnlySession(session);
     if (
       (session.disabledTools ?? []).includes(call.name) ||
-      (mcpBinding !== undefined &&
-        (session.disabledTools ?? []).includes("write_file") &&
-        (mcpBinding.kind === "edit" || mcpBinding.kind === "execute"))
+      (mcpBinding !== undefined && readOnly && !isReadOnlyBinding(mcpBinding))
     ) {
       return await emitBlockedCall(`Error: Tool "${call.name}" is not available in this subagent.`);
     }
@@ -2321,57 +2426,19 @@ export class HarnessCore {
     }
 
     if (descriptor.requiresPermission) {
-      let outcome: PermissionOutcome;
-      try {
-        outcome = await host.requestPermission(
-          {
-            toolCallId: call.id,
-            name: descriptor.name,
-            title: descriptor.title,
-            kind: descriptor.kind,
-            rawInput: descriptor.rawInput,
-            ...(locations === undefined ? {} : { locations }),
-          },
-          signal,
-        );
-      } catch (error) {
-        if (signal.aborted || isAbortError(error)) {
-          await host.emit({
-            type: "tool_call_update",
-            toolCallId: call.id,
-            status: "failed",
-            content: textUpdate("Cancelled."),
-          });
-          throw abortError();
-        }
-        const message = `Permission request failed: ${errorMessage(error)}`;
-        await host.emit({
-          type: "tool_call_update",
+      const denied = await this.requestToolPermission(
+        {
           toolCallId: call.id,
-          status: "failed",
-          content: textUpdate(`Error: ${message}`),
-        });
-        return `Error: ${message}`;
-      }
-
-      if (outcome === "cancelled") {
-        await host.emit({
-          type: "tool_call_update",
-          toolCallId: call.id,
-          status: "failed",
-          content: textUpdate("Permission request cancelled."),
-        });
-        throw abortError();
-      }
-      if (outcome === "deny") {
-        await host.emit({
-          type: "tool_call_update",
-          toolCallId: call.id,
-          status: "failed",
-          content: textUpdate("Permission denied by the user."),
-        });
-        return "Error: Permission denied by the user. Do not retry this exact action unless the user changes their mind; choose another approach or explain what is blocked.";
-      }
+          name: descriptor.name,
+          title: descriptor.title,
+          kind: descriptor.kind,
+          rawInput: descriptor.rawInput,
+          ...(locations === undefined ? {} : { locations }),
+        },
+        host,
+        signal,
+      );
+      if (denied !== undefined) return denied;
     }
 
     await host.emit({

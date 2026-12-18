@@ -5,10 +5,67 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { SessionConflictError, SessionNotFoundError, SessionStore } from "../dist/sessionStore.js";
+import { HarnessCore } from "../dist/agent.js";
 
 function tempDir(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `pocket-harness-${name}-`));
 }
+
+test("core reports save conflicts and I/O errors, and retains the winning session", () => {
+  const dataDir = tempDir("core-save-errors");
+  const workspace = tempDir("core-save-workspace");
+  try {
+    const config = { model: "fake", reasoningEffort: "off", dataDir };
+    const first = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const second = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const initial = first.newSession(workspace);
+    const a = first.loadSession(initial.id);
+    const b = second.loadSession(initial.id);
+    b.title = "saved title";
+    second.persistSession(b);
+    a.title = "unsaved title";
+    assert.throws(() => first.persistSession(a), SessionConflictError);
+    assert.equal(new SessionStore(dataDir, { snapshotFsync: false }).load(initial.id).title, "saved title");
+    second.store.save = () => { throw new Error("disk full"); };
+    assert.throws(() => second.persistSession(b), /disk full/);
+  } finally {
+    removeDir(dataDir);
+    removeDir(workspace);
+  }
+});
+
+test("provider context and cache measurements survive session reloads", () => {
+  const dataDir = tempDir("core-usage-persistence");
+  const workspace = tempDir("core-usage-workspace");
+  try {
+    const config = { model: "fake", reasoningEffort: "off", dataDir };
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    session.messages.push({ role: "user", content: "hello" });
+    session.providerPromptTokens = 1234;
+    session.providerPromptMessageCount = 1;
+    session.tokenEstimateRatio = 2.5;
+    session.lastCacheUsage = { cachedPromptTokens: 900, promptCacheMissTokens: 334 };
+    core.persistSession(session);
+    const reader = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const loaded = reader.loadSession(session.id);
+    assert.equal(loaded.providerPromptTokens, 1234);
+    assert.equal(loaded.providerPromptMessageCount, 1);
+    assert.equal(loaded.tokenEstimateRatio, 2.5);
+    assert.deepEqual(loaded.lastCacheUsage, { cachedPromptTokens: 900, promptCacheMissTokens: 334 });
+    loaded.providerPromptTokens = undefined;
+    loaded.providerPromptMessageCount = undefined;
+    loaded.tokenEstimateRatio = undefined;
+    loaded.lastCacheUsage = undefined;
+    reader.persistSession(loaded);
+    const cleared = new SessionStore(dataDir, { snapshotFync: false }).load(session.id);
+    assert.equal(cleared.providerPromptTokens, undefined);
+    assert.equal(cleared.lastCacheUsage, undefined);
+  } finally {
+    removeDir(dataDir);
+    removeDir(workspace);
+  }
+});
 
 function removeDir(dir) {
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
@@ -217,6 +274,149 @@ test("session store uses write locks, clears stale locks, and detects conflictin
     assert.equal(fs.existsSync(path.join(sessionsDir, `${id}.json`)), false);
     assert.equal(fs.existsSync(path.join(sessionsDir, `${id}.jsonl`)), false);
     assert.throws(() => store.load(id), SessionNotFoundError);
+  } finally {
+    removeDir(dataDir);
+  }
+});
+
+test("session journals persist equal-length replacements and truncated tails stay writable", () => {
+  const dataDir = tempDir("store-content");
+  try {
+    const sessionsDir = path.join(dataDir, "sessions");
+    const id = "ph_content1";
+    const journalPath = path.join(sessionsDir, `${id}.jsonl`);
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const base = makeSession(id, {
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      messages: [
+        {
+          role: "assistant",
+          content: "cat",
+          reasoning_items: [{ type: "reasoning", id: "rs_1", encrypted_content: "aaa" }],
+        },
+      ],
+      archivedMessages: [{ role: "user", content: "red" }],
+      transcript: [{ id: "m1", role: "assistant", text: "yes" }],
+    });
+    store.save(base);
+    const changed = {
+      ...base,
+      updatedAt: "2026-01-01T00:00:01.000Z",
+      messages: [
+        {
+          role: "assistant",
+          content: "dog",
+          reasoning_items: [{ type: "reasoning", id: "rs_1", encrypted_content: "bbb" }],
+        },
+      ],
+      archivedMessages: [{ role: "user", content: "tan" }],
+      transcript: [{ id: "m1", role: "assistant", text: "no!" }],
+    };
+    store.save(changed);
+    const reloaded = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+    assert.equal(reloaded.messages[0].content, "dog");
+    assert.equal(reloaded.messages[0].reasoning_items[0].encrypted_content, "bbb");
+    assert.equal(reloaded.archivedMessages[0].content, "tan");
+    assert.equal(reloaded.transcript[0].text, "no!");
+
+    fs.appendFileSync(journalPath, '{"v":1,"arrays":', "utf8");
+    const recovered = new SessionStore(dataDir, { snapshotFsync: false });
+    const loaded = recovered.load(id);
+    assert.equal(loaded.messages[0].content, "dog");
+    const next = {
+      ...loaded,
+      updatedAt: "2026-01-01T00:00:02.000Z",
+      messages: [...loaded.messages, { role: "assistant", content: "next" }],
+    };
+    recovered.save(next);
+    const final = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+    assert.equal(final.messages.length, 2);
+    assert.equal(final.messages[1].content, "next");
+  } finally {
+    removeDir(dataDir);
+  }
+});
+
+test("session listing uses a metadata summary without loading full histories", () => {
+  const dataDir = tempDir("store-summary");
+  try {
+    const sessionsDir = path.join(dataDir, "sessions");
+    const id = "ph_summary1";
+    const summaryPath = path.join(sessionsDir, `${id}.json.meta`);
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const base = makeSession(id, {
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      title: "Original title",
+    });
+    store.save(base);
+    assert.equal(fs.existsSync(summaryPath), true);
+    const first = new SessionStore(dataDir, { snapshotFsync: false }).list();
+    assert.equal(first.length, 1);
+    assert.equal(first[0].title, "Original title");
+    assert.equal("messages" in first[0], false);
+    assert.equal("transcript" in first[0], false);
+
+    const renamed = {
+      ...base,
+      updatedAt: "2026-01-01T00:00:05.000Z",
+      title: "Renamed title",
+      messages: [...base.messages, { role: "assistant", content: "more" }],
+      transcript: [...base.transcript, { id: "m2", role: "assistant", text: "more" }],
+    };
+    store.save(renamed);
+    const listed = new SessionStore(dataDir, { snapshotFsync: false }).list();
+    assert.equal(listed[0].title, "Renamed title");
+    assert.equal(listed[0].updatedAt, "2026-01-01T00:00:05.000Z");
+
+    fs.unlinkSync(summaryPath);
+    const rebuilt = new SessionStore(dataDir, { snapshotFsync: false }).list();
+    assert.equal(rebuilt[0].title, "Renamed title");
+    assert.equal(JSON.parse(fs.readFileSync(summaryPath, "utf8")).title, "Renamed title");
+
+    const reader = new SessionStore(dataDir, { snapshotFsync: false });
+    assert.equal(reader.delete(id), true);
+    assert.equal(fs.existsSync(summaryPath), false);
+  } finally {
+    removeDir(dataDir);
+  }
+});
+
+test("session journals ignore stale pre-compaction generations after a crash", () => {
+  const dataDir = tempDir("store-generation");
+  try {
+    const sessionsDir = path.join(dataDir, "sessions");
+    const id = "ph_generation1";
+    const journalPath = path.join(sessionsDir, `${id}.jsonl`);
+    const store = new SessionStore(dataDir, {
+      snapshotFsync: false,
+      journalMaxRecords: 2,
+      journalMaxBytes: 10_000_000,
+    });
+    let session = makeSession(id, { updatedAt: "2026-01-01T00:00:00.000Z" });
+    store.save(session);
+    session = {
+      ...session,
+      updatedAt: "2026-01-01T00:00:01.000Z",
+      messages: [...session.messages, { role: "assistant", content: "second" }],
+    };
+    store.save(session);
+    const staleJournal = fs.readFileSync(journalPath, "utf8");
+    session = {
+      ...session,
+      updatedAt: "2026-01-01T00:00:02.000Z",
+      messages: [...session.messages, { role: "assistant", content: "third" }],
+    };
+    store.save(session);
+    assert.equal(fs.existsSync(journalPath), false);
+    fs.writeFileSync(journalPath, staleJournal, "utf8");
+    const loaded = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+    assert.equal(loaded.messages.length, 3);
+    assert.deepEqual(
+      loaded.messages.map((message) => message.content.slice(0, 6)),
+      ["hello ", "second", "third"],
+    );
+    assert.equal(fs.existsSync(journalPath), true);
+    assert.equal(fs.readFileSync(journalPath, "utf8"), "");
   } finally {
     removeDir(dataDir);
   }

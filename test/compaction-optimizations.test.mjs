@@ -65,13 +65,76 @@ function makeConfig(baseUrl, dataDir, overrides = {}) {
   };
 }
 
+test("automatic compaction keeps the active request when a tool returns an image", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-image-turn-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-image-turn-data-"));
+  const mainCalls = [];
+  let summaries = 0;
+  const sockets = new Set();
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (body.tools === undefined) {
+      summaries++;
+      response.write(sse({ choices: [{ delta: { content: "OLD SUMMARY" } }] }));
+      response.write(sse({ choices: [{ delta: {}, finish_reason: "stop" }] }));
+    } else {
+      mainCalls.push(body);
+      if (mainCalls.length === 1) {
+        response.write(sse({ choices: [{ delta: { tool_calls: [{ index: 0, id: "picture-call", type: "function", function: { name: "picture", arguments: "{}" } }] }, finish_reason: "tool_calls" }] }));
+        response.write(sse({ choices: [], usage: { prompt_tokens: 22_500, completion_tokens: 1 } }));
+      } else {
+        response.write(sse({ choices: [{ delta: { content: "done" }, finish_reason: "stop" }] }));
+      }
+    }
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, {
+      contextWindow: 25_000, compactBuffer: 2_000, keepRecentTokens: 0, precomputeCompaction: false,
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    session.messages.push({ role: "user", content: "old request" }, { role: "assistant", content: "old answer" });
+    session.mcpTools = [{
+      modelName: "picture", mcpName: "picture", serverName: "test", title: "Picture", kind: "read",
+      definition: { type: "function", function: { name: "picture", description: "Return an image", parameters: { type: "object" } } },
+      call: async () => ({ text: "image returned", isError: false, images: [{ mimeType: "image/png", data: "AAAA" }] }),
+    }];
+    const host = { emit: async () => {}, requestPermission: async () => "allow" };
+    assert.equal(await core.prompt(session, { text: "Keep this exact current request" }, host, new AbortController().signal), "end_turn");
+    assert.equal(summaries, 1);
+    assert.equal(mainCalls.length, 2);
+    assert.ok(mainCalls[1].messages.some((message) => message.role === "user" && message.content === "Keep this exact current request"));
+    assert.ok(mainCalls[1].messages.some((message) => message.role === "user" && Array.isArray(message.content) && message.content.some((part) => part.type === "image_url")));
+    assert.ok(session.archivedMessages.some((message) => message.content === "old request"));
+    assert.ok(!session.archivedMessages.some((message) => message.content === "Keep this exact current request"));
+    const saved = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    assert.ok(saved.messages.some((message) => message.origin === "tool"));
+    const legacy = saved.messages.find((message) => message.origin === "tool");
+    delete legacy.origin;
+    const legacyStore = new SessionStore(dataDir, { snapshotFsync: false });
+    legacyStore.load(session.id);
+    legacyStore.save(saved);
+    const restored = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false })).loadSession(session.id);
+    assert.ok(restored.messages.some((message) => message.origin === "tool"));
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
 async function startPrecomputeModel() {
   const sockets = new Set();
   const mainCalls = [];
   const summarizerCalls = [];
   const server = http.createServer(async (request, response) => {
     const body = await readRequestBody(request);
-    if (Array.isArray(body.tools) && body.tools.length === 0) {
+    if (body.tools === undefined) {
       summarizerCalls.push(body);
       response.writeHead(200, { "Content-Type": "text/event-stream" });
       response.write(

@@ -1,3 +1,4 @@
+import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -8,6 +9,13 @@ export interface TranscriptEntry {
   role: "user" | "assistant";
   text: string;
   images?: WireImage[];
+}
+
+export interface CacheUsage {
+  cachedPromptTokens?: number;
+  cacheCreationTokens?: number;
+  promptCacheHitTokens?: number;
+  promptCacheMissTokens?: number;
 }
 
 export interface StoredSession {
@@ -22,6 +30,10 @@ export interface StoredSession {
   reasoningEffort?: string;
   historySummary?: string;
   contextUsedTokens?: number;
+  providerPromptTokens?: number;
+  providerPromptMessageCount?: number;
+  tokenEstimateRatio?: number;
+  lastCacheUsage?: CacheUsage;
   todos?: PlanItem[];
   parentSessionId?: string;
   childSessionIds?: string[];
@@ -31,6 +43,11 @@ export interface StoredSession {
   archivedMessages?: WireMessage[];
   transcript: TranscriptEntry[];
 }
+
+export type SessionSummary = Omit<
+  StoredSession,
+  "messages" | "archivedMessages" | "transcript"
+>;
 
 export interface SessionStoreOptions {
   lockTimeoutMs?: number;
@@ -49,6 +66,7 @@ export class SessionConflictError extends Error {
 }
 
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const SNAPSHOT_GENERATION_KEY = "__pocketHarnessGeneration";
 const ARRAY_FIELDS = ["messages", "archivedMessages", "transcript"] as const;
 type ArrayField = (typeof ARRAY_FIELDS)[number];
 
@@ -72,16 +90,18 @@ interface JournalArrayPatch {
 
 interface JournalRecord {
   v: 1;
+  g?: number;
   meta?: Record<string, unknown>;
   removed?: string[];
   arrays?: Partial<Record<ArrayField, JournalArrayPatch>>;
 }
 
 interface SessionCacheEntry {
-  state: StoredSession;
+  meta: Record<string, unknown>;
   fingerprints: ArrayFingerprints;
   signature: string;
   journalRecords: number;
+  generation: number;
 }
 
 function isValidWireImage(value: unknown): value is WireImage {
@@ -116,6 +136,19 @@ function parseClientSystemPrompt(value: unknown): ClientSystemPrompt | undefined
     return undefined;
   }
   return { mode: record.mode, text: record.text };
+}
+
+function parseCacheUsage(value: unknown): CacheUsage | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const result: CacheUsage = {};
+  for (const key of ["cachedPromptTokens", "cacheCreationTokens", "promptCacheHitTokens", "promptCacheMissTokens"] as const) {
+    const count = record[key];
+    if (typeof count === "number" && Number.isFinite(count) && count >= 0) {
+      result[key] = count;
+    }
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 function parseStoredSession(value: unknown): StoredSession {
@@ -159,6 +192,21 @@ function parseStoredSession(value: unknown): StoredSession {
     record.contextUsedTokens >= 0
       ? { contextUsedTokens: Math.floor(record.contextUsedTokens) }
       : {}),
+    ...(typeof record.providerPromptTokens === "number" &&
+    Number.isFinite(record.providerPromptTokens) && record.providerPromptTokens >= 0
+      ? { providerPromptTokens: record.providerPromptTokens }
+      : {}),
+    ...(typeof record.providerPromptMessageCount === "number" &&
+    Number.isInteger(record.providerPromptMessageCount) && record.providerPromptMessageCount >= 0
+      ? { providerPromptMessageCount: record.providerPromptMessageCount }
+      : {}),
+    ...(typeof record.tokenEstimateRatio === "number" &&
+    Number.isFinite(record.tokenEstimateRatio) && record.tokenEstimateRatio > 0
+      ? { tokenEstimateRatio: record.tokenEstimateRatio }
+      : {}),
+    ...(parseCacheUsage(record.lastCacheUsage) === undefined
+      ? {}
+      : { lastCacheUsage: parseCacheUsage(record.lastCacheUsage)! }),
     ...(Array.isArray(record.todos)
       ? {
           todos: record.todos.filter(
@@ -202,25 +250,6 @@ function parseStoredSession(value: unknown): StoredSession {
   };
 }
 
-function cloneStoredState(session: StoredSession): StoredSession {
-  return {
-    ...session,
-    additionalDirectories: [...session.additionalDirectories],
-    ...(session.clientSystemPrompt === undefined
-      ? {}
-      : { clientSystemPrompt: { ...session.clientSystemPrompt } }),
-    ...(session.todos === undefined ? {} : { todos: session.todos.map((todo) => ({ ...todo })) }),
-    ...(session.childSessionIds === undefined
-      ? {}
-      : { childSessionIds: [...session.childSessionIds] }),
-    messages: [...session.messages],
-    ...(session.archivedMessages === undefined
-      ? {}
-      : { archivedMessages: [...session.archivedMessages] }),
-    transcript: [...session.transcript],
-  };
-}
-
 function metaFromSession(session: StoredSession): Record<string, unknown> {
   const meta: Record<string, unknown> = {
     id: session.id,
@@ -235,6 +264,10 @@ function metaFromSession(session: StoredSession): Record<string, unknown> {
   if (session.reasoningEffort !== undefined) meta.reasoningEffort = session.reasoningEffort;
   if (session.historySummary !== undefined) meta.historySummary = session.historySummary;
   if (session.contextUsedTokens !== undefined) meta.contextUsedTokens = session.contextUsedTokens;
+  if (session.providerPromptTokens !== undefined) meta.providerPromptTokens = session.providerPromptTokens;
+  if (session.providerPromptMessageCount !== undefined) meta.providerPromptMessageCount = session.providerPromptMessageCount;
+  if (session.tokenEstimateRatio !== undefined) meta.tokenEstimateRatio = session.tokenEstimateRatio;
+  if (session.lastCacheUsage !== undefined) meta.lastCacheUsage = session.lastCacheUsage;
   if (session.todos !== undefined) meta.todos = session.todos;
   if (session.parentSessionId !== undefined) meta.parentSessionId = session.parentSessionId;
   if (session.childSessionIds !== undefined) meta.childSessionIds = session.childSessionIds;
@@ -245,72 +278,53 @@ function metaFromSession(session: StoredSession): Record<string, unknown> {
   return meta;
 }
 
-function contentFingerprint(content: unknown): string {
-  if (typeof content === "string") return `s${content.length}`;
-  if (content === null) return "null";
-  if (Array.isArray(content)) {
-    const parts = content.map((part) => {
-      if (part === null || typeof part !== "object") return "o";
-      const record = part as Record<string, unknown>;
-      if (record.type === "text" && typeof record.text === "string") return `t${record.text.length}`;
-      if (
-        record.type === "image" &&
-        typeof record.data === "string" &&
-        typeof record.mimeType === "string"
-      ) {
-        return `i${record.data.length}:${record.mimeType}`;
-      }
-      return "o";
-    });
-    return `a[${parts.join(",")}]`;
+function summaryFromSession(session: StoredSession): SessionSummary {
+  const {
+    messages: _messages,
+    archivedMessages: _archivedMessages,
+    transcript: _transcript,
+    ...summary
+  } = session;
+  return summary;
+}
+
+function parseSummaryFile(
+  value: unknown,
+  expectedId: string,
+): { summary: SessionSummary; sourceSignature: string } {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Session summary is not a JSON object.");
   }
-  return "x";
-}
-
-function messageFingerprint(value: unknown): string {
-  if (value === null || typeof value !== "object") return "invalid";
   const record = value as Record<string, unknown>;
-  const role = typeof record.role === "string" ? record.role : "";
-  const toolCallId = typeof record.tool_call_id === "string" ? record.tool_call_id : "";
-  const calls = Array.isArray(record.tool_calls)
-    ? record.tool_calls
-        .map((call) => {
-          if (call === null || typeof call !== "object") return "o";
-          const callRecord = call as Record<string, unknown>;
-          const fn = callRecord.function;
-          if (fn === null || typeof fn !== "object") return "o";
-          const fnRecord = fn as Record<string, unknown>;
-          const name = typeof fnRecord.name === "string" ? fnRecord.name : "";
-          const args = typeof fnRecord.arguments === "string" ? fnRecord.arguments : "";
-          return `${name}:${args.length}`;
-        })
-        .join(",")
-    : "";
-  return `${role}:${contentFingerprint(record.content)}:${toolCallId}:${calls}`;
+  if (typeof record.sourceSignature !== "string") {
+    throw new Error("Session summary is missing its source signature.");
+  }
+  const parsed = parseStoredSession({
+    ...record,
+    messages: [],
+    transcript: [],
+  });
+  if (parsed.id !== expectedId) {
+    throw new Error("Session summary contains a different session id.");
+  }
+  return {
+    summary: summaryFromSession(parsed),
+    sourceSignature: record.sourceSignature,
+  };
 }
 
-function transcriptFingerprint(value: unknown): string {
-  if (value === null || typeof value !== "object") return "invalid";
-  const record = value as Record<string, unknown>;
-  const id = typeof record.id === "string" ? record.id : "";
-  const role = typeof record.role === "string" ? record.role : "";
-  const text = typeof record.text === "string" ? record.text.length : 0;
-  const images = Array.isArray(record.images)
-    ? record.images
-        .map((image) => {
-          if (image === null || typeof image !== "object") return "o";
-          const imageRecord = image as Record<string, unknown>;
-          const data = typeof imageRecord.data === "string" ? imageRecord.data.length : 0;
-          return `${data}:${typeof imageRecord.mimeType === "string" ? imageRecord.mimeType : ""}`;
-        })
-        .join(",")
-    : "";
-  return `${id}:${role}:${text}:${images}`;
+function itemFingerprint(value: unknown): string {
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(value) ?? String(value);
+  } catch {
+    serialized = String(value);
+  }
+  return NodeCrypto.createHash("sha256").update(serialized).digest("hex");
 }
 
-function fingerprintsFor(field: ArrayField, items: readonly unknown[]): string[] {
-  if (field === "transcript") return items.map(transcriptFingerprint);
-  return items.map(messageFingerprint);
+function fingerprintsFor(_field: ArrayField, items: readonly unknown[]): string[] {
+  return items.map(itemFingerprint);
 }
 
 function computeFingerprints(session: StoredSession): ArrayFingerprints {
@@ -319,6 +333,37 @@ function computeFingerprints(session: StoredSession): ArrayFingerprints {
     archivedMessages: fingerprintsFor("archivedMessages", session.archivedMessages ?? []),
     transcript: fingerprintsFor("transcript", session.transcript),
   };
+}
+
+function commonPrefixSuffix(
+  previousFingerprints: readonly string[],
+  pattern: readonly string[],
+): number {
+  const patternLength = pattern.length;
+  if (patternLength === 0 || previousFingerprints.length === 0) return 0;
+  const prefixTable = new Array<number>(patternLength).fill(0);
+  for (let index = 1; index < patternLength; index++) {
+    let matched = prefixTable[index - 1]!;
+    while (matched > 0 && pattern[index] !== pattern[matched]) {
+      matched = prefixTable[matched - 1]!;
+    }
+    if (pattern[index] === pattern[matched]) matched += 1;
+    prefixTable[index] = matched;
+  }
+  let matched = 0;
+  let fullMatchAtEnd = false;
+  for (let index = 0; index < previousFingerprints.length; index++) {
+    const token = previousFingerprints[index]!;
+    while (matched > 0 && pattern[matched] !== token) {
+      matched = prefixTable[matched - 1]!;
+    }
+    if (pattern[matched] === token) matched += 1;
+    if (matched === patternLength) {
+      if (index === previousFingerprints.length - 1) fullMatchAtEnd = true;
+      matched = prefixTable[matched - 1]!;
+    }
+  }
+  return fullMatchAtEnd ? patternLength : matched;
 }
 
 function buildArrayPatch(
@@ -342,18 +387,12 @@ function buildArrayPatch(
       return { append: nextItems.slice(previousLength).map((item) => item) };
     }
   }
-  for (let drop = 1; drop < previousLength; drop++) {
-    const remaining = previousLength - drop;
-    if (nextLength < remaining) continue;
-    let matches = true;
-    for (let index = 0; index < remaining; index++) {
-      if (previousFingerprints[drop + index] !== nextFingerprints[index]) {
-        matches = false;
-        break;
-      }
-    }
-    if (!matches) continue;
-    const patch: JournalArrayPatch = { dropFront: drop };
+  const remaining = Math.min(
+    commonPrefixSuffix(previousFingerprints, nextFingerprints),
+    previousLength - 1,
+  );
+  if (remaining > 0) {
+    const patch: JournalArrayPatch = { dropFront: previousLength - remaining };
     if (nextLength > remaining) {
       patch.append = nextItems.slice(remaining).map((item) => item);
     }
@@ -363,11 +402,11 @@ function buildArrayPatch(
 }
 
 function buildJournalRecord(
-  previousState: StoredSession,
+  previousMeta: Record<string, unknown>,
   previousFingerprints: ArrayFingerprints,
   nextState: StoredSession,
+  nextFingerprints: ArrayFingerprints,
 ): Omit<JournalRecord, "v"> | undefined {
-  const previousMeta = metaFromSession(previousState);
   const nextMeta = metaFromSession(nextState);
   const meta: Record<string, unknown> = {};
   const removed: string[] = [];
@@ -391,22 +430,17 @@ function buildJournalRecord(
   }
   const arrays: Partial<Record<ArrayField, JournalArrayPatch>> = {};
   for (const field of ARRAY_FIELDS) {
-    const previousItems =
-      field === "messages"
-        ? previousState.messages
-        : field === "transcript"
-          ? previousState.transcript
-          : (previousState.archivedMessages ?? []);
     const nextItems =
       field === "messages"
         ? nextState.messages
         : field === "transcript"
           ? nextState.transcript
           : (nextState.archivedMessages ?? []);
-    const previousFp = previousFingerprints[field];
-    const fpBase = previousItems.length === previousFp.length ? previousFp : fingerprintsFor(field, previousItems);
-    const nextFp = fingerprintsFor(field, nextItems);
-    const patch = buildArrayPatch(fpBase, nextItems, nextFp);
+    const patch = buildArrayPatch(
+      previousFingerprints[field],
+      nextItems,
+      nextFingerprints[field],
+    );
     if (patch !== undefined) arrays[field] = patch;
   }
   const result: Omit<JournalRecord, "v"> = {};
@@ -543,10 +577,11 @@ function writeSnapshotAtomic(
   filePath: string,
   session: StoredSession,
   fsync: boolean,
+  generation: number,
 ): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tempPath = `${filePath}.${process.pid}.${Date.now().toString(36)}.tmp`;
-  const text = JSON.stringify(session, null, 2);
+  const text = JSON.stringify({ ...session, [SNAPSHOT_GENERATION_KEY]: generation }, null, 2);
   if (fsync) {
     const fd = fs.openSync(tempPath, "w");
     try {
@@ -581,6 +616,27 @@ function writeSnapshotAtomic(
   }
 }
 
+function appendJournalRecord(journalPath: string, line: string): void {
+  try {
+    const stat = fs.statSync(journalPath);
+    if (stat.size > 0) {
+      const fd = fs.openSync(journalPath, "r+");
+      try {
+        const lastByte = Buffer.alloc(1);
+        fs.readSync(fd, lastByte, 0, 1, stat.size - 1);
+        if (lastByte[0] !== 0x0a) {
+          fs.writeSync(fd, Buffer.from("\n"), 0, 1, stat.size);
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  fs.appendFileSync(journalPath, line, "utf8");
+}
+
 export class SessionStore {
   private readonly sessionsDir: string;
   private readonly lockTimeoutMs: number;
@@ -607,8 +663,53 @@ export class SessionStore {
     return path.join(this.sessionsDir, `${id}.jsonl`);
   }
 
+  private summaryPath(id: string): string {
+    return path.join(this.sessionsDir, `${id}.json.meta`);
+  }
+
   private lockPath(id: string): string {
     return path.join(this.sessionsDir, `${id}.json.lock`);
+  }
+
+  private writeSummary(id: string, session: StoredSession, sourceSignature: string): void {
+    try {
+      const target = this.summaryPath(id);
+      const tempPath = `${target}.${process.pid}.${NodeCrypto.randomUUID()}.tmp`;
+      const text = JSON.stringify(
+        { ...summaryFromSession(session), sourceSignature },
+        null,
+        2,
+      );
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(tempPath, text, "utf8");
+      try {
+        fs.renameSync(tempPath, target);
+      } catch {
+        fs.writeFileSync(target, text, "utf8");
+        try {
+          fs.unlinkSync(tempPath);
+        } catch {
+          // The temp file may already be gone.
+        }
+      }
+    } catch {
+      // The summary is an index; listing falls back to the session snapshot if it cannot be written.
+    }
+  }
+
+  private readSummary(id: string): SessionSummary {
+    const signature = this.fileSignature(id);
+    try {
+      const raw: unknown = JSON.parse(fs.readFileSync(this.summaryPath(id), "utf8"));
+      const parsed = parseSummaryFile(raw, id);
+      if (parsed.sourceSignature === signature) return parsed.summary;
+    } catch {
+      // Missing or stale summary; rebuild it from the snapshot and journal below.
+    }
+    const result = this.readCompositeLocked(id, false);
+    const summary = summaryFromSession(result.state);
+    this.writeSummary(id, result.state, result.signature);
+    return summary;
   }
 
   private withLock<T>(id: string, fn: () => T): T {
@@ -642,22 +743,28 @@ export class SessionStore {
     id: string,
     state: StoredSession,
     signature: string,
-    fingerprints?: ArrayFingerprints,
-    journalRecords = 0,
+    fingerprints: ArrayFingerprints,
+    journalRecords: number,
+    generation: number,
   ): void {
     this.cache.set(id, {
-      state: cloneStoredState(state),
-      fingerprints: fingerprints ?? computeFingerprints(state),
+      meta: structuredClone(metaFromSession(state)),
+      fingerprints,
       signature,
       journalRecords,
+      generation,
     });
   }
 
-  private readCompositeLocked(id: string): {
+  private readCompositeLocked(
+    id: string,
+    repairJournal = true,
+  ): {
     state: StoredSession;
     fingerprints: ArrayFingerprints;
     signature: string;
     journalRecords: number;
+    generation: number;
   } {
     const snapshotPath = this.snapshotPath(id);
     let text: string;
@@ -677,6 +784,14 @@ export class SessionStore {
         `Session ${id} is corrupt: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+    const rawGeneration =
+      parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)[SNAPSHOT_GENERATION_KEY]
+        : undefined;
+    const generation =
+      typeof rawGeneration === "number" && Number.isInteger(rawGeneration) && rawGeneration >= 0
+        ? rawGeneration
+        : 0;
     let base = parseStoredSession(parsed);
     if (base.id !== id) {
       throw new Error(`Session file ${snapshotPath} contains a different session id.`);
@@ -691,13 +806,16 @@ export class SessionStore {
     }
     if (journalText !== undefined && journalText.length > 0) {
       const lines = journalText.split(/\r?\n/u);
+      const validLines: string[] = [];
+      let rewriteJournal = journalText.includes("\r") || !journalText.endsWith("\n");
       for (const line of lines) {
         if (line.trim().length === 0) continue;
         let record: unknown;
         try {
           record = JSON.parse(line);
         } catch {
-          // Ignore a partial trailing line from an interrupted append.
+          // Discard a partial trailing line from an interrupted append.
+          rewriteJournal = true;
           break;
         }
         if (
@@ -706,10 +824,32 @@ export class SessionStore {
           Array.isArray(record) ||
           (record as { v?: unknown }).v !== 1
         ) {
+          rewriteJournal = true;
           break;
         }
-        applyJournalRecord(base, record as JournalRecord);
+        const journalRecord = record as JournalRecord;
+        const recordGeneration =
+          typeof journalRecord.g === "number" &&
+          Number.isInteger(journalRecord.g) &&
+          journalRecord.g >= 0
+            ? journalRecord.g
+            : 0;
+        if (recordGeneration < generation) {
+          // A crash during compaction can leave stale pre-snapshot records behind.
+          rewriteJournal = true;
+          continue;
+        }
+        if (recordGeneration > generation) {
+          rewriteJournal = true;
+          break;
+        }
+        applyJournalRecord(base, journalRecord);
         journalRecords += 1;
+        validLines.push(JSON.stringify(journalRecord));
+      }
+      if (rewriteJournal && repairJournal) {
+        const repaired = validLines.length > 0 ? `${validLines.join("\n")}\n` : "";
+        fs.writeFileSync(journalPath, repaired, "utf8");
       }
       base = parseStoredSession(base);
     }
@@ -719,6 +859,7 @@ export class SessionStore {
       fingerprints: computeFingerprints(state),
       signature: this.fileSignature(id),
       journalRecords,
+      generation,
     };
   }
 
@@ -728,12 +869,20 @@ export class SessionStore {
     }
     return this.withLock(id, () => {
       const result = this.readCompositeLocked(id);
-      this.remember(id, result.state, result.signature, result.fingerprints, result.journalRecords);
+      this.writeSummary(id, result.state, result.signature);
+      this.remember(
+        id,
+        result.state,
+        result.signature,
+        result.fingerprints,
+        result.journalRecords,
+        result.generation,
+      );
       return result.state;
     });
   }
 
-  list(): StoredSession[] {
+  list(): SessionSummary[] {
     let names: string[];
     try {
       names = fs.readdirSync(this.sessionsDir);
@@ -741,13 +890,13 @@ export class SessionStore {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw error;
     }
-    const sessions: StoredSession[] = [];
+    const sessions: SessionSummary[] = [];
     for (const name of names) {
       if (!name.endsWith(".json")) continue;
       const id = name.slice(0, -5);
       if (!SESSION_ID_PATTERN.test(id)) continue;
       try {
-        sessions.push(this.load(id));
+        sessions.push(this.readSummary(id));
       } catch {
         // Skip corrupt or unreadable session files instead of failing the list.
       }
@@ -776,6 +925,11 @@ export class SessionStore {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
+      try {
+        fs.unlinkSync(this.summaryPath(id));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
       this.cache.delete(id);
       return removed;
     });
@@ -791,23 +945,34 @@ export class SessionStore {
       const journalPath = this.journalPath(id);
       const snapshotExists = fs.existsSync(snapshotPath);
       if (!snapshotExists) {
-        writeSnapshotAtomic(snapshotPath, session, this.snapshotFsync);
+        const generation = 1;
+        writeSnapshotAtomic(snapshotPath, session, this.snapshotFsync, generation);
         try {
           fs.unlinkSync(journalPath);
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
-        this.remember(id, session, this.fileSignature(id));
+        const signature = this.fileSignature(id);
+        this.writeSummary(id, session, signature);
+        this.remember(
+          id,
+          session,
+          signature,
+          computeFingerprints(session),
+          0,
+          generation,
+        );
         return;
       }
       let entry = this.cache.get(id);
       if (entry === undefined) {
         const loaded = this.readCompositeLocked(id);
         entry = {
-          state: cloneStoredState(loaded.state),
+          meta: structuredClone(metaFromSession(loaded.state)),
           fingerprints: loaded.fingerprints,
           signature: loaded.signature,
           journalRecords: loaded.journalRecords,
+          generation: loaded.generation,
         };
         this.cache.set(id, entry);
       }
@@ -817,10 +982,19 @@ export class SessionStore {
           `Session ${id} changed on disk since it was loaded. Reload it before saving again.`,
         );
       }
-      const diff = buildJournalRecord(entry.state, entry.fingerprints, session);
-      if (diff === undefined) return;
-      const record: JournalRecord = { v: 1, ...diff };
-      fs.appendFileSync(journalPath, `${JSON.stringify(record)}\n`, "utf8");
+      const nextFingerprints = computeFingerprints(session);
+      const diff = buildJournalRecord(
+        entry.meta,
+        entry.fingerprints,
+        session,
+        nextFingerprints,
+      );
+      if (diff === undefined) {
+        this.writeSummary(id, session, currentSignature);
+        return;
+      }
+      const record: JournalRecord = { v: 1, g: entry.generation, ...diff };
+      appendJournalRecord(journalPath, `${JSON.stringify(record)}\n`);
       const records = entry.journalRecords + 1;
       let journalStat: fs.Stats | undefined;
       try {
@@ -832,16 +1006,35 @@ export class SessionStore {
         records >= this.journalMaxRecords ||
         (journalStat !== undefined && journalStat.size >= this.journalMaxBytes);
       if (shouldCompact) {
-        writeSnapshotAtomic(snapshotPath, session, this.snapshotFsync);
+        const nextGeneration = entry.generation + 1;
+        writeSnapshotAtomic(snapshotPath, session, this.snapshotFsync, nextGeneration);
         try {
           fs.unlinkSync(journalPath);
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
-        this.remember(id, session, this.fileSignature(id), undefined, 0);
+        const signature = this.fileSignature(id);
+        this.writeSummary(id, session, signature);
+        this.remember(
+          id,
+          session,
+          signature,
+          nextFingerprints,
+          0,
+          nextGeneration,
+        );
         return;
       }
-      this.remember(id, session, this.fileSignature(id), undefined, records);
+      const signature = this.fileSignature(id);
+      this.writeSummary(id, session, signature);
+      this.remember(
+        id,
+        session,
+        signature,
+        nextFingerprints,
+        records,
+        entry.generation,
+      );
     });
   }
 }

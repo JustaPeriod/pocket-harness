@@ -25,6 +25,8 @@ export type WireContent = string | WireContentPart[] | null;
 export interface WireMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: WireContent;
+  /** Internal provenance for tool images represented as user messages to providers. */
+  origin?: "tool";
   tool_calls?: WireToolCall[];
   tool_call_id?: string;
   reasoning_items?: unknown[];
@@ -193,6 +195,7 @@ export interface McpToolBinding {
   mcpName: string;
   title: string;
   kind: ToolKind;
+  requiresPermission?: boolean;
   definition: ToolDefinition;
   call(
     args: Record<string, unknown>,

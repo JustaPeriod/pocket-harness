@@ -268,7 +268,7 @@ export function splitCompletedHistory(
   if (messages.length === 0) return { older: [], recent: [] };
   const turnStarts: number[] = [];
   for (let index = 0; index < messages.length; index++) {
-    if (messages[index]!.role === "user") turnStarts.push(index);
+    if (messages[index]!.role === "user" && messages[index]!.origin !== "tool") turnStarts.push(index);
   }
   if (turnStarts.length === 0 || keepRecentTokens <= 0) {
     return { older: [...messages], recent: [] };
