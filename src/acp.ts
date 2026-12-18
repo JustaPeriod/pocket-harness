@@ -15,9 +15,9 @@ import {
 } from "./config.js";
 import { effectiveContextWindow } from "./context.js";
 import { discoverCommands } from "./extensibility.js";
-import { LlmError } from "./llm.js";
+import { LlmError, normalizeAudioMime, streamChatCompletion, toTokenUsage } from "./llm.js";
 import { McpManager, type McpRoot, type McpServerSpec } from "./mcp.js";
-import { SessionNotFoundError, SessionStore, type StoredCursor } from "./sessionStore.js";
+import { isValidAttachmentData, SessionAttachmentLimitError, SessionNotFoundError, SessionStore, type StoredCursor } from "./sessionStore.js";
 import type {
   AgentEvent,
   AgentHost,
@@ -26,9 +26,10 @@ import type {
   ElicitationResponse,
   PermissionOutcome,
   PromptContent,
+  TokenUsage,
   ToolContent,
   ToolLocation,
-  WireImage,
+  WireContentPart,
 } from "./types.js";
 import { APP_NAME, APP_TITLE, VERSION } from "./version.js";
 import { WorkspaceError } from "./workspace.js";
@@ -54,13 +55,23 @@ function asLocations(locations: ToolLocation[]): acp.ToolCallLocation[] {
   return locations as unknown as acp.ToolCallLocation[];
 }
 
-function promptToContent(blocks: acp.ContentBlock[]): PromptContent {
-  const parts: string[] = [];
-  const images: WireImage[] = [];
+function promptToContent(blocks: acp.ContentBlock[], apiStyle: HarnessConfig["apiStyle"]): PromptContent {
+  const parts: WireContentPart[] = [];
+  const addText = (text: string): void => { parts.push({ type: "text", text }); };
+  const addAudio = (data: string, mimeType: string, uri?: string): void => {
+    const mime = normalizeAudioMime(mimeType);
+    if (mime === undefined || (apiStyle === "chat" && mime !== "audio/wav" && mime !== "audio/mpeg")) {
+      throw acp.RequestError.invalidParams({ mimeType }, apiStyle === "chat"
+        ? "Chat Completions supports WAV and MP3 audio attachments."
+        : "Responses audio attachments must be WAV, MP3, M4A, WebM, or Ogg.");
+    }
+    validateAttachmentData(data, mimeType);
+    parts.push({ type: "audio", data, mimeType, ...(uri === undefined ? {} : { uri }) });
+  };
   for (const block of blocks) {
     switch (block.type) {
       case "text":
-        parts.push(block.text);
+        addText(block.text);
         break;
       case "image": {
         if (typeof block.data !== "string" || typeof block.mimeType !== "string") {
@@ -69,32 +80,56 @@ function promptToContent(blocks: acp.ContentBlock[]): PromptContent {
             "Image content must include base64 data and a mimeType.",
           );
         }
-        images.push({ data: block.data, mimeType: block.mimeType });
+        parts.push({ type: "image", data: block.data, mimeType: block.mimeType });
         break;
       }
+      case "audio":
+        addAudio(block.data, block.mimeType);
+        break;
       case "resource_link": {
         const details = [`[Linked resource: ${block.name}]`, `URI: ${block.uri}`];
         if (block.description) details.push(`Description: ${block.description}`);
         if (block.mimeType) details.push(`MIME type: ${block.mimeType}`);
-        parts.push(details.join("\n"));
+        addText(details.join("\n"));
         break;
       }
       case "resource": {
         const resource = block.resource;
         if ("text" in resource && typeof resource.text === "string") {
-          parts.push(`[Embedded resource: ${resource.uri}]\n${resource.text}`);
+          addText(`[Embedded resource: ${resource.uri}]\n${resource.text}`);
         } else if ("blob" in resource && typeof resource.blob === "string") {
-          const mime = resource.mimeType ?? "binary";
+          const mime = resource.mimeType ?? (resource.uri.toLowerCase().split(/[?#]/u)[0]?.endsWith(".pdf") ? "application/pdf" : "application/octet-stream");
           if (mime.startsWith("image/")) {
-            images.push({ mimeType: mime, data: resource.blob });
+            parts.push({ type: "image", mimeType: mime, data: resource.blob });
+          } else if (mime.startsWith("audio/")) {
+            addAudio(resource.blob, mime, resource.uri);
           } else {
-            throw acp.RequestError.invalidParams(
-              { mimeType: mime },
-              `Embedded binary resources of type ${mime} are not supported.`,
-            );
+            if (apiStyle === "chat" && mime !== "application/pdf") {
+              throw acp.RequestError.invalidParams({ mimeType: mime }, "Chat Completions supports PDF file attachments; use Responses for other file types.");
+            }
+            validateAttachmentData(resource.blob, mime);
+            const rawName = resource.uri.split(/[?#]/u)[0]?.split(/[\\/]/u).at(-1) ?? "";
+            let filename: string;
+            try { filename = decodeURIComponent(rawName); } catch { filename = rawName; }
+            filename = filename.replace(/[\\/<>:"|?*\x00-\x1f\x7f]/gu, "_") || "attachment";
+            const extensions: Record<string, string> = {
+              "application/pdf": ".pdf",
+              "application/msword": ".doc",
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+              "application/vnd.ms-excel": ".xls",
+              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+              "application/vnd.ms-powerpoint": ".ppt",
+              "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+              "application/rtf": ".rtf",
+              "application/json": ".json",
+              "text/csv": ".csv",
+            };
+            const extension = extensions[mime];
+            if (extension !== undefined && !filename.toLowerCase().endsWith(extension)) filename += extension;
+            parts.push({ type: "file", mimeType: mime, data: resource.blob, uri: resource.uri, filename });
           }
         } else {
-          parts.push(
+          addText(
             `[Embedded resource: ${String((resource as { uri?: unknown }).uri ?? "unknown")}]`,
           );
         }
@@ -109,7 +144,17 @@ function promptToContent(blocks: acp.ContentBlock[]): PromptContent {
       }
     }
   }
-  return { text: parts.join("\n\n"), images };
+  const text = parts.filter((part): part is Extract<WireContentPart, { type: "text" }> => part.type === "text").map((part) => part.text).join("\n\n");
+  if (parts.some((part) => part.type === "audio" || part.type === "file")) return { text, parts };
+  const images = parts.filter((part): part is Extract<WireContentPart, { type: "image" }> => part.type === "image")
+    .map(({ data, mimeType }) => ({ data, mimeType }));
+  return { text, images };
+}
+
+function validateAttachmentData(data: string, mimeType: string): void {
+  if (!isValidAttachmentData(data)) {
+    throw acp.RequestError.invalidParams({ mimeType }, "Attachment data must be nonempty base64.");
+  }
 }
 
 function parseClientSystemPrompt(
@@ -174,6 +219,7 @@ interface AcpHostOptions {
   supportsCursors: boolean;
   supportsPrivateRewind: boolean;
   supportsMcpAttribution: boolean;
+  supportsTokenUsage: boolean;
   cursorDelivery?: AcpCursorDelivery;
   replay?: boolean;
 }
@@ -192,10 +238,20 @@ function makeAcpHost(
   const host: AgentHost = {
     ...(options.supportsMcpAttribution ? { mcpSessionId: sessionId } : {}),
     async emit(event: AgentEvent): Promise<void> {
-      if (session !== undefined && !options.replay && event.type !== "usage_update") {
+      const ephemeralUsage = event.type === "token_usage" ||
+        (event.type === "subagent_event" && event.event.type === "token_usage");
+      if (session !== undefined && !options.replay && event.type !== "usage_update" && !ephemeralUsage) {
         session.transcript.push({ id: NodeCrypto.randomUUID(), role: "event", text: "", event: structuredClone(event) });
       }
       switch (event.type) {
+        case "token_usage":
+          if (options.supportsTokenUsage && !options.replay) {
+            await client.notify("session/update", {
+              sessionId,
+              update: { sessionUpdate: "token_usage", usage: event.usage, ...(event.model === undefined ? {} : { model: event.model }) },
+            } as never);
+          }
+          return;
         case "subagent_update":
           if (options.supportsSubagents) {
             await notifyUpdate({
@@ -696,6 +752,7 @@ function sessionCwdKey(cwd: string): string {
 
 function toInternalError(error: unknown): Error {
   if (error instanceof acp.RequestError) return error;
+  if (error instanceof SessionAttachmentLimitError) return acp.RequestError.invalidParams(undefined, error.message);
   if (error instanceof WorkspaceError) {
     return new acp.RequestError(-32602, error.message, { detail: error.message });
   }
@@ -726,7 +783,80 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   let clientSupportsSubagents = false;
   let clientSupportsCursors = false;
   let clientSupportsPrivateRewind = false;
+  let clientSupportsTokenUsage = false;
+  let clientSupportsPromptSuggestions = false;
   let clientIsLegacyT3 = false;
+  const suggestionJobs = new Map<string, AbortController>();
+  const visibleSuggestions = new Set<string>();
+  const pendingSamplingUsage = new WeakMap<AgentSession, Array<{ usage: TokenUsage; model?: string }>>();
+
+  const cancelSuggestions = (sessionId: string): boolean => {
+    suggestionJobs.get(sessionId)?.abort();
+    suggestionJobs.delete(sessionId);
+    return visibleSuggestions.delete(sessionId);
+  };
+
+  const sendSuggestionsCleared = async (sessionId: string, client: acp.AgentContext, wasVisible: boolean): Promise<void> => {
+    if (wasVisible && clientSupportsPromptSuggestions) {
+      await client.notify("session/update", { sessionId, update: { sessionUpdate: "prompt_suggestions_update", suggestions: [] } });
+    }
+  };
+
+  const publishSuggestions = (session: AgentSession, client: acp.AgentContext): void => {
+    if (!clientSupportsPromptSuggestions || session.deleted === true || sessions.get(session.id) !== session) return;
+    cancelSuggestions(session.id);
+    const controller = new AbortController();
+    suggestionJobs.set(session.id, controller);
+    const history = session.transcript
+      .filter((entry) => (entry.role === "user" || entry.role === "assistant") && entry.text.trim().length > 0)
+      .slice(-8)
+      .map((entry) => ({ role: entry.role as "user" | "assistant", content: entry.text.slice(0, 8000) }));
+    const requestConfig: HarnessConfig = {
+      ...config,
+      model: session.model,
+      reasoningEffort: session.reasoningEffort,
+      maxTokens: Math.min(config.maxTokens ?? 160, 160),
+      previousResponseId: undefined,
+      responsesPreviousResponseId: false,
+    };
+    setImmediate(() => {
+      if (controller.signal.aborted || suggestionJobs.get(session.id) !== controller) return;
+      void (async () => {
+        try {
+          const result = await streamChatCompletion(requestConfig, [
+            { role: "system", content: "Predict up to three short, plausible next user prompts for this conversation. Return only a JSON array of strings. Do not answer the conversation." },
+            ...history,
+            { role: "user", content: "Return the predicted next prompts as a JSON array of strings." },
+          ], [], controller.signal, () => {});
+          if (controller.signal.aborted || suggestionJobs.get(session.id) !== controller || sessions.get(session.id) !== session) return;
+          const usage = toTokenUsage(result.usage);
+          if (clientSupportsTokenUsage && usage !== undefined) {
+            await client.notify("session/update", {
+              sessionId: session.id,
+              update: { sessionUpdate: "token_usage", usage, ...(result.model === undefined ? {} : { model: result.model }) },
+            } as never);
+          }
+          if (controller.signal.aborted || suggestionJobs.get(session.id) !== controller || sessions.get(session.id) !== session) return;
+          let parsed: unknown;
+          try { parsed = JSON.parse(result.content.trim().replace(/^```(?:json)?\s*/iu, "").replace(/\s*```$/u, "")); }
+          catch { return; }
+          if (!Array.isArray(parsed)) return;
+          const texts = [...new Set(parsed.filter((value): value is string => typeof value === "string")
+            .map((value) => value.trim()).filter((value) => value.length > 0 && value.length <= 500))].slice(0, 3);
+          if (texts.length === 0) return;
+          visibleSuggestions.add(session.id);
+          await client.notify("session/update", {
+            sessionId: session.id,
+            update: { sessionUpdate: "prompt_suggestions_update", suggestions: texts.map((text) => ({ prompt: [{ type: "text", text }] })) },
+          });
+        } catch (error) {
+          if (!controller.signal.aborted) debugLog(config, `Could not generate prompt suggestions: ${errorMessage(error)}`);
+        } finally {
+          if (suggestionJobs.get(session.id) === controller) suggestionJobs.delete(session.id);
+        }
+      })();
+    });
+  };
 
   const cursorDeliveryFor = (sessionId: string): AcpCursorDelivery => {
     let delivery = cursorDeliveries.get(sessionId);
@@ -737,9 +867,25 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     return delivery;
   };
 
-  const activateMcpAfterResponse = (session: AgentSession): void => {
+  const sendSamplingUsage = async (sessionId: string, client: acp.AgentContext, event: { usage: TokenUsage; model?: string }): Promise<void> => {
+    await client.notify("session/update", {
+      sessionId,
+      update: { sessionUpdate: "token_usage", usage: event.usage, ...(event.model === undefined ? {} : { model: event.model }) },
+    } as never);
+  };
+
+  const activateMcpAfterResponse = (session: AgentSession, client: acp.AgentContext): void => {
     setImmediate(() => {
-      if (sessions.get(session.id) === session) mcpActiveSessions.add(session.id);
+      if (sessions.get(session.id) !== session) return;
+      mcpActiveSessions.add(session.id);
+      const pending = pendingSamplingUsage.get(session) ?? [];
+      pendingSamplingUsage.delete(session);
+      void (async () => {
+        for (const event of pending) {
+          if (sessions.get(session.id) !== session || !mcpActiveSessions.has(session.id)) break;
+          await sendSamplingUsage(session.id, client, event);
+        }
+      })().catch((error: unknown) => debugLog(config, `Could not report MCP sampling usage: ${errorMessage(error)}`));
     });
   };
 
@@ -770,7 +916,19 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           allowLegacyT3: clientIsLegacyT3,
         },
         onConnectionFailure: (name) => { failedServers.push(name); },
-        sampling: (request, signal) => core.sampleMcp(session, request, signal),
+        sampling: (request, signal) => core.sampleMcp(session, request, signal, async (result) => {
+          const usage = toTokenUsage(result.usage);
+          if (clientSupportsTokenUsage && usage !== undefined) {
+            const event = { usage, ...(result.model === undefined ? {} : { model: result.model }) };
+            if (sessions.get(session.id) === session && mcpActiveSessions.has(session.id)) {
+              await sendSamplingUsage(session.id, client, event);
+            } else {
+              const pending = pendingSamplingUsage.get(session) ?? [];
+              pending.push(event);
+              pendingSamplingUsage.set(session, pending);
+            }
+          }
+        }),
         onToolsChanged: (bindings) => {
           session.mcpTools = bindings;
         },
@@ -814,6 +972,39 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     }
   };
 
+  const closeSession = (sessionId: string): boolean => {
+    const wasVisible = cancelSuggestions(sessionId);
+    const active = sessions.get(sessionId);
+    if (active !== undefined) core.cancelBackgroundWork(active);
+    activePrompts.get(sessionId)?.controller.abort();
+    sessions.delete(sessionId);
+    mcpActiveSessions.delete(sessionId);
+    cursorDeliveries.delete(sessionId);
+    mcpManager.closeSession(sessionId);
+    return wasVisible;
+  };
+
+  const setArchived = (sessionId: string, archived: boolean): boolean => {
+    ensureNotSubagent(sessionId);
+    ensureNoSessionTransition(sessionId);
+    let stored;
+    try {
+      stored = store.load(sessionId);
+      if ((stored.archived === true) !== archived) {
+        stored.archived = archived;
+        store.save(stored);
+      }
+    } catch (error) {
+      if (error instanceof SessionNotFoundError) throw acp.RequestError.sessionNotFound(sessionId);
+      throw toInternalError(error);
+    }
+    // A cancelled prompt can still be settling after close. Keep that same
+    // object in sync so its final save cannot undo the archive transition.
+    const active = sessions.get(sessionId) ?? activePrompts.get(sessionId)?.session;
+    if (active !== undefined) active.archived = archived;
+    return archived ? closeSession(sessionId) : false;
+  };
+
   const replaceSession = async (session: AgentSession, servers: readonly acp.McpServer[] | null | undefined, client: acp.AgentContext): Promise<void> => {
     const stagedId = `staged:${NodeCrypto.randomUUID()}`;
     try {
@@ -826,8 +1017,10 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     }
     const existing = sessions.get(session.id);
     if (existing !== undefined) core.cancelBackgroundWork(existing);
+    const wasVisible = cancelSuggestions(session.id);
     mcpActiveSessions.delete(session.id);
     sessions.set(session.id, session);
+    await sendSuggestionsCleared(session.id, client, wasVisible);
   };
 
   const getSession = (sessionId: string): AgentSession => {
@@ -904,6 +1097,10 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       clientIsLegacyT3 = context.params.clientInfo?.name === "t3-code";
       clientSupportsSubagents = context.params.clientCapabilities?.subagents != null;
       clientSupportsCursors = context.params.clientCapabilities?.session?.cursors != null;
+      const sessionCapabilities = context.params.clientCapabilities?.session;
+      clientSupportsTokenUsage = sessionCapabilities?._meta?.["pocket-harness:tokenUsage"] === true ||
+        isRecord((sessionCapabilities as unknown as Record<string, unknown> | undefined)?.tokenUsage);
+      clientSupportsPromptSuggestions = sessionCapabilities?.promptSuggestions != null;
       const metadata = context.params.clientCapabilities?._meta;
       const jetbrains = isRecord(metadata?.jetbrains) ? metadata.jetbrains : {};
       const air = isRecord(jetbrains.air) ? jetbrains.air : {};
@@ -920,7 +1117,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         mcpCapabilities: { http: true, sse: true, acp: true },
         promptCapabilities: {
           image: true,
-          audio: false,
+          audio: true,
           embeddedContext: true,
         },
         sessionCapabilities: {
@@ -928,6 +1125,8 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           delete: {},
           resume: {},
           close: {},
+          archive: {},
+          status: {},
           title: {},
           fork: {},
           additionalDirectories: {},
@@ -970,7 +1169,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       applyModelMetadata(session, config, models);
       core.persistSession(session);
       await publishAvailableCommands(context.client, session);
-      activateMcpAfterResponse(session);
+      activateMcpAfterResponse(session, context.client);
       return {
         sessionId: session.id,
         configOptions,
@@ -997,6 +1196,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         supportsCursors: clientSupportsCursors,
         supportsPrivateRewind: clientSupportsPrivateRewind,
         supportsMcpAttribution: false,
+        supportsTokenUsage: clientSupportsTokenUsage,
         cursorDelivery,
         replay: true,
       });
@@ -1017,7 +1217,18 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           continue;
         }
         const sessionUpdate = entry.role === "user" ? "user_message_chunk" : "agent_message_chunk";
-        if (entry.text.length > 0 || (entry.images ?? []).length === 0) {
+        if (entry.parts !== undefined) {
+          for (const part of entry.parts) {
+            const content: acp.ContentBlock = part.type === "file" || (part.type === "audio" && part.uri !== undefined)
+              ? { type: "resource", resource: { uri: part.uri!, mimeType: part.mimeType, blob: part.data } }
+              : part.type === "text" ? { type: "text", text: part.text }
+                : { type: part.type, data: part.data, mimeType: part.mimeType };
+            await context.client.notify("session/update", {
+              _meta: { isReplay: true }, sessionId: session.id,
+              update: { sessionUpdate, messageId: entry.id, content },
+            });
+          }
+        } else if (entry.text.length > 0 || (entry.images ?? []).length === 0) {
           await context.client.notify("session/update", {
             _meta: { isReplay: true },
             sessionId: session.id,
@@ -1058,7 +1269,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       if (session.todos !== undefined) await replayHost.emit({ type: "plan_update", todos: session.todos });
       await publishAvailableCommands(context.client, session);
       await publishSessionUsage(context.client, session);
-      activateMcpAfterResponse(session);
+      activateMcpAfterResponse(session, context.client);
       return { configOptions };
     }))
     .onRequest("session/resume", async (context) => withSessionTransition(context.params.sessionId, async () => {
@@ -1074,7 +1285,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       core.persistSession(session);
       await publishAvailableCommands(context.client, session);
       await publishSessionUsage(context.client, session);
-      activateMcpAfterResponse(session);
+      activateMcpAfterResponse(session, context.client);
       return { configOptions };
     }))
     .onRequest("session/set_config_option", async (context) => {
@@ -1152,7 +1363,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         });
       }
       const session = getSession(sessionId);
-      const content = promptToContent(prompt);
+      const content = promptToContent(prompt, config.apiStyle);
       const controller = new AbortController();
       const abortFromRequest = () => controller.abort();
       if (context.signal.aborted) {
@@ -1162,6 +1373,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       }
       activePrompts.set(sessionId, { controller, session });
       try {
+        await sendSuggestionsCleared(sessionId, context.client, cancelSuggestions(sessionId));
         const host = makeAcpHost(context.client, sessionId, config, {
             supportsCompaction: clientSupportsCompaction,
             supportsElicitationForm: clientSupportsElicitationForm,
@@ -1170,10 +1382,12 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
             supportsCursors: clientSupportsCursors,
             supportsPrivateRewind: clientSupportsPrivateRewind,
             supportsMcpAttribution: mcpActiveSessions.has(sessionId),
+            supportsTokenUsage: clientSupportsTokenUsage,
             cursorDelivery: cursorDeliveryFor(sessionId),
           }, session);
         const stopReason = await core.prompt(session, content, host, controller.signal);
         await core.publishEndCursor(session, host);
+        if (stopReason === "end_turn" && !controller.signal.aborted) publishSuggestions(session, context.client);
         return { stopReason };
       } catch (error) {
         if (controller.signal.aborted && !(error instanceof acp.RequestError)) {
@@ -1189,6 +1403,10 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     })
     .onRequest("session/list", (context) => {
       const cwd = context.params.cwd;
+      const archived = context.params.archived ?? "exclude";
+      if (!["exclude", "include", "only"].includes(archived)) {
+        throw acp.RequestError.invalidParams({ archived }, "Unsupported session archive filter.");
+      }
       if (cwd !== undefined && cwd !== null && typeof cwd !== "string") {
         throw acp.RequestError.invalidParams({ cwd }, "cwd must be a string.");
       }
@@ -1205,6 +1423,8 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       }
       const all = store.list().filter((session) => {
         if (session.subagentParentSessionId !== undefined) return false;
+        if (archived === "exclude" && session.archived === true) return false;
+        if (archived === "only" && session.archived !== true) return false;
         if (typeof cwd !== "string") return true;
         return sessionCwdKey(session.cwd) === sessionCwdKey(cwd);
       });
@@ -1218,12 +1438,33 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
             ? { additionalDirectories: session.additionalDirectories }
             : {}),
           ...(session.title === undefined ? {} : { title: session.title }),
+          archived: session.archived === true,
           updatedAt: session.updatedAt,
         })),
         ...(nextOffset < all.length ? { nextCursor: String(nextOffset) } : {}),
       };
     })
-    .onRequest("session/delete", (context) => {
+    .onRequest("session/status", (context) => {
+      const { sessionId } = context.params;
+      if (sessions.has(sessionId)) return { status: "open" as const };
+      for (const { session } of activePrompts.values()) {
+        if ([...(session.activeSubagents ?? [])].some((child) => child.id === sessionId)) {
+          return { status: "open" as const };
+        }
+      }
+      if (!store.exists(sessionId)) throw acp.RequestError.sessionNotFound(sessionId);
+      return { status: "saved" as const };
+    })
+    .onRequest("session/archive", async (context) => {
+      const wasVisible = setArchived(context.params.sessionId, true);
+      await sendSuggestionsCleared(context.params.sessionId, context.client, wasVisible);
+      return {};
+    })
+    .onRequest("session/unarchive", (context) => {
+      setArchived(context.params.sessionId, false);
+      return {};
+    })
+    .onRequest("session/delete", async (context) => {
       const sessionId = context.params.sessionId;
       ensureNotSubagent(sessionId);
       ensureNoSessionTransition(sessionId);
@@ -1238,6 +1479,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         }
       }
       activePrompts.get(sessionId)?.controller.abort();
+      const wasVisible = cancelSuggestions(sessionId);
       sessions.delete(sessionId);
       mcpActiveSessions.delete(sessionId);
       cursorDeliveries.delete(sessionId);
@@ -1248,20 +1490,16 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       } catch (error) {
         throw toInternalError(error);
       }
+      await sendSuggestionsCleared(sessionId, context.client, wasVisible);
       return {};
     })
-    .onRequest("session/close", (context) => {
+    .onRequest("session/close", async (context) => {
       const sessionId = context.params.sessionId;
       ensureNotSubagent(sessionId);
       ensureNoSessionTransition(sessionId);
       debugLog(config, `session/close ${sessionId}`);
-      const active = sessions.get(sessionId);
-      if (active !== undefined) core.cancelBackgroundWork(active);
-      activePrompts.get(sessionId)?.controller.abort();
-      sessions.delete(sessionId);
-      mcpActiveSessions.delete(sessionId);
-      cursorDeliveries.delete(sessionId);
-      mcpManager.closeSession(sessionId);
+      const wasVisible = closeSession(sessionId);
+      await sendSuggestionsCleared(sessionId, context.client, wasVisible);
       return {};
     })
     .onRequest("session/set_title", async (context) => {
@@ -1302,10 +1540,11 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       store.save(stored);
       return { title: normalized };
     })
-    .onNotification("session/cancel", (context) => {
+    .onNotification("session/cancel", async (context) => {
       const sessionId = context.params.sessionId;
       debugLog(config, `session/cancel ${sessionId}`);
       activePrompts.get(sessionId)?.controller.abort();
+      await sendSuggestionsCleared(sessionId, context.client, cancelSuggestions(sessionId));
     })
     .onRequest("_session/rewind", (params: unknown) => params, async (context) => {
       if (!clientSupportsPrivateRewind) throw new acp.RequestError(-32601, "Method not found.");
@@ -1326,6 +1565,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           if (error instanceof HarnessError) throw acp.RequestError.invalidParams({ cursorId: raw.cursorId }, error.message);
           throw toInternalError(error);
         }
+        await sendSuggestionsCleared(raw.sessionId, context.client, cancelSuggestions(raw.sessionId));
         const delivery = cursorDeliveries.get(raw.sessionId);
         for (const cursorId of previousCursors) {
           if (!session.cursors?.some((cursor) => cursor.id === cursorId)) delivery?.announced.delete(cursorId);
@@ -1413,7 +1653,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       applyModelMetadata(forked, config, models);
       core.persistSession(forked);
       await publishAvailableCommands(context.client, forked);
-      activateMcpAfterResponse(forked);
+      activateMcpAfterResponse(forked, context.client);
       return { sessionId: forked.id, configOptions };
       });
     });
@@ -1421,6 +1661,9 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   return {
     app,
     close: () => {
+      for (const controller of suggestionJobs.values()) controller.abort();
+      suggestionJobs.clear();
+      visibleSuggestions.clear();
       for (const { controller } of activePrompts.values()) controller.abort();
       activePrompts.clear();
       for (const session of sessions.values()) core.cancelBackgroundWork(session);
@@ -1444,10 +1687,41 @@ function elimitUrl(elicitation: unknown): boolean {
   return url !== undefined && url !== null;
 }
 
+/** Preserve the token-usage draft capability until the SDK schema includes it. */
+export function preserveDraftCapabilities(stream: ReturnType<typeof acp.ndJsonStream>): ReturnType<typeof acp.ndJsonStream> {
+  type Message = ReturnType<typeof acp.ndJsonStream>["readable"] extends ReadableStream<infer T> ? T : never;
+  return {
+    writable: stream.writable,
+    readable: stream.readable.pipeThrough(new TransformStream<Message, Message>({
+      transform(message, controller) {
+        const raw: unknown = message;
+        if (isRecord(raw) && raw.method === "initialize" && isRecord(raw.params) &&
+            isRecord(raw.params.clientCapabilities) && isRecord(raw.params.clientCapabilities.session) &&
+            isRecord(raw.params.clientCapabilities.session.tokenUsage)) {
+          const session = raw.params.clientCapabilities.session;
+          const metadata = isRecord(session._meta) ? session._meta : {};
+          controller.enqueue({
+            ...raw,
+            params: {
+              ...raw.params,
+              clientCapabilities: {
+                ...raw.params.clientCapabilities,
+                session: { ...session, _meta: { ...metadata, "pocket-harness:tokenUsage": true } },
+              },
+            },
+          } as Message);
+          return;
+        }
+        controller.enqueue(message);
+      },
+    })),
+  };
+}
+
 export async function runAcpServer(config: HarnessConfig): Promise<void> {
   const input = Writable.toWeb(process.stdout);
   const output = Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>;
-  const stream = acp.ndJsonStream(input, output);
+  const stream = preserveDraftCapabilities(acp.ndJsonStream(input, output));
   const { app, close } = createAcpApp(config);
   const onSignal = () => {
     close();

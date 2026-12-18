@@ -51,12 +51,14 @@ import {
   type PluginTool,
 } from "./extensibility.js";
 import {
+  LlmError,
   extractMaxOutputLimit,
   isContextOverflowError,
   isPreviousResponseIdError,
   isModelUnavailableError,
   isOutputLimitError,
   streamChatCompletion,
+  toTokenUsage,
   toolCallsToWire,
   type LlmResult,
   type LlmToolCall,
@@ -75,6 +77,7 @@ import {
   toolResultForAcp,
 } from "./tools.js";
 import type {
+  AgentEvent,
   AgentHost,
   ClientSystemPrompt,
   ElicitationRequest,
@@ -96,6 +99,13 @@ import { Workspace } from "./workspace.js";
 
 export class HarnessError extends Error {
   override readonly name = "HarnessError";
+}
+
+class MediaCompactionError extends Error {
+  override readonly name = "MediaCompactionError";
+  constructor(error: unknown) {
+    super(errorMessage(error), { cause: error });
+  }
 }
 
 const MAX_COMPACTION_OUTPUT_RETRIES = 2;
@@ -144,6 +154,7 @@ export interface AgentSession {
   createdAt: string;
   updatedAt: string;
   title?: string;
+  archived?: boolean;
   clientSystemPrompt?: ClientSystemPrompt;
   model: string;
   reasoningEffort: ReasoningEffort;
@@ -181,6 +192,73 @@ export interface AgentSession {
   responsesChainingDisabled?: boolean;
   lastCacheUsage?: CacheUsage;
   deleted?: boolean;
+}
+
+function beginMediaCompactionTransaction(session: AgentSession, host: AgentHost, options: { publishStarts?: boolean } = {}): {
+  host: AgentHost;
+  rollback(error: unknown): Promise<void>;
+  publish(): Promise<void>;
+} | undefined {
+  const hasMedia = session.messages.some((message) =>
+    Array.isArray(message.content) && message.content.some((part) => part.type === "audio" || part.type === "file"),
+  );
+  if (!hasMedia) return undefined;
+  const original = {
+    messages: [...session.messages],
+    archivedMessages: [...session.archivedMessages],
+    historySummary: session.historySummary,
+    providerPromptTokens: session.providerPromptTokens,
+    providerPromptMessageCount: session.providerPromptMessageCount,
+    providerResponseState: session.providerResponseState,
+    compactionOutputCap: session.compactionOutputCap,
+  };
+  const events: AgentEvent[] = [];
+  const deliveredStarts = new Set<string>();
+  const stagedHost: AgentHost = {
+    emit: async (event) => {
+      if (event.type === "compaction_started" || event.type === "compaction_summary_delta" || event.type === "compaction_completed" || event.type === "compaction_failed") {
+        events.push(event);
+        if (event.type === "compaction_started" && options.publishStarts === true) {
+          deliveredStarts.add(event.compactionId);
+          await host.emit(event);
+        }
+      } else {
+        await host.emit(event);
+      }
+    },
+    requestPermission: (request, signal) => host.requestPermission(request, signal),
+    debug: (message) => host.debug?.(message),
+  };
+  return {
+    host: stagedHost,
+    async rollback(error) {
+      session.messages = original.messages;
+      session.archivedMessages = original.archivedMessages;
+      session.historySummary = original.historySummary;
+      session.providerPromptTokens = original.providerPromptTokens;
+      session.providerPromptMessageCount = original.providerPromptMessageCount;
+      session.providerResponseState = original.providerResponseState;
+      session.compactionOutputCap = original.compactionOutputCap;
+      const failed = events.findLast((event) => event.type === "compaction_failed");
+      const started = failed?.type === "compaction_failed"
+        ? events.find((event) => event.type === "compaction_started" && event.compactionId === failed.compactionId)
+        : events.findLast((event) => event.type === "compaction_started");
+      if (started?.type === "compaction_started") {
+        if (!deliveredStarts.has(started.compactionId)) await host.emit(started);
+        await host.emit(failed?.type === "compaction_failed" ? failed : {
+          type: "compaction_failed",
+          compactionId: started.compactionId,
+          error: isAbortError(error) ? "Cancelled" : errorMessage(error),
+          ...(isAbortError(error) ? { cancelled: true } : {}),
+        });
+      }
+    },
+    async publish() {
+      for (const event of events) {
+        if (event.type !== "compaction_started" || !deliveredStarts.has(event.compactionId)) await host.emit(event);
+      }
+    },
+  };
 }
 
 const PARALLEL_READ_BUILTIN_TOOLS = new Set([
@@ -230,6 +308,12 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+async function emitModelUsage(host: AgentHost, result: LlmResult): Promise<void> {
+  const usage = toTokenUsage(result.usage);
+  if (usage === undefined) return;
+  await host.emit({ type: "token_usage", usage, ...(result.model === undefined ? {} : { model: result.model }) });
+}
+
 function transcriptEntry(
   role: "user" | "assistant",
   text: string,
@@ -251,6 +335,7 @@ function toStoredSession(session: AgentSession): StoredSession {
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
     ...(session.title === undefined ? {} : { title: session.title }),
+    ...(session.archived === undefined ? {} : { archived: session.archived }),
     ...(session.clientSystemPrompt === undefined
       ? {}
       : { clientSystemPrompt: session.clientSystemPrompt }),
@@ -640,14 +725,16 @@ export class HarnessCore {
     const originalUserText = prompt.text;
     let userText = originalUserText;
     const promptImages = prompt.images ?? [];
-    if (userText.trim().length === 0 && promptImages.length === 0) {
+    const hasAttachments = promptImages.length > 0 || (prompt.parts ?? []).some((part) => part.type !== "text");
+    if (userText.trim().length === 0 && !hasAttachments) {
       throw new HarnessError("Prompt is empty.");
     }
     const promptCancelled = () => signal.aborted || session.deleted === true;
     if (promptCancelled()) {
       return "cancelled";
     }
-    if (promptImages.length === 0) {
+    this.store.assertAttachmentCapacity(session.id, session, prompt.parts);
+    if (!hasAttachments) {
       const commandText = userText.trim();
       if (commandText === "/undo") {
         const previousCursors = (session.cursors ?? []).map((cursor) => cursor.id);
@@ -675,7 +762,7 @@ export class HarnessCore {
       }
     }
     const compactCommand =
-      promptImages.length === 0
+      !hasAttachments
         ? /^\/compact(?:\s+([\s\S]*))?$/u.exec(userText.trim())
         : null;
     if (compactCommand !== null) {
@@ -696,7 +783,12 @@ export class HarnessCore {
       throw error;
     }
     if (promptCancelled()) return "cancelled";
-    const customCommandMatch = /^\/([A-Za-z0-9_-]+)(?:\s+([\s\S]*))?$/u.exec(userText.trim());
+    // A command can replace one text block without changing which attachment
+    // the surrounding text refers to. Do not flatten multipart prompts.
+    const textPartCount = prompt.parts?.filter((part) => part.type === "text").length ?? 0;
+    const customCommandMatch = textPartCount > 1
+      ? null
+      : /^\/([A-Za-z0-9_-]+)(?:\s+([\s\S]*))?$/u.exec(userText.trim());
     if (customCommandMatch !== null) {
       const commandName = customCommandMatch[1]!.toLowerCase();
       const command = discoverCommands(session.workspace.roots).find(
@@ -706,6 +798,7 @@ export class HarnessCore {
         userText = expandCustomCommand(command, customCommandMatch[2] ?? "");
       }
     }
+    const textBeforeHooks = userText;
 
     let promptHook: HookOutcome;
     try {
@@ -746,12 +839,26 @@ export class HarnessCore {
     if (session.title === undefined) {
       session.title = titleFromPrompt(originalUserText);
     }
-    const userEntry = transcriptEntry("user", userText, promptImages);
+    let promptParts = prompt.parts;
+    if (promptParts !== undefined) {
+      if (textBeforeHooks !== originalUserText) {
+        promptParts = promptParts.map((part) => part.type === "text" ? { type: "text", text: textBeforeHooks } : part);
+      } else {
+        promptParts = [...promptParts];
+      }
+      if (promptHook.output.length > 0) {
+        promptParts.push({ type: "text", text: `Additional context from hooks:\n${promptHook.output}` });
+      }
+    }
+    const userEntry = transcriptEntry("user", userText, promptParts === undefined ? promptImages : undefined);
+    if (promptParts !== undefined) userEntry.parts = structuredClone(promptParts);
     session.transcript.push(userEntry);
     session.messages.push({
       role: "user",
       content:
-        promptImages.length === 0
+        promptParts !== undefined
+          ? structuredClone(promptParts)
+          : promptImages.length === 0
           ? userText
           : [
               ...(userText.length > 0 ? [{ type: "text" as const, text: userText }] : []),
@@ -884,6 +991,7 @@ export class HarnessCore {
             if (!reduced) throw error;
           }
         }
+        await emitModelUsage(host, result);
         stepNumber += 1;
         throwIfAborted(signal);
 
@@ -1294,13 +1402,23 @@ export class HarnessCore {
       ? options.historySummary
       : session.historySummary;
     const compactionId = newId("compact");
-    if (!silent) await host.emit({ type: "compaction_started", compactionId });
     const policy = this.compactionSettings(session);
+    // A provider can accept each attachment separately while rejecting their
+    // combined size. Summarize one at a time and fold each result forward.
+    const attachments = messagesToCompact.flatMap((message) =>
+      Array.isArray(message.content)
+        ? message.content.filter((part): part is Extract<WireContentPart, { type: "audio" | "file" }> => part.type === "audio" || part.type === "file")
+        : [],
+    );
     try {
+      throwIfAborted(signal);
+      if (!silent) await host.emit({ type: "compaction_started", compactionId });
+      throwIfAborted(signal);
       const catalogModels: CatalogModel[] =
         this.catalog === undefined
           ? []
           : await this.catalog.ensureLoaded();
+      throwIfAborted(signal);
       const catalogLive = this.catalog?.hasLiveModels() ?? false;
       const candidates = resolveCompactionCandidates({
         activeModel: session.model,
@@ -1315,8 +1433,11 @@ export class HarnessCore {
         session.compactionOutputCap = undefined;
       }
       const groundingFacts = collectGroundingFacts(messagesToCompact);
+      // Summarize the conversation first, so reducing a later media pass's
+      // transcript does not discard the conversation it is meant to retain.
+      const passes = [undefined, ...attachments];
       let lastError: unknown;
-      for (const candidate of candidates) {
+      candidateLoop: for (const candidate of candidates) {
         const catalogModel = catalogModels.find((model) => model.id === candidate);
         const supportedEfforts = supportedEffortsForModel(
           candidate,
@@ -1351,103 +1472,151 @@ export class HarnessCore {
             ),
           ),
         );
-        let attempt = 0;
-        while (true) {
-          const transcript = selectCompactionTranscript(
-            messagesToCompact,
-            priorSummary,
-            instructions,
-            candidateWindowSize,
-            outputLimit,
-          );
-          host.debug?.(
-            `Compacting ${messagesToCompact.length} message(s) with model "${candidate}", effort "${effort}", transcript level "${transcript.level}", and summary budget ${outputLimit} tokens.`,
-          );
-          let attemptSummary = "";
-          try {
-            const compactionConfig: HarnessConfig = {
-              ...requestConfig,
-              model: candidate,
-              reasoningEffort: effort,
-              maxTokens: outputLimit,
-            };
-            const result = await streamChatCompletion(
-              compactionConfig,
-              [
-                { role: "system", content: COMPACTION_SYSTEM_PROMPT },
-                {
-                  role: "user",
-                  content: buildCompactionUserMessage({
-                    existingSummary: priorSummary,
-                    transcriptText: transcript.text,
-                    transcriptLevel: transcript.level,
-                    instructions,
-                    groundingFacts,
-                  }),
-                },
-              ],
-              [],
-              signal,
-              async (delta) => {
-                if (delta.type !== "text") return;
-                attemptSummary += delta.text;
-                if (!silent) {
-                  await host.emit({
-                    type: "compaction_summary_delta",
-                    compactionId,
-                    text: delta.text,
-                  });
-                }
-              },
+        let adjustedOutputLimit = false;
+        let rollingSummary = priorSummary;
+        for (const [passIndex, attachment] of passes.entries()) {
+          let attempt = 0;
+          let transcriptTokenLimit: number | undefined;
+          while (true) {
+            const transcript = selectCompactionTranscript(
+              messagesToCompact,
+              rollingSummary,
+              instructions,
+              candidateWindowSize,
+              outputLimit,
+              transcriptTokenLimit,
             );
-            const summary =
-              attemptSummary.trim().length > 0 ? attemptSummary.trim() : result.content.trim();
-            if (summary.length === 0) {
-              throw new Error("The model returned an empty compaction summary.");
-            }
-            if (attempt > 0) {
-              const previousCap =
-                session.compactionOutputCap?.model === candidate
-                  ? session.compactionOutputCap.tokens
-                  : Number.POSITIVE_INFINITY;
-              session.compactionOutputCap = {
+            host.debug?.(
+              `Compacting ${messagesToCompact.length} message(s) with model "${candidate}", effort "${effort}", transcript level "${transcript.level}", and summary budget ${outputLimit} tokens.`,
+            );
+            let attemptSummary = "";
+            try {
+              if (attachments.length > 0 && attachment === undefined && transcript.level === "omitted") {
+                throw new LlmError("The conversation is too large to summarize safely with this model.", {
+                  code: "compaction_transcript_unavailable",
+                });
+              }
+              const compactionConfig: HarnessConfig = {
+                ...requestConfig,
                 model: candidate,
-                tokens: Math.min(previousCap, outputLimit),
+                reasoningEffort: effort,
+                maxTokens: outputLimit,
               };
-            }
-            if (!silent) {
-              await host.emit({ type: "compaction_completed", compactionId, summary });
-            }
-            return summary;
-          } catch (error) {
-            if (signal.aborted || isAbortError(error)) throw error;
-            if (isModelUnavailableError(error)) {
-              lastError = error;
-              host.debug?.(
-                `Compaction model "${candidate}" is unavailable; trying the next candidate.`,
+              const summaryText = buildCompactionUserMessage({
+                existingSummary: rollingSummary,
+                transcriptText: transcript.text,
+                transcriptLevel: transcript.level,
+                instructions,
+                groundingFacts,
+              });
+              const summaryContent: WireContent = attachment === undefined ? summaryText : [
+                { type: "text", text: `${summaryText}\n\nSummarize this attachment and fold its contents into the existing summary, preserving earlier details. This is attachment ${passIndex} of ${attachments.length} in conversation order: ${attachment.type === "file" ? attachment.filename : attachment.mimeType}.` },
+                attachment,
+              ];
+              const result = await streamChatCompletion(
+                compactionConfig,
+                [
+                  { role: "system", content: COMPACTION_SYSTEM_PROMPT },
+                  {
+                    role: "user",
+                    content: summaryContent,
+                  },
+                ],
+                [],
+                signal,
+                async (delta) => {
+                  if (delta.type !== "text") return;
+                  attemptSummary += delta.text;
+                  if (!silent && attachments.length === 0) {
+                    await host.emit({
+                      type: "compaction_summary_delta",
+                      compactionId,
+                      text: delta.text,
+                    });
+                  }
+                },
               );
+              await emitModelUsage(host, result);
+              throwIfAborted(signal);
+              if (result.finishReason === "length") {
+                throw new LlmError("Compaction summary was truncated; increase the summary token budget or use a different model.", {
+                  code: "compaction_summary_truncated",
+                });
+              }
+              if (result.finishReason === "content_filter") {
+                throw new LlmError("Compaction summary was filtered by the model provider.", {
+                  code: "compaction_summary_filtered",
+                });
+              }
+              if (result.toolCalls.length > 0 || result.finishReason === "tool_calls" || result.finishReason === "function_call") {
+                throw new LlmError("Compaction summary requested a tool instead of completing.", {
+                  code: "compaction_summary_tool_call",
+                });
+              }
+              const summary =
+                attemptSummary.trim().length > 0 ? attemptSummary.trim() : result.content.trim();
+              if (summary.length === 0) {
+                throw new Error("The model returned an empty compaction summary.");
+              }
+              rollingSummary = summary;
               break;
-            }
-            if (attempt < MAX_COMPACTION_OUTPUT_RETRIES && isOutputLimitError(error)) {
-              const namedLimit = extractMaxOutputLimit(error);
-              const halved = Math.floor(outputLimit / 2);
-              const nextLimit = Math.min(halved, namedLimit ?? halved);
-              if (
-                Number.isFinite(nextLimit) &&
-                nextLimit >= MIN_COMPACTION_OUTPUT_TOKENS &&
-                nextLimit < outputLimit
-              ) {
-                outputLimit = nextLimit;
-                attempt += 1;
-                host.debug?.(
-                  `Compaction summary output limit was rejected; retrying with ${outputLimit} tokens.`,
-                );
+            } catch (error) {
+              if (signal.aborted || isAbortError(error)) throw error;
+              if (attachments.length > 0 && isContextOverflowError(error) && transcript.level !== "omitted") {
+                transcriptTokenLimit = Math.max(0, estimateTokens(transcript.text) - 1);
+                host.debug?.(`Compaction exceeded the context limit; retrying with a shorter transcript.`);
                 continue;
               }
+              if (attempt < MAX_COMPACTION_OUTPUT_RETRIES && isOutputLimitError(error)) {
+                const namedLimit = extractMaxOutputLimit(error);
+                const halved = Math.floor(outputLimit / 2);
+                const nextLimit = Math.min(halved, namedLimit ?? halved);
+                if (
+                  Number.isFinite(nextLimit) &&
+                  nextLimit >= MIN_COMPACTION_OUTPUT_TOKENS &&
+                  nextLimit < outputLimit
+                ) {
+                  outputLimit = nextLimit;
+                  attempt += 1;
+                  adjustedOutputLimit = true;
+                  host.debug?.(
+                    `Compaction summary output limit was rejected; retrying with ${outputLimit} tokens.`,
+                  );
+                  continue;
+                }
+              }
+              if (isModelUnavailableError(error) || (attachments.length > 0 && error instanceof LlmError)) {
+                lastError = error;
+                host.debug?.(
+                  `Compaction model "${candidate}" could not process the request; trying the next candidate.`,
+                );
+                continue candidateLoop;
+              }
+              throw error;
             }
-            throw error;
           }
         }
+        if (rollingSummary === undefined) throw new Error("The model returned an empty compaction summary.");
+        throwIfAborted(signal);
+        if (!silent) {
+          if (attachments.length > 0) {
+            await host.emit({ type: "compaction_summary_delta", compactionId, text: rollingSummary });
+            throwIfAborted(signal);
+          }
+          await host.emit({ type: "compaction_completed", compactionId, summary: rollingSummary });
+          throwIfAborted(signal);
+        }
+        if (adjustedOutputLimit) {
+          const previousCap =
+            session.compactionOutputCap?.model === candidate
+              ? session.compactionOutputCap.tokens
+              : Number.POSITIVE_INFINITY;
+          session.compactionOutputCap = {
+            model: candidate,
+            tokens: Math.min(previousCap, outputLimit),
+          };
+        }
+        return rollingSummary;
       }
       throw lastError ?? new Error("No compaction model was available.");
     } catch (error) {
@@ -1464,8 +1633,14 @@ export class HarnessCore {
       }
       const message = errorMessage(error);
       if (!silent) {
-        await host.emit({ type: "compaction_failed", compactionId, error: message });
+        try {
+          await host.emit({ type: "compaction_failed", compactionId, error: message });
+        } catch (emitError) {
+          if (attachments.length > 0) throw new MediaCompactionError(emitError);
+          throw emitError;
+        }
       }
+      if (attachments.length > 0) throw new MediaCompactionError(error);
       throw error;
     }
   }
@@ -1495,6 +1670,8 @@ export class HarnessCore {
       this.persistSession(session, host);
       return "end_turn";
     }
+    const transaction = beginMediaCompactionTransaction(session, host, { publishStarts: true });
+    let committed = false;
     try {
       const split = splitCompletedHistory(session.messages, policy.keepRecentTokens);
       const toSummarize = split.older.length > 0 ? split.older : [...session.messages];
@@ -1502,23 +1679,30 @@ export class HarnessCore {
       const summary = await this.runCompaction(
         session,
         toSummarize,
-        host,
+        transaction?.host ?? host,
         signal,
         requestConfig,
         instructions,
       );
+      throwIfAborted(signal);
       session.historySummary = summary;
       this.archiveMessages(session, toSummarize);
       session.messages = kept;
       this.clearProviderMeasurement(session);
+      this.persistSession(session, host);
+      committed = true;
+      await transaction?.publish();
+      // The ACP host records published events in the transcript. Save those
+      // after the state commit so a reload can replay the completed compaction.
+      if (transaction !== undefined) this.persistSession(session, host);
       await this.emitUsage(
         host,
         session,
         this.localContextTokens(session, tools),
       );
-      this.persistSession(session, host);
-      return "end_turn";
+      return signal.aborted ? "cancelled" : "end_turn";
     } catch (error) {
+      if (!committed) await transaction?.rollback(signal.aborted ? abortError() : error);
       this.persistSession(session, host);
       if (signal.aborted || isAbortError(error)) return "cancelled";
       throw new HarnessError(`Could not compact context: ${errorMessage(error)}`);
@@ -1613,6 +1797,7 @@ export class HarnessCore {
     session: AgentSession,
     request: unknown,
     signal: AbortSignal,
+    onUsage?: (result: LlmResult) => Promise<void>,
   ): Promise<Record<string, unknown>> {
     const record = isPlainRecord(request) ? request : {};
     const messages: WireMessage[] = [];
@@ -1640,6 +1825,7 @@ export class HarnessCore {
       ...(requestedMaxTokens === undefined ? {} : { maxTokens: requestedMaxTokens }),
     };
     const result = await streamChatCompletion(config, messages, [], signal, () => {});
+    await onUsage?.(result);
     return {
       role: "assistant",
       content: { type: "text", text: result.content },
@@ -2235,8 +2421,10 @@ export class HarnessCore {
       this.resetPrecompute(session, true);
       const compactionId = newId("compact");
       await host.emit({ type: "compaction_started", compactionId });
+      throwIfAborted(signal);
       await host.emit({ type: "compaction_completed", compactionId, summary });
     }
+    throwIfAborted(signal);
     session.historySummary = summary;
     this.archiveMessages(session, older);
     session.messages = [...recent, ...session.messages.slice(lastUserIndex)];
@@ -2259,20 +2447,32 @@ export class HarnessCore {
       return;
     }
 
+    const transaction = beginMediaCompactionTransaction(session, host);
+    const compactionHost = transaction?.host ?? host;
     let compacted = false;
     try {
       compacted = await this.compactOlderCompletedTurns(
         session,
         policy.keepRecentTokens,
-        host,
+        compactionHost,
         signal,
         requestConfig,
       );
+      throwIfAborted(signal);
     } catch (error) {
-      if (signal.aborted || isAbortError(error)) throw abortError();
+      if (signal.aborted || isAbortError(error) || error instanceof MediaCompactionError) {
+        const reason = signal.aborted || isAbortError(error) ? abortError() : error;
+        await transaction?.rollback(reason);
+        throw reason;
+      }
       host.debug?.(`Automatic compaction failed: ${errorMessage(error)}`);
     }
 
+    if (signal.aborted) {
+      const error = abortError();
+      await transaction?.rollback(error);
+      throw error;
+    }
     let pruned = false;
     if (this.localContextTokens(session, tools) > policy.threshold) {
       const protectTokens = Math.min(
@@ -2286,9 +2486,17 @@ export class HarnessCore {
     }
     if (compacted || pruned) {
       this.clearProviderMeasurement(session);
+      try {
+        this.persistSession(session, host);
+      } catch (error) {
+        await transaction?.rollback(error);
+        throw error;
+      }
+    }
+    await transaction?.publish();
+    if (compacted || pruned) {
       await this.emitUsage(host, session, this.localContextTokens(session, tools));
-      this.persistSession(session, host);
-      this.maybeSchedulePrecompute(session, host, requestConfig, tools);
+      if (!signal.aborted) this.maybeSchedulePrecompute(session, host, requestConfig, tools);
     }
   }
 
@@ -2301,24 +2509,32 @@ export class HarnessCore {
     targetTokens: number,
   ): Promise<boolean> {
     const policy = this.compactionSettings(session);
+    const transaction = beginMediaCompactionTransaction(session, host);
+    const recoveryHost = transaction?.host ?? host;
+    const abortRecovery = async (error: unknown): Promise<void> => {
+      if (!signal.aborted && !isAbortError(error) && !(error instanceof MediaCompactionError)) return;
+      const reason = signal.aborted || isAbortError(error) ? abortError() : error;
+      await transaction?.rollback(reason);
+      if (signal.aborted || isAbortError(error)) throw reason;
+      throw error;
+    };
     let changed = false;
     try {
-      if (
-        await this.compactOlderCompletedTurns(
-          session,
-          policy.keepRecentTokens,
-          host,
-          signal,
-          requestConfig,
-        )
-      ) {
-        changed = true;
-      }
+      const compacted = await this.compactOlderCompletedTurns(
+        session,
+        policy.keepRecentTokens,
+        recoveryHost,
+        signal,
+        requestConfig,
+      );
+      throwIfAborted(signal);
+      if (compacted) changed = true;
     } catch (error) {
-      if (signal.aborted || isAbortError(error)) throw abortError();
+      await abortRecovery(error);
       host.debug?.(`Overflow compaction pass failed: ${errorMessage(error)}`);
     }
 
+    if (signal.aborted) await abortRecovery(abortError());
     if (!changed || this.localContextTokens(session, tools) > targetTokens) {
       const protectTokens = Math.min(
         PRUNE_PROTECT_TOKENS,
@@ -2336,15 +2552,16 @@ export class HarnessCore {
 
     if (!changed || this.localContextTokens(session, tools) > targetTokens) {
       try {
-        if (await this.compactOlderCompletedTurns(session, 0, host, signal, requestConfig)) {
-          changed = true;
-        }
+        const compacted = await this.compactOlderCompletedTurns(session, 0, recoveryHost, signal, requestConfig);
+        throwIfAborted(signal);
+        if (compacted) changed = true;
       } catch (error) {
-        if (signal.aborted || isAbortError(error)) throw abortError();
+        await abortRecovery(error);
         host.debug?.(`Overflow full-tail compaction failed: ${errorMessage(error)}`);
       }
     }
 
+    if (signal.aborted) await abortRecovery(abortError());
     if (!changed || this.localContextTokens(session, tools) > targetTokens) {
       const lastUserIndex = session.messages.findLastIndex(
         (message) => message.role === "user" && message.origin !== "tool",
@@ -2353,24 +2570,39 @@ export class HarnessCore {
         const tail = session.messages.slice(lastUserIndex + 1);
         try {
           this.resetPrecompute(session, true);
-          const summary = await this.runCompaction(session, tail, host, signal, requestConfig);
+          const summary = await this.runCompaction(session, tail, recoveryHost, signal, requestConfig);
+          throwIfAborted(signal);
           session.historySummary = summary;
           this.archiveMessages(session, tail);
           session.messages = session.messages.slice(0, lastUserIndex + 1);
           this.clearProviderMeasurement(session);
           changed = true;
         } catch (error) {
-          if (signal.aborted || isAbortError(error)) throw abortError();
+          await abortRecovery(error);
           host.debug?.(`Overflow current-turn compaction failed: ${errorMessage(error)}`);
         }
       }
     }
 
+    try {
+      throwIfAborted(signal);
+    } catch (error) {
+      await abortRecovery(error);
+      throw error;
+    }
     if (changed) {
       this.clearProviderMeasurement(session);
+      try {
+        this.persistSession(session, host);
+      } catch (error) {
+        await transaction?.rollback(error);
+        throw error;
+      }
+    }
+    await transaction?.publish();
+    if (changed) {
       await this.emitUsage(host, session, this.localContextTokens(session, tools));
-      this.persistSession(session, host);
-      this.maybeSchedulePrecompute(session, host, requestConfig, tools);
+      if (!signal.aborted) this.maybeSchedulePrecompute(session, host, requestConfig, tools);
     }
     return changed && this.localContextTokens(session, tools) < policy.windowSize;
   }
@@ -2595,7 +2827,7 @@ export class HarnessCore {
       exposedChild = await host.startSubagent?.({ sessionId: child.id, title: child.title, prompt: promptText });
       const childHost: AgentHost = exposedChild?.host ?? {
         emit: async (event) => {
-          if (event.type === "tool_call" || event.type === "tool_call_update") {
+          if (event.type === "tool_call" || event.type === "tool_call_update" || event.type === "token_usage") {
             await host.emit(event);
           }
         },

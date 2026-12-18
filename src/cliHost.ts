@@ -133,6 +133,7 @@ export class CliHost implements AgentHost {
         process.stderr.write(`  [compact] Failed: ${event.error}\n`);
         return;
       case "usage_update":
+      case "token_usage":
         return;
       case "plan_update":
         this.ensureOutputLineClosed();

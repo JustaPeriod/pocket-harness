@@ -467,3 +467,28 @@ test("responses API supports non streaming JSON responses and max output complet
     },
   );
 });
+
+test("responses refusals set the finish reason even when partial text was emitted", async () => {
+  let count = 0;
+  await withServer(
+    async (request, response) => {
+      await readRequestBody(request);
+      if (count++ === 0) {
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "partial" }, { type: "refusal", refusal: "cannot complete" }] }] }));
+      } else {
+        response.writeHead(200, { "Content-Type": "text/event-stream" });
+        response.write(sse({ type: "response.output_text.delta", delta: "partial" }));
+        response.write(sse({ type: "response.refusal.delta", delta: "cannot complete" }));
+        response.end(sse({ type: "response.completed" }));
+      }
+    },
+    async (baseUrl) => {
+      for (let index = 0; index < 2; index++) {
+        const result = await streamChatCompletion(makeConfig(`${baseUrl}/v1`, { apiStyle: "responses" }), [{ role: "user", content: "hi" }], [], new AbortController().signal, () => {});
+        assert.equal(result.content, "partial");
+        assert.equal(result.finishReason, "content_filter");
+      }
+    },
+  );
+});

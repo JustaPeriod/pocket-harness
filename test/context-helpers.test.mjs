@@ -263,6 +263,13 @@ test("archived image payloads are bounded per image and per session", () => {
   assert.equal(appended[0].content[0].type, "text");
   assert.match(appended[0].content[0].text, /Archived image omitted/);
 
+  const media = archiveMessagesForStorage([], [{ role: "user", content: [
+    { type: "audio", mimeType: "audio/wav", data: "A".repeat(MAX_ARCHIVED_IMAGE_CHARS + 1) },
+    { type: "file", mimeType: "application/pdf", data: "AAAA", filename: "x.pdf", uri: "file:///x.pdf" },
+  ] }]);
+  assert.match(media[0].content[0].text, /Archived audio omitted/);
+  assert.equal(media[0].content[1].type, "file");
+
   const retentionCases = [
     { role: "user", content: "one" },
     { role: "assistant", content: "two" },

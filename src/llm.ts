@@ -4,6 +4,7 @@ import { abortError, isAbortError } from "./abort.js";
 import { shouldUseResponsesChaining, type HarnessConfig } from "./config.js";
 import type {
   ToolDefinition,
+  TokenUsage,
   WireContentPart,
   WireMessage,
   WireToolCall,
@@ -163,6 +164,7 @@ export interface LlmResult {
   toolCalls: LlmToolCall[];
   finishReason: string | null;
   usage?: LlmUsage;
+  model?: string;
   responseId?: string;
   outputItems?: unknown[];
 }
@@ -183,6 +185,7 @@ interface StreamAccumulator {
   calls: Map<number, PartialToolCall>;
   finishReason: string | null;
   usage?: LlmUsage;
+  model?: string;
   responseId?: string;
   outputItems?: unknown[];
 }
@@ -292,6 +295,30 @@ function parseUsage(raw: unknown): LlmUsage | undefined {
   };
 }
 
+/** Map measured provider counts to the ACP token-usage draft. */
+export function toTokenUsage(usage: LlmUsage | undefined): TokenUsage | undefined {
+  if (usage === undefined) return undefined;
+  const count = (value: number | undefined): number | undefined =>
+    value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  const inputTokens = count(usage.promptTokens);
+  const outputTokens = count(usage.completionTokens);
+  const totalTokens = inputTokens !== undefined && outputTokens !== undefined
+    ? inputTokens + outputTokens
+    : count(usage.totalTokens);
+  if (totalTokens === undefined || !Number.isSafeInteger(totalTokens)) return undefined;
+  const cachedReadTokens = count(usage.cachedPromptTokens);
+  const cachedWriteTokens = count(usage.cacheCreationTokens);
+  const thoughtTokens = count(usage.reasoningTokens);
+  return {
+    totalTokens,
+    ...(inputTokens === undefined ? {} : { inputTokens }),
+    ...(outputTokens === undefined ? {} : { outputTokens }),
+    ...(cachedReadTokens === undefined ? {} : { cachedReadTokens }),
+    ...(cachedWriteTokens === undefined ? {} : { cachedWriteTokens }),
+    ...(thoughtTokens === undefined ? {} : { thoughtTokens }),
+  };
+}
+
 async function applyToolCallDeltas(
   accumulator: StreamAccumulator,
   rawToolCalls: unknown,
@@ -333,6 +360,7 @@ async function processChatStreamPayload(
 ): Promise<void> {
   if (payload === null || typeof payload !== "object") return;
   const record = payload as Record<string, unknown>;
+  if (typeof record.model === "string" && record.model.length > 0) accumulator.model = record.model;
   const usage = parseUsage(record.usage);
   if (usage !== undefined) {
     accumulator.usage = usage;
@@ -418,6 +446,7 @@ function finalizeResult(accumulator: StreamAccumulator): LlmResult {
     toolCalls,
     finishReason: accumulator.finishReason,
     ...(accumulator.usage === undefined ? {} : { usage: accumulator.usage }),
+    ...(accumulator.model === undefined ? {} : { model: accumulator.model }),
     ...(accumulator.responseId === undefined ? {} : { responseId: accumulator.responseId }),
     ...(accumulator.outputItems === undefined ? {} : { outputItems: accumulator.outputItems }),
   };
@@ -759,7 +788,32 @@ function chatContentPart(part: WireContentPart): Record<string, unknown> {
       image_url: { url: `data:${part.mimeType};base64,${part.data}` },
     };
   }
+  if (part.type === "audio") {
+    const mime = normalizeAudioMime(part.mimeType);
+    if (mime !== "audio/wav" && mime !== "audio/mpeg") {
+      throw new LlmError("Chat Completions supports only WAV and MP3 audio attachments.");
+    }
+    return { type: "input_audio", input_audio: { data: part.data, format: mime === "audio/wav" ? "wav" : "mp3" } };
+  }
+  if (part.type === "file") {
+    if (part.mimeType !== "application/pdf") throw new LlmError("Chat Completions supports only PDF file attachments.");
+    return { type: "file", file: { filename: part.filename, file_data: `data:${part.mimeType};base64,${part.data}` } };
+  }
   return { type: "text", text: part.text };
+}
+
+export function normalizeAudioMime(mimeType: string): string | undefined {
+  switch (mimeType.toLowerCase()) {
+    case "audio/wav":
+    case "audio/x-wav": return "audio/wav";
+    case "audio/mpeg":
+    case "audio/mp3": return "audio/mpeg";
+    case "audio/mp4":
+    case "audio/x-m4a": return "audio/mp4";
+    case "audio/webm": return "audio/webm";
+    case "audio/ogg": return "audio/ogg";
+    default: return undefined;
+  }
 }
 
 function buildChatBody(
@@ -857,14 +911,16 @@ async function runChatOnce(
 function responsesInputContent(content: WireMessage["content"]): unknown {
   if (content === null) return "";
   if (typeof content === "string") return content;
-  return content.map((part) =>
-    part.type === "image"
-      ? {
-          type: "input_image",
-          image_url: `data:${part.mimeType};base64,${part.data}`,
-        }
-      : { type: "input_text", text: part.text },
-  );
+  return content.map((part) => {
+    if (part.type === "image") return { type: "input_image", image_url: `data:${part.mimeType};base64,${part.data}` };
+    if (part.type === "file") return { type: "input_file", filename: part.filename, file_data: `data:${part.mimeType};base64,${part.data}` };
+    if (part.type === "audio") {
+      const mime = normalizeAudioMime(part.mimeType);
+      if (mime === undefined) throw new LlmError(`Unsupported audio type: ${part.mimeType}.`);
+      return { type: "input_audio", audio_url: `data:${mime};base64,${part.data}` };
+    }
+    return { type: "input_text", text: part.text };
+  });
 }
 
 function buildResponsesBody(
@@ -976,6 +1032,10 @@ function responseOutputText(item: Record<string, unknown>): string {
   return parts.join("");
 }
 
+function responseOutputHasRefusal(item: Record<string, unknown>): boolean {
+  return Array.isArray(item.content) && item.content.some((part) => isRecord(part) && part.type === "refusal");
+}
+
 function responseOutputSummary(item: Record<string, unknown>): string {
   if (!Array.isArray(item.summary)) return "";
   const parts: string[] = [];
@@ -995,6 +1055,7 @@ function applyCompletedResponsesOutput(
   },
 ): Promise<void> {
   return (async () => {
+    if (typeof response.model === "string" && response.model.length > 0) accumulator.model = response.model;
     if (isRecord(response.usage)) {
       const usage = parseUsage(response.usage);
       if (usage !== undefined) accumulator.usage = usage;
@@ -1014,9 +1075,11 @@ function applyCompletedResponsesOutput(
     const messages: string[] = [];
     const calls: PartialToolCall[] = [];
     const orderedDeltas: LlmDelta[] = [];
+    let refused = false;
     for (const rawItem of output) {
       if (!isRecord(rawItem)) continue;
       if (rawItem.type === "message") {
+        refused ||= responseOutputHasRefusal(rawItem);
         const text = responseOutputText(rawItem);
         if (text.length > 0) {
           messages.push(text);
@@ -1056,6 +1119,8 @@ function applyCompletedResponsesOutput(
     }
     if (typeof response.status === "string" && response.status === "incomplete") {
       accumulator.finishReason = "length";
+    } else if (refused || accumulator.finishReason === "content_filter") {
+      accumulator.finishReason = "content_filter";
     } else if (accumulator.calls.size > 0) {
       accumulator.finishReason = "tool_calls";
     } else {
@@ -1078,6 +1143,10 @@ async function processResponsesStreamEvent(
       accumulator.content += payload.delta;
       await onDelta({ type: "text", text: payload.delta });
     }
+    return;
+  }
+  if (type === "response.refusal.delta" || type === "response.refusal.done") {
+    accumulator.finishReason = "content_filter";
     return;
   }
   if (
@@ -1146,6 +1215,9 @@ async function processResponsesStreamEvent(
   }
   if (type === "response.output_item.done") {
     const item = isRecord(payload.item) ? payload.item : undefined;
+    if (item?.type === "message" && responseOutputHasRefusal(item)) {
+      accumulator.finishReason = "content_filter";
+    }
     if (item !== undefined && item.type === "function_call") {
       const outputIndex =
         typeof payload.output_index === "number"

@@ -2,13 +2,14 @@ import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import type { AgentEvent, ClientSystemPrompt, PlanItem, WireImage, WireMessage } from "./types.js";
+import type { AgentEvent, ClientSystemPrompt, PlanItem, WireContentPart, WireImage, WireMessage } from "./types.js";
 
 export interface TranscriptEntry {
   id: string;
   role: "user" | "assistant" | "event";
   text: string;
   images?: WireImage[];
+  parts?: WireContentPart[];
   event?: AgentEvent;
 }
 
@@ -33,6 +34,7 @@ export interface StoredSession {
   createdAt: string;
   updatedAt: string;
   title?: string;
+  archived?: boolean;
   clientSystemPrompt?: ClientSystemPrompt;
   model?: string;
   reasoningEffort?: string;
@@ -66,6 +68,8 @@ export interface SessionStoreOptions {
   journalMaxBytes?: number;
   journalMaxRecords?: number;
   snapshotFsync?: boolean;
+  maxAttachmentBytes?: number;
+  maxSessionAttachmentBytes?: number;
 }
 
 export class SessionNotFoundError extends Error {
@@ -74,6 +78,10 @@ export class SessionNotFoundError extends Error {
 
 export class SessionConflictError extends Error {
   override readonly name = "SessionConflictError";
+}
+
+export class SessionAttachmentLimitError extends Error {
+  override readonly name = "SessionAttachmentLimitError";
 }
 
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
@@ -86,6 +94,54 @@ const DEFAULT_LOCK_STALE_MS = 30_000;
 const DEFAULT_JOURNAL_MAX_BYTES = 256 * 1024;
 const DEFAULT_JOURNAL_MAX_RECORDS = 200;
 const LOCK_POLL_MS = 25;
+export const DEFAULT_MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+export const DEFAULT_MAX_SESSION_ATTACHMENT_BYTES = 128 * 1024 * 1024;
+const ATTACHMENT_REF_PREFIX = "__pocket_attachment_v1__:";
+const ATTACHMENT_REF_PATTERN = /^__pocket_attachment_v1__:([a-f0-9]{64})$/u;
+const ATTACHMENT_REF_SCAN = /__pocket_attachment_v1__:([a-f0-9]{64})/gu;
+
+export function isValidAttachmentData(data: string): boolean {
+  if (data.length === 0 || data.length % 4 !== 0) return false;
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  const unpadded = padding === 0 ? data : data.slice(0, -padding);
+  return unpadded.length > 0 && !/[^A-Za-z0-9+/]/u.test(unpadded);
+}
+
+function decodeAttachmentData(data: string): Buffer {
+  if (!isValidAttachmentData(data)) {
+    throw new Error("Attachment data must be nonempty base64.");
+  }
+  return Buffer.from(data, "base64");
+}
+
+/** Transform only prompt audio/file parts, leaving arbitrary tool payloads alone. */
+function mapSessionAttachments<T>(value: T, transform: (data: string) => string): T {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  const mapPart = (part: unknown): unknown => {
+    if (part === null || typeof part !== "object" || Array.isArray(part)) return part;
+    const item = part as Record<string, unknown>;
+    if ((item.type !== "audio" && item.type !== "file") || typeof item.data !== "string") return part;
+    return { ...item, data: transform(item.data) };
+  };
+  const result = { ...record };
+  for (const field of ["messages", "archivedMessages"] as const) {
+    if (!Array.isArray(record[field])) continue;
+    result[field] = (record[field] as unknown[]).map((message) => {
+      if (message === null || typeof message !== "object" || Array.isArray(message)) return message;
+      const item = message as Record<string, unknown>;
+      return Array.isArray(item.content) ? { ...item, content: item.content.map(mapPart) } : message;
+    });
+  }
+  if (Array.isArray(record.transcript)) {
+    result.transcript = record.transcript.map((entry: unknown) => {
+      if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return entry;
+      const item = entry as Record<string, unknown>;
+      return Array.isArray(item.parts) ? { ...item, parts: item.parts.map(mapPart) } : entry;
+    });
+  }
+  return result as T;
+}
 
 interface ArrayFingerprints {
   messages: string[];
@@ -113,6 +169,7 @@ interface SessionCacheEntry {
   signature: string;
   journalRecords: number;
   generation: number;
+  inlineAttachments: boolean;
 }
 
 function isValidWireImage(value: unknown): value is WireImage {
@@ -134,7 +191,16 @@ function isValidTranscriptEntry(value: unknown): value is TranscriptEntry {
         typeof (entry.event as { type?: unknown }).type === "string")) &&
     typeof entry.text === "string" &&
     (entry.images === undefined ||
-      (Array.isArray(entry.images) && entry.images.every(isValidWireImage)))
+      (Array.isArray(entry.images) && entry.images.every(isValidWireImage))) &&
+    (entry.parts === undefined || (Array.isArray(entry.parts) && entry.parts.every((part: unknown) => {
+      if (part === null || typeof part !== "object") return false;
+      const item = part as Record<string, unknown>;
+      if (item.type === "text") return typeof item.text === "string";
+      if (!isValidWireImage(part)) return false;
+      if (item.type === "image") return true;
+      if (item.type === "audio") return item.uri === undefined || typeof item.uri === "string";
+      return item.type === "file" && typeof item.uri === "string" && typeof item.filename === "string";
+    })))
   );
 }
 
@@ -190,6 +256,7 @@ function parseStoredSession(value: unknown): StoredSession {
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
     ...(typeof record.title === "string" ? { title: record.title } : {}),
+    ...(typeof record.archived === "boolean" ? { archived: record.archived } : {}),
     ...(parseClientSystemPrompt(record.clientSystemPrompt) === undefined
       ? {}
       : { clientSystemPrompt: parseClientSystemPrompt(record.clientSystemPrompt)! }),
@@ -280,6 +347,7 @@ function metaFromSession(session: StoredSession): Record<string, unknown> {
     updatedAt: session.updatedAt,
   };
   if (session.title !== undefined) meta.title = session.title;
+  if (session.archived !== undefined) meta.archived = session.archived;
   if (session.clientSystemPrompt !== undefined) meta.clientSystemPrompt = session.clientSystemPrompt;
   if (session.model !== undefined) meta.model = session.model;
   if (session.reasoningEffort !== undefined) meta.reasoningEffort = session.reasoningEffort;
@@ -606,50 +674,53 @@ function writeSnapshotAtomic(
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tempPath = `${filePath}.${process.pid}.${Date.now().toString(36)}.tmp`;
   const text = JSON.stringify({ ...session, [SNAPSHOT_GENERATION_KEY]: generation }, null, 2);
-  if (fsync) {
-    const fd = fs.openSync(tempPath, "w");
-    try {
-      fs.writeFileSync(fd, text, "utf8");
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-  } else {
-    fs.writeFileSync(tempPath, text, "utf8");
-    try {
-      fs.renameSync(tempPath, filePath);
-    } catch {
-      fs.writeFileSync(filePath, text, "utf8");
-      try {
-        fs.unlinkSync(tempPath);
-      } catch {
-        // The temp file may already be gone.
-      }
-    }
-    return;
-  }
   try {
+    if (fsync) {
+      const fd = fs.openSync(tempPath, "w");
+      try {
+        fs.writeFileSync(fd, text, "utf8");
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } else {
+      fs.writeFileSync(tempPath, text, "utf8");
+    }
     fs.renameSync(tempPath, filePath);
-  } catch {
-    fs.writeFileSync(filePath, text, "utf8");
+  } finally {
     try {
       fs.unlinkSync(tempPath);
     } catch {
-      // The temp file may already be gone.
+      // The temp file may already have been renamed or never created.
     }
   }
 }
 
-function appendJournalRecord(journalPath: string, line: string): void {
+function rewriteJournalAtomic(journalPath: string, text: string): void {
+  const tempPath = `${journalPath}.${NodeCrypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tempPath, text, "utf8");
+    fs.renameSync(tempPath, journalPath);
+  } finally {
+    try { fs.unlinkSync(tempPath); }
+    catch { /* The temp file may already have been renamed or never created. */ }
+  }
+}
+
+function appendJournalRecord(journalPath: string, line: string): { error: unknown; restored: boolean } | undefined {
+  let originalSize = 0;
+  let existed = false;
   try {
     const stat = fs.statSync(journalPath);
+    existed = true;
+    originalSize = stat.size;
     if (stat.size > 0) {
-      const fd = fs.openSync(journalPath, "r+");
+      const fd = fs.openSync(journalPath, "r");
       try {
         const lastByte = Buffer.alloc(1);
         fs.readSync(fd, lastByte, 0, 1, stat.size - 1);
         if (lastByte[0] !== 0x0a) {
-          fs.writeSync(fd, Buffer.from("\n"), 0, 1, stat.size);
+          throw new Error("Session journal has an incomplete record; reload the session before saving.");
         }
       } finally {
         fs.closeSync(fd);
@@ -658,7 +729,44 @@ function appendJournalRecord(journalPath: string, line: string): void {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  fs.appendFileSync(journalPath, line, "utf8");
+  try {
+    fs.appendFileSync(journalPath, line, "utf8");
+    return undefined;
+  } catch (error) {
+    // An append can fail after writing some or all of the record. The
+    // terminating newline is the commit marker; confirm the actual bytes
+    // before deciding whether to report failure or roll the append back.
+    try {
+      const bytes = Buffer.from(line, "utf8");
+      const size = fs.statSync(journalPath).size;
+      const appended = size - originalSize;
+      if (appended >= 0 && appended <= bytes.length) {
+        const fd = fs.openSync(journalPath, "r");
+        const actual = Buffer.alloc(appended);
+        let offset = 0;
+        try {
+          while (offset < appended) {
+            const read = fs.readSync(fd, actual, offset, appended - offset, originalSize + offset);
+            if (read === 0) break;
+            offset += read;
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+        if (offset === appended && actual.equals(bytes.subarray(0, appended))) {
+          if (appended === bytes.length) return undefined;
+          fs.truncateSync(journalPath, originalSize);
+          return { error, restored: true };
+        }
+      }
+    } catch (inspectionError) {
+      if (!existed && (inspectionError as NodeJS.ErrnoException).code === "ENOENT") {
+        return { error, restored: true };
+      }
+      // A later load will discard an incomplete final record.
+    }
+    return { error, restored: false };
+  }
 }
 
 export class SessionStore {
@@ -668,6 +776,8 @@ export class SessionStore {
   private readonly journalMaxBytes: number;
   private readonly journalMaxRecords: number;
   private readonly snapshotFsync: boolean;
+  private readonly maxAttachmentBytes: number;
+  private readonly maxSessionAttachmentBytes: number;
   private readonly cache = new Map<string, SessionCacheEntry>();
 
   constructor(dataDir: string, options: SessionStoreOptions = {}) {
@@ -677,6 +787,8 @@ export class SessionStore {
     this.journalMaxBytes = options.journalMaxBytes ?? DEFAULT_JOURNAL_MAX_BYTES;
     this.journalMaxRecords = options.journalMaxRecords ?? DEFAULT_JOURNAL_MAX_RECORDS;
     this.snapshotFsync = options.snapshotFsync ?? true;
+    this.maxAttachmentBytes = options.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
+    this.maxSessionAttachmentBytes = options.maxSessionAttachmentBytes ?? DEFAULT_MAX_SESSION_ATTACHMENT_BYTES;
   }
 
   private snapshotPath(id: string): string {
@@ -700,27 +812,221 @@ export class SessionStore {
     return path.join(this.sessionsDir, `${id}.cursors`, `${cursorId}.json`);
   }
 
+  private attachmentDir(id: string): string {
+    if (!SESSION_ID_PATTERN.test(id)) throw new Error("Invalid session id.");
+    return path.join(this.sessionsDir, `${id}.attachments`);
+  }
+
+  private attachmentInventory(id: string): Map<string, number> {
+    const dir = this.attachmentDir(id);
+    let names: string[];
+    try { names = fs.readdirSync(dir); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Map();
+      throw error;
+    }
+    const result = new Map<string, number>();
+    for (const name of names) {
+      if (!/^[a-f0-9]{64}$/u.test(name)) continue;
+      const stat = fs.lstatSync(path.join(dir, name));
+      if (!stat.isFile()) throw new Error(`Invalid attachment storage entry: ${name}`);
+      result.set(name, stat.size);
+    }
+    return result;
+  }
+
+  private prepareAttachments<T>(id: string, value: T, write: boolean): T {
+    const inventory = this.attachmentInventory(id);
+    const pending = new Map<string, Buffer>();
+    const refsByData = new Map<string, string>();
+    const mapped = mapSessionAttachments(value, (data) => {
+      const ref = ATTACHMENT_REF_PATTERN.exec(data);
+      if (ref !== null) {
+        if (!inventory.has(ref[1]!)) throw new Error("A saved attachment is missing.");
+        return data;
+      }
+      const cached = refsByData.get(data);
+      if (cached !== undefined) return cached;
+      const bytes = decodeAttachmentData(data);
+      const hash = NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+      if (!inventory.has(hash)) pending.set(hash, bytes);
+      const marker = `${ATTACHMENT_REF_PREFIX}${hash}`;
+      refsByData.set(data, marker);
+      return marker;
+    });
+    if (!write || pending.size === 0) return mapped;
+    const dir = this.attachmentDir(id);
+    fs.mkdirSync(dir, { recursive: true });
+    for (const [hash, bytes] of pending) {
+      const target = path.join(dir, hash);
+      const temp = path.join(dir, `.${hash}.${NodeCrypto.randomUUID()}.tmp`);
+      try {
+        const fd = fs.openSync(temp, "wx", 0o600);
+        try {
+          fs.writeFileSync(fd, bytes);
+          if (this.snapshotFsync) fs.fsyncSync(fd);
+        } finally { fs.closeSync(fd); }
+        fs.renameSync(temp, target);
+      } finally {
+        try { fs.unlinkSync(temp); } catch { /* Renamed or never created. */ }
+      }
+    }
+    return mapped;
+  }
+
+  /** Check the incoming media and retained history before the prompt mutates a session. */
+  assertAttachmentCapacity(id: string, value: { messages: WireMessage[]; archivedMessages: WireMessage[]; transcript: TranscriptEntry[] }, parts: readonly WireContentPart[] = []): void {
+    if (!SESSION_ID_PATTERN.test(id)) throw new Error("Invalid session id.");
+    const incoming = parts.filter((part): part is Extract<WireContentPart, { type: "audio" | "file" }> => part.type === "audio" || part.type === "file");
+    if (incoming.length === 0) return;
+    this.withLock(id, () => {
+      // A crash can leave a staged blob without any persisted references.
+      // Reclaim those files before applying the quota to a new prompt.
+      this.pruneAttachments(id);
+      const retained = this.attachmentInventory(id);
+      // Older sessions may contain inline media above today's limits. Count it
+      // as existing data without applying the limits until new data is added.
+      mapSessionAttachments(value, (data) => {
+        const ref = ATTACHMENT_REF_PATTERN.exec(data);
+        if (ref !== null) {
+          if (!retained.has(ref[1]!)) throw new Error("A saved attachment is missing.");
+        } else {
+          const bytes = decodeAttachmentData(data);
+          retained.set(NodeCrypto.createHash("sha256").update(bytes).digest("hex"), bytes.length);
+        }
+        return data;
+      });
+      let total = [...retained.values()].reduce((sum, size) => sum + size, 0);
+      for (const part of incoming) {
+        const bytes = decodeAttachmentData(part.data);
+        if (bytes.length > this.maxAttachmentBytes) {
+          throw new SessionAttachmentLimitError(`An audio or file attachment exceeds the ${this.maxAttachmentBytes} byte limit.`);
+        }
+        const hash = NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+        if (retained.has(hash)) continue;
+        total += bytes.length;
+        if (total > this.maxSessionAttachmentBytes) {
+          throw new SessionAttachmentLimitError(`Audio and file attachments exceed the ${this.maxSessionAttachmentBytes} byte session limit.`);
+        }
+        retained.set(hash, bytes.length);
+      }
+    });
+  }
+
+  private hydrateAttachments<T>(id: string, value: T): T {
+    const cache = new Map<string, string>();
+    return mapSessionAttachments(value, (data) => {
+      const match = ATTACHMENT_REF_PATTERN.exec(data);
+      if (match === null) return data;
+      const hash = match[1]!;
+      const cached = cache.get(hash);
+      if (cached !== undefined) return cached;
+      const target = path.join(this.attachmentDir(id), hash);
+      if (!fs.lstatSync(target).isFile()) throw new Error("Invalid saved attachment.");
+      const bytes = fs.readFileSync(target);
+      if (NodeCrypto.createHash("sha256").update(bytes).digest("hex") !== hash) throw new Error("Saved attachment is corrupt.");
+      const encoded = bytes.toString("base64");
+      cache.set(hash, encoded);
+      return encoded;
+    });
+  }
+
+  private pruneAttachments(id: string): void {
+    const dir = this.attachmentDir(id);
+    let names: string[];
+    try { names = fs.readdirSync(dir); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    const referenced = new Set<string>();
+    const readText = (filename: string): string | undefined => {
+      try { return fs.readFileSync(filename, "utf8"); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+      }
+    };
+    const collect = (text: string): void => {
+      for (const match of text.matchAll(ATTACHMENT_REF_SCAN)) referenced.add(match[1]!);
+    };
+    const snapshot = readText(this.snapshotPath(id));
+    let snapshotGeneration: number | undefined;
+    if (snapshot !== undefined) {
+      collect(snapshot);
+      try {
+        const parsed: unknown = JSON.parse(snapshot);
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && (parsed as { id?: unknown }).id === id) {
+          const raw = (parsed as Record<string, unknown>)[SNAPSHOT_GENERATION_KEY];
+          snapshotGeneration = typeof raw === "number" && Number.isInteger(raw) && raw >= 0 ? raw : 0;
+        }
+      } catch {
+        // If the snapshot cannot be interpreted, retain all journal references.
+      }
+    }
+    const journal = readText(this.journalPath(id));
+    if (journal !== undefined) {
+      for (const line of journal.split(/\r?\n/u)) {
+        let stale = false;
+        if (snapshotGeneration !== undefined) {
+          try {
+            const parsed: unknown = JSON.parse(line);
+            if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && (parsed as { v?: unknown }).v === 1) {
+              const raw = (parsed as { g?: unknown }).g;
+              const generation = typeof raw === "number" && Number.isInteger(raw) && raw >= 0 ? raw : 0;
+              stale = generation < snapshotGeneration;
+            }
+          } catch {
+            // A malformed record is conservatively kept for this cleanup.
+          }
+        }
+        if (!stale) collect(line);
+      }
+    }
+    const cursors = path.join(this.sessionsDir, `${id}.cursors`);
+    let cursorNames: string[] = [];
+    try { cursorNames = fs.readdirSync(cursors); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    for (const name of cursorNames) {
+      if (!name.endsWith(".json")) continue;
+      const cursor = readText(path.join(cursors, name));
+      if (cursor !== undefined) collect(cursor);
+    }
+    for (const name of names) {
+      if ((/^[a-f0-9]{64}$/u.test(name) && !referenced.has(name)) || /^\.[a-f0-9]{64}\.[a-f0-9-]+\.tmp$/u.test(name)) {
+        fs.unlinkSync(path.join(dir, name));
+      }
+    }
+  }
+
   saveCursor(id: string, cursorId: string, checkpoint: unknown): void {
     const target = this.cursorPath(id, cursorId);
     this.withLock(id, () => {
       fs.mkdirSync(path.dirname(target), { recursive: true });
       const temp = `${target}.${NodeCrypto.randomUUID()}.tmp`;
       try {
-        fs.writeFileSync(temp, JSON.stringify(checkpoint), { encoding: "utf8", mode: 0o600 });
+        const stored = this.prepareAttachments(id, checkpoint, true);
+        fs.writeFileSync(temp, JSON.stringify(stored), { encoding: "utf8", mode: 0o600 });
         fs.renameSync(temp, target);
       } finally {
         try { fs.unlinkSync(temp); } catch { /* Renamed or never created. */ }
+        try { this.pruneAttachments(id); } catch { /* Keep data if cleanup cannot safely complete. */ }
       }
     });
   }
 
   loadCursor(id: string, cursorId: string): unknown {
-    return JSON.parse(fs.readFileSync(this.cursorPath(id, cursorId), "utf8")) as unknown;
+    const target = this.cursorPath(id, cursorId);
+    return this.withLock(id, () => this.hydrateAttachments(id, JSON.parse(fs.readFileSync(target, "utf8")) as unknown));
   }
 
   deleteCursor(id: string, cursorId: string): void {
-    try { fs.unlinkSync(this.cursorPath(id, cursorId)); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    const target = this.cursorPath(id, cursorId);
+    this.withLock(id, () => {
+      try { fs.unlinkSync(target); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      this.pruneAttachments(id);
+    });
   }
 
   private writeSummary(id: string, session: StoredSession, sourceSignature: string): void {
@@ -758,10 +1064,12 @@ export class SessionStore {
     } catch {
       // Missing or stale summary; rebuild it from the snapshot and journal below.
     }
-    const result = this.readCompositeLocked(id, false);
-    const summary = summaryFromSession(result.state);
-    this.writeSummary(id, result.state, result.signature);
-    return summary;
+    return this.withLock(id, () => {
+      const result = this.readCompositeLocked(id, false);
+      const summary = summaryFromSession(result.state);
+      this.writeSummary(id, result.state, result.signature);
+      return summary;
+    });
   }
 
   private withLock<T>(id: string, fn: () => T): T {
@@ -798,6 +1106,7 @@ export class SessionStore {
     fingerprints: ArrayFingerprints,
     journalRecords: number,
     generation: number,
+    inlineAttachments = false,
   ): void {
     this.cache.set(id, {
       meta: structuredClone(metaFromSession(state)),
@@ -805,7 +1114,26 @@ export class SessionStore {
       signature,
       journalRecords,
       generation,
+      inlineAttachments,
     });
+  }
+
+  private rememberCommittedSave(
+    id: string,
+    session: StoredSession,
+    fingerprints: ArrayFingerprints,
+    journalRecords: number,
+    generation: number,
+  ): void {
+    try {
+      const signature = this.fileSignature(id);
+      this.writeSummary(id, session, signature);
+      this.remember(id, session, signature, fingerprints, journalRecords, generation);
+    } catch {
+      // The save has already committed. If its signature cannot be read,
+      // require a reload before another write instead of masking a conflict.
+      this.remember(id, session, "unavailable-after-commit", fingerprints, journalRecords, generation);
+    }
   }
 
   private readCompositeLocked(
@@ -817,6 +1145,7 @@ export class SessionStore {
     signature: string;
     journalRecords: number;
     generation: number;
+    inlineAttachments: boolean;
   } {
     const snapshotPath = this.snapshotPath(id);
     let text: string;
@@ -860,6 +1189,8 @@ export class SessionStore {
       const lines = journalText.split(/\r?\n/u);
       const validLines: string[] = [];
       let rewriteJournal = journalText.includes("\r") || !journalText.endsWith("\n");
+      let truncateTailOnly = !journalText.includes("\r") && !journalText.endsWith("\n");
+      if (!journalText.endsWith("\n")) lines.pop();
       for (const line of lines) {
         if (line.trim().length === 0) continue;
         let record: unknown;
@@ -868,6 +1199,7 @@ export class SessionStore {
         } catch {
           // Discard a partial trailing line from an interrupted append.
           rewriteJournal = true;
+          truncateTailOnly = false;
           break;
         }
         if (
@@ -877,6 +1209,7 @@ export class SessionStore {
           (record as { v?: unknown }).v !== 1
         ) {
           rewriteJournal = true;
+          truncateTailOnly = false;
           break;
         }
         const journalRecord = record as JournalRecord;
@@ -889,10 +1222,12 @@ export class SessionStore {
         if (recordGeneration < generation) {
           // A crash during compaction can leave stale pre-snapshot records behind.
           rewriteJournal = true;
+          truncateTailOnly = false;
           continue;
         }
         if (recordGeneration > generation) {
           rewriteJournal = true;
+          truncateTailOnly = false;
           break;
         }
         applyJournalRecord(base, journalRecord);
@@ -900,18 +1235,29 @@ export class SessionStore {
         validLines.push(JSON.stringify(journalRecord));
       }
       if (rewriteJournal && repairJournal) {
-        const repaired = validLines.length > 0 ? `${validLines.join("\n")}\n` : "";
-        fs.writeFileSync(journalPath, repaired, "utf8");
+        if (truncateTailOnly) {
+          const complete = journalText.slice(0, journalText.lastIndexOf("\n") + 1);
+          fs.truncateSync(journalPath, Buffer.byteLength(complete, "utf8"));
+        } else {
+          const repaired = validLines.length > 0 ? `${validLines.join("\n")}\n` : "";
+          rewriteJournalAtomic(journalPath, repaired);
+        }
       }
       base = parseStoredSession(base);
     }
-    const state = base;
+    let inlineAttachments = false;
+    mapSessionAttachments(base, (data) => {
+      if (!ATTACHMENT_REF_PATTERN.test(data)) inlineAttachments = true;
+      return data;
+    });
+    const state = this.hydrateAttachments(id, base);
     return {
       state,
       fingerprints: computeFingerprints(state),
       signature: this.fileSignature(id),
       journalRecords,
       generation,
+      inlineAttachments,
     };
   }
 
@@ -929,9 +1275,14 @@ export class SessionStore {
         result.fingerprints,
         result.journalRecords,
         result.generation,
+        result.inlineAttachments,
       );
       return result.state;
     });
+  }
+
+  exists(id: string): boolean {
+    return SESSION_ID_PATTERN.test(id) && fs.existsSync(this.snapshotPath(id));
   }
 
   list(): SessionSummary[] {
@@ -993,6 +1344,7 @@ export class SessionStore {
       }
       // id was validated above; the directory is confined to this session.
       fs.rmSync(path.join(this.sessionsDir, `${id}.cursors`), { recursive: true, force: true });
+      fs.rmSync(this.attachmentDir(id), { recursive: true, force: true });
       this.cache.delete(id);
       return removed;
     });
@@ -1004,100 +1356,108 @@ export class SessionStore {
     }
     const id = session.id;
     this.withLock(id, () => {
-      const snapshotPath = this.snapshotPath(id);
-      const journalPath = this.journalPath(id);
-      const snapshotExists = fs.existsSync(snapshotPath);
-      if (!snapshotExists) {
-        const generation = 1;
-        writeSnapshotAtomic(snapshotPath, session, this.snapshotFsync, generation);
-        try {
-          fs.unlinkSync(journalPath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        }
-        const signature = this.fileSignature(id);
-        this.writeSummary(id, session, signature);
-        this.remember(
-          id,
-          session,
-          signature,
-          computeFingerprints(session),
-          0,
-          generation,
-        );
-        return;
-      }
-      let entry = this.cache.get(id);
-      if (entry === undefined) {
-        const loaded = this.readCompositeLocked(id);
-        entry = {
-          meta: structuredClone(metaFromSession(loaded.state)),
-          fingerprints: loaded.fingerprints,
-          signature: loaded.signature,
-          journalRecords: loaded.journalRecords,
-          generation: loaded.generation,
-        };
-        this.cache.set(id, entry);
-      }
-      const currentSignature = this.fileSignature(id);
-      if (entry.signature !== currentSignature) {
-        throw new SessionConflictError(
-          `Session ${id} changed on disk since it was loaded. Reload it before saving again.`,
-        );
-      }
-      const nextFingerprints = computeFingerprints(session);
-      const diff = buildJournalRecord(
-        entry.meta,
-        entry.fingerprints,
-        session,
-        nextFingerprints,
-      );
-      if (diff === undefined) {
-        this.writeSummary(id, session, currentSignature);
-        return;
-      }
-      const record: JournalRecord = { v: 1, g: entry.generation, ...diff };
-      appendJournalRecord(journalPath, `${JSON.stringify(record)}\n`);
-      const records = entry.journalRecords + 1;
-      let journalStat: fs.Stats | undefined;
       try {
-        journalStat = fs.statSync(journalPath);
-      } catch {
-        journalStat = undefined;
-      }
-      const shouldCompact =
-        records >= this.journalMaxRecords ||
-        (journalStat !== undefined && journalStat.size >= this.journalMaxBytes);
-      if (shouldCompact) {
-        const nextGeneration = entry.generation + 1;
-        writeSnapshotAtomic(snapshotPath, session, this.snapshotFsync, nextGeneration);
-        try {
-          fs.unlinkSync(journalPath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        const snapshotPath = this.snapshotPath(id);
+        const journalPath = this.journalPath(id);
+        const snapshotExists = fs.existsSync(snapshotPath);
+        if (!snapshotExists) {
+          const generation = 1;
+          const stored = this.prepareAttachments(id, session, true);
+          const fingerprints = computeFingerprints(session);
+          // An orphaned journal cannot be used without its original snapshot.
+          // Discard it before committing a new snapshot, not afterwards.
+          try {
+            fs.unlinkSync(journalPath);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          }
+          writeSnapshotAtomic(snapshotPath, stored, this.snapshotFsync, generation);
+          this.rememberCommittedSave(id, session, fingerprints, 0, generation);
+          return;
         }
-        const signature = this.fileSignature(id);
-        this.writeSummary(id, session, signature);
-        this.remember(
-          id,
+        let entry = this.cache.get(id);
+        if (entry === undefined) {
+          const loaded = this.readCompositeLocked(id);
+          entry = {
+            meta: structuredClone(metaFromSession(loaded.state)),
+            fingerprints: loaded.fingerprints,
+            signature: loaded.signature,
+            journalRecords: loaded.journalRecords,
+            generation: loaded.generation,
+            inlineAttachments: loaded.inlineAttachments,
+          };
+          this.cache.set(id, entry);
+        }
+        const currentSignature = this.fileSignature(id);
+        if (entry.signature !== currentSignature) {
+          throw new SessionConflictError(
+            `Session ${id} changed on disk since it was loaded. Reload it before saving again.`,
+          );
+        }
+        const nextFingerprints = computeFingerprints(session);
+        if (entry.inlineAttachments) {
+          const nextGeneration = entry.generation + 1;
+          const stored = this.prepareAttachments(id, session, true);
+          writeSnapshotAtomic(snapshotPath, stored, this.snapshotFsync, nextGeneration);
+          try { fs.unlinkSync(journalPath); }
+          catch { /* The new generation makes any old journal records stale. */ }
+          this.rememberCommittedSave(id, session, nextFingerprints, 0, nextGeneration);
+          return;
+        }
+        const diff = buildJournalRecord(
+          entry.meta,
+          entry.fingerprints,
           session,
-          signature,
           nextFingerprints,
-          0,
-          nextGeneration,
         );
-        return;
+        if (diff === undefined) {
+          this.writeSummary(id, session, currentSignature);
+          return;
+        }
+        const stored = this.prepareAttachments(id, session, true);
+        const storedDiff = buildJournalRecord(entry.meta, entry.fingerprints, stored, nextFingerprints)!;
+        const record: JournalRecord = { v: 1, g: entry.generation, ...storedDiff };
+        const compactForAttachments = this.attachmentInventory(id).size > 0 &&
+          (diff.arrays?.transcript?.replace !== undefined || diff.arrays?.transcript?.dropFront !== undefined);
+        const appendFailure = appendJournalRecord(journalPath, `${JSON.stringify(record)}\n`);
+        if (appendFailure !== undefined) {
+          if (appendFailure.restored) {
+            try { entry.signature = this.fileSignature(id); }
+            catch { entry.signature = "unavailable-after-failed-append"; }
+          }
+          throw appendFailure.error;
+        }
+        const records = entry.journalRecords + 1;
+        let journalStat: fs.Stats | undefined;
+        try {
+          journalStat = fs.statSync(journalPath);
+        } catch {
+          journalStat = undefined;
+        }
+        const shouldCompact =
+          records >= this.journalMaxRecords ||
+          (journalStat !== undefined && journalStat.size >= this.journalMaxBytes) ||
+          compactForAttachments;
+        let generation = entry.generation;
+        let committedRecords = records;
+        if (shouldCompact) {
+          const nextGeneration = entry.generation + 1;
+          try {
+            writeSnapshotAtomic(snapshotPath, stored, this.snapshotFsync, nextGeneration);
+            generation = nextGeneration;
+            committedRecords = 0;
+            try { fs.unlinkSync(journalPath); }
+            catch { /* Old records are ignored under the new generation. */ }
+          } catch {
+            // The journal append already committed this save. A failed atomic
+            // snapshot replacement leaves that journal available for recovery.
+          }
+        }
+        this.rememberCommittedSave(id, session, nextFingerprints, committedRecords, generation);
+      } finally {
+        // A failed save may have staged blobs that were never referenced.
+        try { this.pruneAttachments(id); } catch { /* Keep data if cleanup cannot safely complete. */ }
       }
-      const signature = this.fileSignature(id);
-      this.writeSummary(id, session, signature);
-      this.remember(
-        id,
-        session,
-        signature,
-        nextFingerprints,
-        records,
-        entry.generation,
-      );
     });
   }
 }

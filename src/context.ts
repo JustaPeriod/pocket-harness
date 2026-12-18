@@ -16,6 +16,8 @@ export function wireContentText(content: WireContent): string {
   for (const part of content) {
     if (part.type === "text") parts.push(part.text);
     else if (part.type === "image") parts.push(`[image attachment: ${part.mimeType}]`);
+    else if (part.type === "audio") parts.push(`[audio attachment: ${part.mimeType}]`);
+    else parts.push(`[file attachment: ${part.filename}, ${part.mimeType}]`);
   }
   return parts.join("\n");
 }
@@ -159,7 +161,7 @@ export function estimateMessageTokens(message: WireMessage, tokenScale = 1): num
     let images = 0;
     for (const part of message.content) {
       if (part.type === "text") chars += part.text.length;
-      else if (part.type === "image") images += 1;
+      else images += 1;
     }
     return Math.ceil((chars / 4) * scale) + images * 1_500 + 4;
   }
@@ -196,10 +198,10 @@ export function estimateRequestTokens(
   return tokens;
 }
 
-function archivedImageMarker(mimeType: string, data: string): string {
+function archivedImageMarker(mimeType: string, data: string, kind: "image" | "audio" | "file"): string {
   const bytes = Math.floor((data.length * 3) / 4);
   const digest = NodeCrypto.createHash("sha256").update(data).digest("hex").slice(0, 16);
-  return `[Archived image omitted to bound session file size: ${mimeType}, ${data.length} base64 chars (about ${bytes} bytes), sha256: ${digest}]`;
+  return `[Archived ${kind} omitted to bound session file size: ${mimeType}, ${data.length} base64 chars (about ${bytes} bytes), sha256: ${digest}]`;
 }
 
 function compactMessageArchivedImages(
@@ -213,7 +215,7 @@ function compactMessageArchivedImages(
   }
   let changed = false;
   const parts: WireContentPart[] = content.map((part) => {
-    if (part.type !== "image") return part;
+    if (part.type === "text") return part;
     if (
       part.data.length <= MAX_ARCHIVED_IMAGE_CHARS &&
       part.data.length <= budget.remainingChars
@@ -224,7 +226,7 @@ function compactMessageArchivedImages(
     changed = true;
     return {
       type: "text" as const,
-      text: archivedImageMarker(part.mimeType, part.data),
+      text: archivedImageMarker(part.mimeType, part.data, part.type),
     };
   });
   if (!changed && !cloneUnchanged) return { message, changed: false };
@@ -236,7 +238,7 @@ export function archivedImageChars(messages: readonly WireMessage[]): number {
   for (const message of messages) {
     if (!Array.isArray(message.content)) continue;
     for (const part of message.content) {
-      if (part.type === "image") total += part.data.length;
+      if (part.type !== "text") total += part.data.length;
     }
   }
   return total;
@@ -372,13 +374,17 @@ export function selectCompactionTranscript(
   instructions: string | undefined,
   contextWindow: number,
   summaryMaxTokens: number,
+  transcriptTokenLimit?: number,
 ): { text: string; level: CompactionTranscriptLevel } {
   const fixedTokens =
     estimateTokens(COMPACTION_SYSTEM_PROMPT) +
     estimateTokens(existingSummary ?? "") +
     estimateTokens(instructions ?? "") +
     256;
-  const budget = Math.max(64, contextWindow - summaryMaxTokens - fixedTokens);
+  const budget = Math.min(
+    Math.max(64, contextWindow - summaryMaxTokens - fixedTokens),
+    transcriptTokenLimit ?? Number.POSITIVE_INFINITY,
+  );
   for (const level of TRANSCRIPT_LEVELS) {
     if (level === "omitted") break;
     const text = serializeTranscriptLevel(messages, level);

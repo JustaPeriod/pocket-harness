@@ -7,7 +7,7 @@ import * as path from "node:path";
 
 import { HarnessCore } from "../dist/agent.js";
 import { ModelCatalog } from "../dist/catalog.js";
-import { LlmError, isPreviousResponseIdError, streamChatCompletion } from "../dist/llm.js";
+import { LlmError, isPreviousResponseIdError, streamChatCompletion, toTokenUsage } from "../dist/llm.js";
 import { SessionStore } from "../dist/sessionStore.js";
 
 function tempDir(name) {
@@ -127,6 +127,50 @@ function sendResponsesJson(response, payload) {
   response.writeHead(200, { "Content-Type": "application/json" });
   response.end(JSON.stringify(payload));
 }
+
+test("per-call token usage includes measured cache and reasoning details", () => {
+  assert.deepEqual(toTokenUsage({ promptTokens: 100, completionTokens: 20, totalTokens: 999, cachedPromptTokens: 60, cacheCreationTokens: 5, reasoningTokens: 7 }), {
+    totalTokens: 120, inputTokens: 100, outputTokens: 20, cachedReadTokens: 60, cachedWriteTokens: 5, thoughtTokens: 7,
+  });
+  assert.deepEqual(toTokenUsage({ totalTokens: 42, cachedPromptTokens: -1 }), { totalTokens: 42 });
+  assert.equal(toTokenUsage({ promptTokens: 2 }), undefined);
+});
+
+test("provider requests encode audio and file attachments for each API style", async () => {
+  const server = await startRecordingServer(async (record, response) => {
+    if (record.url.includes("/responses")) {
+      sendResponsesJson(response, { id: "resp_media", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }] });
+    } else {
+      sendChatOk(response);
+    }
+  });
+  try {
+    const config = makeConfig(server.baseUrl, ".");
+    const parts = [
+      { type: "text", text: "Inspect" },
+      { type: "audio", data: "AQID", mimeType: "audio/mp3" },
+      { type: "file", data: "BAUG", mimeType: "application/pdf", filename: "report.pdf", uri: "file:///report.pdf" },
+    ];
+    await streamChatCompletion(config, [{ role: "user", content: parts }], [], new AbortController().signal, () => {});
+    assert.deepEqual(server.requests.at(-1).body.messages[0].content, [
+      { type: "text", text: "Inspect" },
+      { type: "input_audio", input_audio: { data: "AQID", format: "mp3" } },
+      { type: "file", file: { filename: "report.pdf", file_data: "data:application/pdf;base64,BAUG" } },
+    ]);
+    const responseParts = [
+      { type: "audio", data: "AQID", mimeType: "audio/webm" },
+      { type: "file", data: "BAUG", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", filename: "report.docx", uri: "file:///report.docx" },
+    ];
+    await streamChatCompletion({ ...config, apiStyle: "responses" }, [{ role: "user", content: responseParts }], [], new AbortController().signal, () => {});
+    assert.deepEqual(server.requests.at(-1).body.input[0].content, [
+      { type: "input_audio", audio_url: "data:audio/webm;base64,AQID" },
+      { type: "input_file", filename: "report.docx", file_data: "data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,BAUG" },
+    ]);
+    await assert.rejects(streamChatCompletion(config, [{ role: "user", content: responseParts }], [], new AbortController().signal, () => {}), /WAV and MP3/);
+  } finally {
+    await server.close();
+  }
+});
 
 test("provider headers, auth, query keys, body fields, max token field, and stream usage are configurable", async () => {
   const server = await startRecordingServer(async (record, response) => {

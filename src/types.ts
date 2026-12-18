@@ -18,7 +18,9 @@ export interface WireImage {
 
 export type WireContentPart =
   | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: string };
+  | { type: "image"; data: string; mimeType: string }
+  | { type: "audio"; data: string; mimeType: string; uri?: string }
+  | { type: "file"; data: string; mimeType: string; uri: string; filename: string };
 
 export type WireContent = string | WireContentPart[] | null;
 
@@ -41,6 +43,16 @@ export interface PlanItem {
   content: string;
   status: "pending" | "in_progress" | "completed";
   priority: "high" | "medium" | "low";
+}
+
+/** Provider-measured tokens from one completed model call. */
+export interface TokenUsage {
+  totalTokens: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedReadTokens?: number;
+  cachedWriteTokens?: number;
+  thoughtTokens?: number;
 }
 
 export type ToolKind = "read" | "edit" | "execute" | "search" | "other";
@@ -89,6 +101,7 @@ export interface ToolContext {
 }
 
 export type AgentEvent =
+  | { type: "token_usage"; model?: string; usage: TokenUsage }
   | { type: "subagent_update"; sessionId: string; title?: string; state: "running" | "idle" | "requires_action"; stopReason?: StopReason | "error" }
   | { type: "subagent_message"; sessionId: string; text: string; messageId: string }
   | { type: "subagent_event"; sessionId: string; event: AgentEvent }
@@ -181,6 +194,7 @@ export type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refu
 export interface PromptContent {
   text: string;
   images?: WireImage[];
+  parts?: WireContentPart[];
 }
 
 export interface ToolDefinition {

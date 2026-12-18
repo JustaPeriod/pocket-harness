@@ -65,6 +65,557 @@ function makeConfig(baseUrl, dataDir, overrides = {}) {
   };
 }
 
+test("compaction supplies audio and files to the summarizer and retains history on provider failure", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-compact-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-compact-data-"));
+  const calls = [];
+  let failSummary = false;
+  const sockets = new Set();
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    calls.push(body);
+    if (body.tools === undefined && failSummary && Array.isArray(body.messages.at(-1).content) && body.messages.at(-1).content.some((part) => part.type === "input_audio")) {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { message: "media unsupported" } }));
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ delta: { content: body.tools === undefined ? "The report describes a blue bridge and the recording says turn left." : "done" } }] }));
+    response.write(sse({ choices: [{ delta: {}, finish_reason: "stop" }] }));
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, { apiStyle: "chat", autoCompact: false, precomputeCompaction: false, requestRetries: 0 });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    const parts = [
+      { type: "text", text: "Read the report and recording" },
+      { type: "file", mimeType: "application/pdf", filename: "report.pdf", uri: "file:///report.pdf", data: "AQID" },
+      { type: "audio", mimeType: "audio/wav", data: "BAUG" },
+    ];
+    session.messages.push({ role: "user", content: parts }, { role: "assistant", content: "Acknowledged." });
+    session.transcript.push({ id: "media", role: "user", text: "Read the report and recording", parts });
+    const events = [];
+    const host = { emit: async (event) => { events.push(event); }, requestPermission: async () => "allow" };
+    const signal = new AbortController().signal;
+    failSummary = true;
+    await assert.rejects(core.prompt(session, { text: "/compact" }, host, signal), /media unsupported/);
+    assert.deepEqual(session.messages[0].content, parts);
+    assert.equal(events.some((event) => event.type === "compaction_summary_delta"), false);
+    failSummary = false;
+    assert.equal(await core.prompt(session, { text: "/compact" }, host, signal), "end_turn");
+    const summaries = calls.filter((body) => body.tools === undefined).slice(-2).map((body) => body.messages.at(-1).content);
+    assert.ok(summaries[0].some((part) => part.type === "file" && part.file.file_data === "data:application/pdf;base64,AQID"));
+    assert.ok(summaries[1].some((part) => part.type === "input_audio" && part.input_audio.data === "BAUG"));
+    assert.ok(summaries[1][0].text.includes("The report describes a blue bridge"));
+    assert.ok(summaries.every((parts) => parts.filter((part) => part.type === "file" || part.type === "input_audio").length === 1));
+    assert.match(session.historySummary, /blue bridge/);
+    assert.equal(session.messages.length, 0);
+    assert.equal(await core.prompt(session, { text: "What was in the report?" }, host, signal), "end_turn");
+    assert.ok(calls.at(-1).messages.some((message) => message.role === "system" && message.content.includes("blue bridge")));
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("media compaction retries a compatible model and avoids aggregate file limits", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-fallback-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-fallback-data-"));
+  const calls = [];
+  const sockets = new Set();
+  let completed = 0;
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    calls.push(body);
+    const parts = body.input.at(-1).content;
+    const media = Array.isArray(parts) ? parts.filter((part) => part.type === "input_file" || part.type === "input_audio") : [];
+    if ((body.model === "text-only" && media.length > 0) || (body.model === "audio-only" && media[0]?.type === "input_file") || media.length > 1) {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { message: media.length > 1 ? "Combined file size exceeded" : "This model does not support the attachment" } }));
+      return;
+    }
+    completed++;
+    const summary = body.model === "audio-only" ? "Discarded candidate summary." : media.length === 0 ? "Conversation summary." : media[0]?.type === "input_audio" ? "Audio says turn left." : "Audio says turn left. The report says blue bridge.";
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ id: `summary_${completed}`, status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: summary }] }] }));
+  });
+  server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, {
+      apiStyle: "responses", compactionModel: ["text-only", "audio-only", "fake-model"], autoCompact: false, precomputeCompaction: false, requestRetries: 0,
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    const parts = [
+      { type: "text", text: "Compare these" },
+      { type: "audio", mimeType: "audio/wav", data: "AQID" },
+      { type: "file", mimeType: "application/pdf", filename: "report.pdf", uri: "file:///report.pdf", data: "BAUG" },
+    ];
+    session.messages.push({ role: "user", content: parts }, { role: "assistant", content: "Acknowledged." });
+    session.transcript.push({ id: "media", role: "user", text: "Compare these", parts });
+    const events = [];
+    const host = { emit: async (event) => { events.push(event); }, requestPermission: async () => "allow" };
+    assert.equal(await core.prompt(session, { text: "/compact" }, host, new AbortController().signal), "end_turn");
+    assert.deepEqual(calls.map((body) => body.model), ["text-only", "text-only", "audio-only", "audio-only", "audio-only", "fake-model", "fake-model", "fake-model"]);
+    assert.ok(calls.every((body) => !Array.isArray(body.input.at(-1).content) || body.input.at(-1).content.filter((part) => part.type === "input_file" || part.type === "input_audio").length === 1));
+    assert.doesNotMatch(calls[6].input.at(-1).content[0].text, /Discarded candidate summary/);
+    assert.match(calls.at(-1).input.at(-1).content[0].text, /Audio says turn left/);
+    assert.match(session.historySummary, /Audio says turn left.*blue bridge/);
+    assert.deepEqual(events.filter((event) => event.type === "compaction_summary_delta").map((event) => event.text), [session.historySummary]);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("truncated media summaries do not replace history for either API", async () => {
+  for (const apiStyle of ["chat", "responses"]) {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-truncated-"));
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-truncated-data-"));
+    const sockets = new Set();
+    let truncate = "media";
+    const server = http.createServer(async (request, response) => {
+      const body = await readRequestBody(request);
+      const content = apiStyle === "chat" ? body.messages.at(-1).content : body.input.at(-1).content;
+      const media = Array.isArray(content);
+      const shouldTruncate = truncate === "all" || (media && truncate === "media");
+      const shouldRefuse = media && truncate === "refusal";
+      const text = shouldTruncate ? "partial summary" : "complete summary";
+      if (apiStyle === "chat") {
+        response.writeHead(200, { "Content-Type": "text/event-stream" });
+        response.write(sse({ choices: [{ delta: { content: text } }] }));
+        response.write(sse({ choices: [{ delta: {}, finish_reason: shouldTruncate ? "length" : "stop" }] }));
+        response.end("data: [DONE]\n\n");
+      } else {
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ id: "summary", status: shouldTruncate ? "incomplete" : "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text }, ...(shouldRefuse ? [{ type: "refusal", refusal: "cannot complete" }] : [])] }] }));
+      }
+    });
+    server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, { apiStyle, autoCompact: false, precomputeCompaction: false, requestRetries: 0 });
+      const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+      const session = core.newSession(workspace);
+      const parts = [
+        { type: "text", text: "Read this" },
+        { type: "file", mimeType: "application/pdf", filename: "report.pdf", uri: "file:///report.pdf", data: "AQID" },
+      ];
+      session.messages.push({ role: "user", content: parts }, { role: "assistant", content: "Acknowledged." });
+      session.transcript.push({ id: "media", role: "user", text: "Read this", parts });
+      session.historySummary = "Previously saved summary.";
+      const original = structuredClone(session.messages);
+      const events = [];
+      const host = { emit: async (event) => { events.push(event); }, requestPermission: async () => "allow" };
+      const signal = new AbortController().signal;
+      await assert.rejects(core.prompt(session, { text: "/compact" }, host, signal), /summary was truncated/);
+      assert.deepEqual(session.messages, original);
+      assert.equal(session.historySummary, "Previously saved summary.");
+      assert.deepEqual(new SessionStore(dataDir).load(session.id).messages, original);
+      assert.ok(events.some((event) => event.type === "compaction_failed"));
+      assert.equal(events.some((event) => event.type === "compaction_completed" || event.type === "compaction_summary_delta"), false);
+      truncate = "all";
+      await assert.rejects(core.prompt(session, { text: "/compact" }, host, signal), /summary was truncated/);
+      assert.deepEqual(session.messages, original);
+      assert.equal(session.historySummary, "Previously saved summary.");
+      if (apiStyle === "responses") {
+        truncate = "refusal";
+        await assert.rejects(core.prompt(session, { text: "/compact" }, host, signal), /summary was filtered/);
+        assert.deepEqual(session.messages, original);
+        assert.equal(session.historySummary, "Previously saved summary.");
+      }
+      truncate = "none";
+      assert.equal(await core.prompt(session, { text: "/compact" }, host, signal), "end_turn");
+      assert.equal(session.messages.length, 0);
+      assert.equal(session.historySummary, "complete summary");
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => server.close(resolve));
+      fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  }
+});
+
+test("filtered conversation and media summaries never replace history", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-filtered-compact-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-filtered-compact-data-"));
+  const sockets = new Set();
+  let filterPhase = "conversation";
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    const media = Array.isArray(body.messages.at(-1).content);
+    const filtered = filterPhase === (media ? "media" : "conversation");
+    const toolCall = filterPhase === "tool" && media;
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ delta: { content: filtered ? "partial filtered summary" : "complete summary" } }] }));
+    response.write(sse({ choices: [{ delta: {}, finish_reason: filtered ? "content_filter" : toolCall ? "tool_calls" : "stop" }] }));
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, { apiStyle: "chat", autoCompact: false, precomputeCompaction: false, requestRetries: 0 });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    const parts = [{ type: "text", text: "Read this" }, { type: "file", mimeType: "application/pdf", filename: "report.pdf", uri: "file:///report.pdf", data: "AQID" }];
+    session.messages.push({ role: "user", content: parts }, { role: "assistant", content: "Acknowledged." });
+    const original = structuredClone(session.messages);
+    const events = [];
+    const host = { emit: async (event) => { events.push(event); }, requestPermission: async () => "allow" };
+    for (const phase of ["conversation", "media"]) {
+      filterPhase = phase;
+      await assert.rejects(core.prompt(session, { text: "/compact" }, host, new AbortController().signal), /summary was filtered/);
+      assert.deepEqual(session.messages, original);
+      assert.deepEqual(new SessionStore(dataDir).load(session.id).messages, original);
+      assert.equal(session.historySummary, undefined);
+    }
+    filterPhase = "tool";
+    await assert.rejects(core.prompt(session, { text: "/compact" }, host, new AbortController().signal), /requested a tool/);
+    assert.deepEqual(session.messages, original);
+    assert.equal(session.historySummary, undefined);
+    assert.equal(events.some((event) => event.type === "compaction_completed" || event.type === "compaction_summary_delta"), false);
+    filterPhase = "none";
+    assert.equal(await core.prompt(session, { text: "/compact" }, host, new AbortController().signal), "end_turn");
+    assert.equal(session.historySummary, "complete summary");
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("failed automatic media compaction preserves tool outputs, including after recovery pruning", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-auto-fail-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-auto-fail-data-"));
+  const sockets = new Set();
+  let activeSession;
+  let prunedBeforeFailure = false;
+  let mainCalls = 0;
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    if (body.tools !== undefined) {
+      mainCalls++;
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { code: "context_length_exceeded", message: "maximum context length exceeded" } }));
+      return;
+    }
+    const media = Array.isArray(body.messages.at(-1).content);
+    if (media) {
+      prunedBeforeFailure = activeSession.messages.some((message) => message.role === "tool" && typeof message.content === "string" && message.content.startsWith("[Earlier tool output omitted"));
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ delta: { content: media ? "partial attachment summary" : "conversation summary" } }] }));
+    response.write(sse({ choices: [{ delta: {}, finish_reason: media ? "length" : "stop" }] }));
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    for (const mode of ["automatic", "overflow-immediate", "overflow-after-prune", "overflow-after-prior-summary"]) {
+      const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, {
+        apiStyle: "chat", autoCompact: mode === "automatic", precomputeCompaction: false,
+        contextWindow: mode === "automatic" ? 20_000 : 100_000,
+        compactBuffer: 5_000,
+        keepRecentTokens: mode === "overflow-after-prune" ? 90_000 : mode === "overflow-after-prior-summary" ? 80_000 : 0,
+        requestRetries: 0,
+      });
+      const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+      const session = core.newSession(workspace);
+      activeSession = session;
+      prunedBeforeFailure = false;
+      const initialMainCalls = mainCalls;
+      const file = { type: "file", mimeType: "application/pdf", filename: "report.pdf", uri: "file:///report.pdf", data: "AQID" };
+      const original = [
+        ...(mode === "overflow-after-prior-summary" ? [
+          { role: "user", content: "Previous task" },
+          { role: "assistant", content: null, tool_calls: [{ id: "prior", type: "function", function: { name: "read_file", arguments: "{}" } }] },
+          { role: "tool", tool_call_id: "prior", content: "P".repeat(64_000) },
+          { role: "assistant", content: "Previous task completed." },
+        ] : []),
+        { role: "user", content: [{ type: "text", text: "Read the report" }, file] },
+        { role: "assistant", content: null, tool_calls: [{ id: "old", type: "function", function: { name: "read_file", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "old", content: "O".repeat(40_000) },
+        { role: "assistant", content: null, tool_calls: [{ id: "new", type: "function", function: { name: "read_file", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "new", content: "N".repeat(260_000) },
+        { role: "assistant", content: "Done." },
+      ];
+      session.messages = structuredClone(original);
+      session.archivedMessages = [{ role: "assistant", content: "Older archive" }];
+      core.persistSession(session);
+      const events = [];
+      const host = { emit: async (event) => { events.push(event); }, requestPermission: async () => "allow" };
+      await assert.rejects(core.prompt(session, { text: "Continue" }, host, new AbortController().signal), /summary was truncated/);
+      assert.deepEqual(session.messages.slice(0, original.length), original, mode);
+      assert.deepEqual(session.archivedMessages, [{ role: "assistant", content: "Older archive" }], mode);
+      const saved = new SessionStore(dataDir).load(session.id);
+      assert.deepEqual(saved.messages.slice(0, original.length), original, mode);
+      assert.deepEqual(saved.archivedMessages, session.archivedMessages, mode);
+      assert.equal(prunedBeforeFailure, mode === "overflow-after-prune" || mode === "overflow-after-prior-summary", mode);
+      assert.equal(mainCalls - initialMainCalls, mode === "automatic" ? 0 : 1, mode);
+      assert.ok(events.some((event) => event.type === "compaction_failed"), mode);
+      assert.equal(events.some((event) => event.type === "compaction_completed"), false, mode);
+    }
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("failed media compaction commits restore state before the prompt's final save", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-save-fail-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-save-fail-data-"));
+  const sockets = new Set();
+  let activeSession;
+  let prunedBeforeSummary = false;
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    if (body.tools !== undefined) {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { code: "context_length_exceeded", message: "maximum context length exceeded" } }));
+      return;
+    }
+    if (Array.isArray(body.messages.at(-1).content)) {
+      prunedBeforeSummary = activeSession.messages.some((message) => message.role === "tool" && typeof message.content === "string" && message.content.startsWith("[Earlier tool output omitted"));
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ delta: { content: "A complete summary." } }] }));
+    response.write(sse({ choices: [{ delta: {}, finish_reason: "stop" }] }));
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    for (const mode of ["automatic", "overflow", "overflow-after-prune"]) {
+      const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, {
+        apiStyle: "chat", autoCompact: mode === "automatic", precomputeCompaction: false,
+        contextWindow: mode === "automatic" ? 20_000 : 100_000,
+        compactBuffer: 5_000, keepRecentTokens: mode === "overflow-after-prune" ? 90_000 : 0,
+        requestRetries: 0,
+      });
+      const store = new SessionStore(dataDir, { snapshotFsync: false });
+      const core = new HarnessCore(config, store);
+      const session = core.newSession(workspace);
+      activeSession = session;
+      prunedBeforeSummary = false;
+      const file = { type: "file", mimeType: "application/pdf", filename: "report.pdf", uri: "file:///report.pdf", data: "AQID" };
+      const original = [
+        { role: "user", content: [{ type: "text", text: "Read the report" }, file] },
+        { role: "assistant", content: null, tool_calls: [{ id: "old", type: "function", function: { name: "read_file", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "old", content: "O".repeat(40_000) },
+        { role: "assistant", content: null, tool_calls: [{ id: "new", type: "function", function: { name: "read_file", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "new", content: "N".repeat(260_000) },
+        { role: "assistant", content: "Done." },
+      ];
+      session.messages = structuredClone(original);
+      session.archivedMessages = [{ role: "assistant", content: "Older archive" }];
+      session.historySummary = "Previously saved summary.";
+      core.persistSession(session);
+      const realSave = store.save.bind(store);
+      let failed = false;
+      store.save = (stored) => {
+        if (!failed && stored.historySummary === "A complete summary.") {
+          failed = true;
+          throw new Error("simulated transient commit failure");
+        }
+        return realSave(stored);
+      };
+      const events = [];
+      const host = { emit: async (event) => { events.push(event); }, requestPermission: async () => "allow" };
+      await assert.rejects(core.prompt(session, { text: "Continue" }, host, new AbortController().signal), /simulated transient commit failure/, mode);
+      assert.equal(failed, true, mode);
+      assert.equal(prunedBeforeSummary, mode === "overflow-after-prune", mode);
+      assert.deepEqual(session.messages.slice(0, original.length), original, mode);
+      assert.deepEqual(session.archivedMessages, [{ role: "assistant", content: "Older archive" }], mode);
+      assert.equal(session.historySummary, "Previously saved summary.", mode);
+      const saved = new SessionStore(dataDir).load(session.id);
+      assert.deepEqual(saved.messages, session.messages, mode);
+      assert.deepEqual(saved.archivedMessages, session.archivedMessages, mode);
+      assert.equal(saved.historySummary, session.historySummary, mode);
+      assert.ok(events.some((event) => event.type === "compaction_failed"), mode);
+      assert.equal(events.some((event) => event.type === "compaction_completed"), false, mode);
+    }
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("media compaction cancellation respects the commit boundary across compaction paths", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-cancel-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-cancel-data-"));
+  const sockets = new Set();
+  let activeSession;
+  let prunedBeforeCancellation = false;
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    if (body.tools !== undefined) {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { code: "context_length_exceeded", message: "maximum context length exceeded" } }));
+      return;
+    }
+    const media = Array.isArray(body.messages.at(-1).content);
+    if (media) {
+      prunedBeforeCancellation = activeSession.messages.some((message) => message.role === "tool" && typeof message.content === "string" && message.content.startsWith("[Earlier tool output omitted"));
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ delta: { content: "A complete summary." } }] }));
+    response.write(sse({ choices: [{ delta: {}, finish_reason: "stop" }] }));
+    response.write(sse({ choices: [], usage: { prompt_tokens: media ? 42 : 1, completion_tokens: 2 } }));
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    for (const mode of ["manual", "automatic", "overflow", "overflow-after-prune", "overflow-after-commit"]) {
+      const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, {
+        apiStyle: "chat", autoCompact: mode === "automatic", precomputeCompaction: false,
+        contextWindow: mode === "automatic" ? 20_000 : 100_000,
+        compactBuffer: 5_000,
+        keepRecentTokens: mode === "overflow-after-prune" ? 90_000 : 0,
+        requestRetries: 0,
+      });
+      const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+      const session = core.newSession(workspace);
+      activeSession = session;
+      prunedBeforeCancellation = false;
+      const file = { type: "file", mimeType: "application/pdf", filename: "report.pdf", uri: "file:///report.pdf", data: "AQID" };
+      const original = [
+        { role: "user", content: [{ type: "text", text: "Read the report" }, file] },
+        { role: "assistant", content: null, tool_calls: [{ id: "old", type: "function", function: { name: "read_file", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "old", content: "O".repeat(40_000) },
+        { role: "assistant", content: null, tool_calls: [{ id: "new", type: "function", function: { name: "read_file", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "new", content: "N".repeat(260_000) },
+        { role: "assistant", content: "Done." },
+      ];
+      session.messages = structuredClone(original);
+      session.archivedMessages = [{ role: "assistant", content: "Older archive" }];
+      session.historySummary = "Previously saved summary.";
+      core.persistSession(session);
+      const controller = new AbortController();
+      const events = [];
+      const host = {
+        emit: async (event) => {
+          events.push(event);
+          if (mode === "overflow-after-commit" && event.type === "compaction_summary_delta") {
+            assert.equal(new SessionStore(dataDir).load(session.id).historySummary, "A complete summary.");
+            controller.abort();
+            await Promise.resolve();
+          } else if (mode !== "overflow-after-commit" && event.type === "token_usage" && event.usage.inputTokens === 42) {
+            controller.abort();
+            await Promise.resolve();
+          }
+        },
+        requestPermission: async () => "allow",
+      };
+      assert.equal(await core.prompt(session, { text: mode === "manual" ? "/compact" : "Continue" }, host, controller.signal), "cancelled", mode);
+      assert.equal(controller.signal.aborted, true, mode);
+      if (mode === "overflow-after-commit") {
+        assert.equal(session.historySummary, "A complete summary.");
+        assert.equal(new SessionStore(dataDir).load(session.id).historySummary, "A complete summary.");
+        assert.ok(events.some((event) => event.type === "compaction_completed"));
+        continue;
+      }
+      assert.deepEqual(session.messages.slice(0, original.length), original, mode);
+      assert.deepEqual(session.archivedMessages, [{ role: "assistant", content: "Older archive" }], mode);
+      assert.equal(session.historySummary, "Previously saved summary.", mode);
+      const saved = new SessionStore(dataDir).load(session.id);
+      assert.deepEqual(saved.messages.slice(0, original.length), original, mode);
+      assert.deepEqual(saved.archivedMessages, session.archivedMessages, mode);
+      assert.equal(saved.historySummary, session.historySummary, mode);
+      assert.equal(prunedBeforeCancellation, mode === "overflow-after-prune", mode);
+      assert.ok(events.some((event) => event.type === "compaction_failed" && event.cancelled === true), mode);
+      assert.equal(events.some((event) => event.type === "compaction_completed"), false, mode);
+    }
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("media compaction retries context overflow with a shorter transcript and preserves the prior summary", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-context-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-context-data-"));
+  const calls = [];
+  const sockets = new Set();
+  let alwaysOverflow = false;
+  let overflowText = false;
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    calls.push(body);
+    const content = body.messages.at(-1).content;
+    const media = Array.isArray(content);
+    if ((!media && overflowText) || (media && (alwaysOverflow || content[0].text.includes("OVERFLOWING_MIDDLE")))) {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { code: "context_length_exceeded", message: "maximum context length exceeded" } }));
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ delta: { content: media ? "Summary preserves the goal and document." : "BASE SUMMARY preserves the goal." } }] }));
+    response.write(sse({ choices: [{ delta: {}, finish_reason: "stop" }] }));
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, { apiStyle: "chat", autoCompact: false, precomputeCompaction: false, requestRetries: 0 });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const parts = [{ type: "text", text: "My goal" }, { type: "file", mimeType: "application/pdf", filename: "report.pdf", uri: "file:///report.pdf", data: "AQID" }];
+    const original = [
+      { role: "user", content: parts },
+      { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "read_file", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "call_1", content: `${"A".repeat(6000)}OVERFLOWING_MIDDLE${"B".repeat(6000)}` },
+      { role: "assistant", content: "Acknowledged." },
+    ];
+    const host = { emit: async () => {}, requestPermission: async () => "allow" };
+    const signal = new AbortController().signal;
+    const session = core.newSession(workspace);
+    session.messages = structuredClone(original);
+    assert.equal(await core.prompt(session, { text: "/compact" }, host, signal), "end_turn");
+    assert.equal(calls.length, 3);
+    const [failed, retried] = calls.slice(1).map((body) => body.messages.at(-1).content[0].text);
+    assert.match(failed, /OVERFLOWING_MIDDLE/);
+    assert.doesNotMatch(retried, /OVERFLOWING_MIDDLE/);
+    assert.match(retried, /BASE SUMMARY preserves the goal/);
+    assert.match(session.historySummary, /goal and document/);
+
+    const failingSession = core.newSession(workspace);
+    failingSession.messages = structuredClone(original);
+    alwaysOverflow = true;
+    await assert.rejects(core.prompt(failingSession, { text: "/compact" }, host, signal), /context length exceeded/);
+    assert.deepEqual(failingSession.messages, original);
+    assert.equal(failingSession.historySummary, undefined);
+
+    const failingTextSession = core.newSession(workspace);
+    failingTextSession.messages = structuredClone(original);
+    alwaysOverflow = false;
+    overflowText = true;
+    await assert.rejects(core.prompt(failingTextSession, { text: "/compact" }, host, signal), /too large to summarize safely/);
+    assert.deepEqual(failingTextSession.messages, original);
+    assert.equal(failingTextSession.historySummary, undefined);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
 test("automatic compaction keeps the active request when a tool returns an image", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-image-turn-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-image-turn-data-"));

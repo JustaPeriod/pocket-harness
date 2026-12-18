@@ -38,6 +38,7 @@ function finishStream(response) {
   response.write(
     sse({
       choices: [],
+      model: "fake-model",
       usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, prompt_tokens_details: { cached_tokens: 64 } },
     }),
   );
@@ -96,6 +97,10 @@ function hasToolResultAfterLastUser(body) {
 async function startFakeModel() {
   const sockets = new Set();
   const calls = [];
+  let markSuggestionStarted;
+  const suggestionStarted = new Promise((resolve) => { markSuggestionStarted = resolve; });
+  let releaseSuggestions;
+  const suggestionRelease = new Promise((resolve) => { releaseSuggestions = resolve; });
   let resolveCancelStarted;
   const cancelStarted = new Promise((resolve) => {
     resolveCancelStarted = resolve;
@@ -136,7 +141,26 @@ async function startFakeModel() {
     }
     const body = await readRequestBody(request);
     calls.push(body);
+    if (request.url === "/v1/responses") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ id: "response_media", model: "other-model", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }], usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } }));
+      return;
+    }
     const userText = lastUserText(body);
+
+    if (typeof body.messages?.[0]?.content === "string" && body.messages[0].content.startsWith("Predict up to three short")) {
+      const latest = lastUserText({ messages: body.messages.slice(0, -1) });
+      if (latest === "Delay suggestion") {
+        markSuggestionStarted();
+        await suggestionRelease;
+      }
+      const suggestions = latest === "Delay suggestion" ? ["Outdated suggestion"] : ["Run the relevant tests", "Explain the changes"];
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(sse({ choices: [{ index: 0, delta: { content: JSON.stringify(suggestions) } }] }));
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+      finishStream(response);
+      return;
+    }
 
     if (typeof userText === "string" && userText.startsWith("Ask user ")) {
       const specs = {
@@ -221,6 +245,13 @@ async function startFakeModel() {
     }
 
     response.writeHead(200, { "Content-Type": "text/event-stream" });
+
+    if (userText === "Sample via MCP" && !hasToolResultAfterLastUser(body)) {
+      response.write(sse({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "sample_mcp", type: "function", function: { name: "ask_sampling", arguments: JSON.stringify({ prompt: "MCP sample" }) } }] } }] }));
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }));
+      finishStream(response);
+      return;
+    }
 
     if (["Delegate child", "Delegate slow child", "Delegate blocked child"].includes(userText) && !hasToolResultAfterLastUser(body)) {
       response.write(sse({ choices: [{ index: 0, delta: { tool_calls: [{
@@ -471,7 +502,10 @@ async function startFakeModel() {
     baseUrl: `http://127.0.0.1:${address.port}/v1`,
     calls,
     cancelStarted,
+    suggestionStarted,
+    releaseSuggestions,
     async close() {
+      releaseSuggestions();
       for (const socket of sockets) socket.destroy();
       await new Promise((resolve) => server.close(resolve));
     },
@@ -810,6 +844,319 @@ async function waitForTestFile(file) {
   assert.ok(fs.existsSync(file), `Timed out waiting for ${file}`);
 }
 
+test("ACP archive and status preserve sessions and support archive filters", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-archive-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-archive-data-"));
+  const model = await startFakeModel();
+  let client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  try {
+    const initialized = await client.request("initialize", t3InitializeParams());
+    assert.deepEqual(initialized.agentCapabilities.sessionCapabilities.archive, {});
+    assert.deepEqual(initialized.agentCapabilities.sessionCapabilities.status, {});
+    const first = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    const second = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    await client.request("session/prompt", { sessionId: first.sessionId, prompt: [{ type: "text", text: "Remember this conversation" }] });
+    const store = new SessionStore(dataDir);
+    const before = store.load(first.sessionId);
+    assert.deepEqual(await client.request("session/status", { sessionId: first.sessionId }), { status: "open" });
+    assert.deepEqual(await client.request("session/archive", { sessionId: first.sessionId }), {});
+    assert.deepEqual(await client.request("session/archive", { sessionId: first.sessionId }), {});
+    assert.deepEqual(await client.request("session/status", { sessionId: first.sessionId }), { status: "saved" });
+    const all = (await client.request("session/list", { cwd: workspace, archived: "include" })).sessions;
+    assert.deepEqual(new Set(all.map((entry) => entry.sessionId)), new Set([first.sessionId, second.sessionId]));
+    assert.equal(all.find((entry) => entry.sessionId === first.sessionId).archived, true);
+    assert.equal(all.find((entry) => entry.sessionId === second.sessionId).archived, false);
+    assert.deepEqual((await client.request("session/list", { cwd: workspace })).sessions.map((entry) => entry.sessionId), [second.sessionId]);
+    assert.deepEqual((await client.request("session/list", { cwd: workspace, archived: "only" })).sessions.map((entry) => entry.sessionId), [first.sessionId]);
+    await assert.rejects(client.request("session/list", { cwd: workspace, archived: "other" }), (error) => error.code === -32602);
+    assert.equal(store.load(first.sessionId).updatedAt, before.updatedAt);
+    assert.deepEqual(store.load(first.sessionId).transcript, before.transcript);
+    await client.close();
+    client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+    await client.request("initialize", t3InitializeParams());
+    assert.deepEqual((await client.request("session/list", { cwd: workspace, archived: "only" })).sessions.map((entry) => entry.sessionId), [first.sessionId]);
+    assert.deepEqual(await client.request("session/unarchive", { sessionId: first.sessionId }), {});
+    assert.deepEqual(await client.request("session/unarchive", { sessionId: first.sessionId }), {});
+    assert.deepEqual(await client.request("session/status", { sessionId: first.sessionId }), { status: "saved" });
+    await client.request("session/load", { sessionId: first.sessionId, cwd: workspace, mcpServers: [] });
+    assert.deepEqual(await client.request("session/status", { sessionId: first.sessionId }), { status: "open" });
+    await client.request("session/delete", { sessionId: first.sessionId });
+    for (const method of ["session/status", "session/archive", "session/unarchive"]) {
+      await assert.rejects(client.request(method, { sessionId: first.sessionId }), (error) => error.code === -32002, method);
+    }
+  } finally {
+    await client.close();
+    await model.close();
+  }
+});
+
+test("archiving an active session remains effective after a cancelled child settles", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-archive-busy-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-archive-busy-data-"));
+  installBlockingSubagentTool(workspace);
+  const model = await startFakeModel();
+  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  try {
+    await client.request("initialize", t3InitializeParams());
+    const parent = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    const prompt = client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "Delegate blocked child" }] });
+    prompt.catch(() => {});
+    await waitForTestFile(path.join(workspace, "child-started"));
+    await client.request("session/archive", { sessionId: parent.sessionId });
+    assert.deepEqual(await client.request("session/status", { sessionId: parent.sessionId }), { status: "saved" });
+    fs.writeFileSync(path.join(workspace, "child-release"), "release");
+    assert.equal((await prompt).stopReason, "cancelled");
+    assert.equal(new SessionStore(dataDir).load(parent.sessionId).archived, true);
+    assert.deepEqual((await client.request("session/list", { cwd: workspace })).sessions, []);
+    assert.deepEqual((await client.request("session/list", { cwd: workspace, archived: "only" })).sessions.map((entry) => entry.sessionId), [parent.sessionId]);
+  } finally {
+    fs.writeFileSync(path.join(workspace, "child-release"), "release");
+    await client.close();
+    await model.close();
+  }
+});
+
+test("ACP token usage reports measured model calls only to opted-in clients and is not replayed", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-token-usage-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-token-usage-data-"));
+  const model = await startFakeModel();
+  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  let legacy;
+  try {
+    const params = t3InitializeParams();
+    params.clientCapabilities.session.tokenUsage = {};
+    params.clientCapabilities.subagents = {};
+    await client.request("initialize", params);
+    const parent = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "Create hello.txt" }] });
+    const usage = client.notifications.filter((entry) => entry.params?.update?.sessionUpdate === "token_usage");
+    assert.equal(usage.length, 2);
+    for (const entry of usage) {
+      assert.equal(entry.params.sessionId, parent.sessionId);
+      assert.equal(entry.params.update.model, "fake-model");
+      assert.deepEqual(entry.params.update.usage, { totalTokens: 120, inputTokens: 100, outputTokens: 20, cachedReadTokens: 64 });
+    }
+    const beforeChild = client.notifications.length;
+    await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "Delegate child" }] });
+    const childEvents = client.notifications.slice(beforeChild);
+    const childId = childEvents.find((entry) => entry.params?.update?.sessionUpdate === "subagent_update").params.update.sessionId;
+    assert.ok(childEvents.some((entry) => entry.params?.sessionId === childId && entry.params.update.sessionUpdate === "token_usage"));
+    assert.ok(childEvents.some((entry) => entry.params?.sessionId === parent.sessionId && entry.params.update.sessionUpdate === "token_usage"));
+    await client.request("session/close", { sessionId: parent.sessionId });
+    const replayStart = client.notifications.length;
+    await client.request("session/load", { sessionId: parent.sessionId, cwd: workspace, mcpServers: [] });
+    assert.equal(client.notifications.slice(replayStart).some((entry) => entry.params?.update?.sessionUpdate === "token_usage"), false);
+    legacy = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+    await legacy.request("initialize", t3InitializeParams());
+    const oldSession = await legacy.request("session/new", { cwd: workspace, mcpServers: [] });
+    await legacy.request("session/prompt", { sessionId: oldSession.sessionId, prompt: [{ type: "text", text: "Create hello.txt" }] });
+    assert.equal(legacy.notifications.some((entry) => entry.params?.update?.sessionUpdate === "token_usage"), false);
+  } finally {
+    await legacy?.close();
+    await client.close();
+    await model.close();
+  }
+});
+
+test("ACP token usage includes model calls made for MCP sampling", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-sampling-usage-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-sampling-usage-data-"));
+  const model = await startFakeModel();
+  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  try {
+    const params = t3InitializeParams();
+    params.clientCapabilities.session.tokenUsage = {};
+    await client.request("initialize", params);
+    const mcpServers = [{ name: "rich", command: process.execPath, args: [path.join(ROOT, "test", "fixtures", "fake-mcp-rich-server.mjs")], env: [] }];
+    const { sessionId } = await client.request("session/new", { cwd: workspace, mcpServers });
+    await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Sample via MCP" }] });
+    assert.ok(model.calls.some((call) => call.tools === undefined && lastUserText(call) === "MCP sample"));
+    const usage = client.notifications.filter((entry) => entry.params?.sessionId === sessionId && entry.params.update?.sessionUpdate === "token_usage");
+    assert.equal(usage.length, 2);
+    assert.deepEqual(usage[1].params.update.usage, { totalTokens: 120, inputTokens: 100, outputTokens: 20, cachedReadTokens: 64 });
+  } finally {
+    await client.close();
+    await model.close();
+  }
+});
+
+test("ACP suggestions are opt-in, replaced on prompt, and discard stale predictions", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-suggestions-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-suggestions-data-"));
+  const model = await startFakeModel();
+  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  let legacy;
+  try {
+    const params = t3InitializeParams();
+    params.clientCapabilities.session.promptSuggestions = {};
+    params.clientCapabilities.session.tokenUsage = {};
+    await client.request("initialize", params);
+    const { sessionId } = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Create hello.txt" }] });
+    const first = await client.waitForNotification((entry) => entry.params?.update?.sessionUpdate === "prompt_suggestions_update" && entry.params.update.suggestions.length > 0);
+    assert.deepEqual(first.params.update.suggestions.map((item) => item.prompt[0].text), ["Run the relevant tests", "Explain the changes"]);
+    assert.ok(client.notifications.some((entry) => entry.params?.update?.sessionUpdate === "token_usage"));
+    const nextStart = client.notifications.length;
+    await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Delay suggestion" }] });
+    await model.suggestionStarted;
+    assert.ok(client.notifications.slice(nextStart).some((entry) => entry.params?.update?.sessionUpdate === "prompt_suggestions_update" && entry.params.update.suggestions.length === 0));
+    const lastStart = client.notifications.length;
+    await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Next prompt" }] });
+    model.releaseSuggestions();
+    await client.waitForNotification((entry) => client.notifications.indexOf(entry) >= lastStart && entry.params?.update?.sessionUpdate === "prompt_suggestions_update" && entry.params.update.suggestions.length > 0);
+    assert.equal(client.notifications.some((entry) => JSON.stringify(entry.params?.update?.suggestions ?? []).includes("Outdated suggestion")), false);
+    const cancelStart = client.notifications.length;
+    client.notify("session/cancel", { sessionId });
+    await client.waitForNotification((entry) => client.notifications.indexOf(entry) >= cancelStart && entry.params?.update?.sessionUpdate === "prompt_suggestions_update" && entry.params.update.suggestions.length === 0);
+    const newStart = client.notifications.length;
+    await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Another prompt" }] });
+    await client.waitForNotification((entry) => client.notifications.indexOf(entry) >= newStart && entry.params?.update?.sessionUpdate === "prompt_suggestions_update" && entry.params.update.suggestions.length > 0);
+    const closeStart = client.notifications.length;
+    await client.request("session/close", { sessionId });
+    assert.ok(client.notifications.slice(closeStart).some((entry) => entry.params?.update?.sessionUpdate === "prompt_suggestions_update" && entry.params.update.suggestions.length === 0));
+    const replayStart = client.notifications.length;
+    await client.request("session/load", { sessionId, cwd: workspace, mcpServers: [] });
+    assert.equal(client.notifications.slice(replayStart).some((entry) => entry.params?.update?.sessionUpdate === "prompt_suggestions_update"), false);
+    legacy = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+    await legacy.request("initialize", t3InitializeParams());
+    const other = await legacy.request("session/new", { cwd: workspace, mcpServers: [] });
+    const callsBefore = model.calls.filter((call) => call.messages?.[0]?.content?.startsWith?.("Predict up to three short")).length;
+    await legacy.request("session/prompt", { sessionId: other.sessionId, prompt: [{ type: "text", text: "Legacy prompt" }] });
+    assert.equal(model.calls.filter((call) => call.messages?.[0]?.content?.startsWith?.("Predict up to three short")).length, callsBefore);
+    assert.equal(legacy.notifications.some((entry) => entry.params?.update?.sessionUpdate === "prompt_suggestions_update"), false);
+  } finally {
+    model.releaseSuggestions();
+    await legacy?.close();
+    await client.close();
+    await model.close();
+  }
+});
+
+test("ACP audio and PDF attachments reach the model and survive session replay", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-media-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-media-data-"));
+  const model = await startFakeModel();
+  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  try {
+    const initialized = await client.request("initialize", t3InitializeParams());
+    assert.equal(initialized.agentCapabilities.promptCapabilities.audio, true);
+    const { sessionId } = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    const prompt = [
+      { type: "text", text: "Review these" },
+      { type: "audio", mimeType: "audio/wav", data: "AQID" },
+      { type: "resource", resource: { uri: "urn:attachment:report", mimeType: "application/pdf", blob: "BAUG" } },
+      { type: "text", text: "Together" },
+    ];
+    assert.equal((await client.request("session/prompt", { sessionId, prompt })).stopReason, "end_turn");
+    const request = model.calls.find((call) => lastUserText(call) === "Review these\nTogether");
+    assert.deepEqual(request.messages.at(-1).content, [
+      { type: "text", text: "Review these" },
+      { type: "input_audio", input_audio: { data: "AQID", format: "wav" } },
+      { type: "file", file: { filename: "urn_attachment_report.pdf", file_data: "data:application/pdf;base64,BAUG" } },
+      { type: "text", text: "Together" },
+    ]);
+    assert.deepEqual(new SessionStore(dataDir).load(sessionId).transcript.find((entry) => entry.role === "user").parts.map((part) => part.type), ["text", "audio", "file", "text"]);
+    await assert.rejects(client.request("session/prompt", { sessionId, prompt: [{ type: "audio", mimeType: "audio/ogg", data: "AQID" }] }), /WAV and MP3/);
+    await assert.rejects(client.request("session/prompt", { sessionId, prompt: [{ type: "resource", resource: { uri: "file:///data.zip", mimeType: "application/zip", blob: "AQID" } }] }), /PDF file attachments/);
+    await assert.rejects(client.request("session/prompt", { sessionId, prompt: [{ type: "audio", mimeType: "audio/wav", data: "not base64" }] }), /base64/);
+    await client.request("session/close", { sessionId });
+    const replayStart = client.notifications.length;
+    await client.request("session/load", { sessionId, cwd: workspace, mcpServers: [] });
+    const replay = client.notifications.slice(replayStart).filter((entry) => entry.params?.update?.sessionUpdate === "user_message_chunk");
+    assert.deepEqual(replay.map((entry) => entry.params.update.content), prompt);
+    assert.equal((await client.request("session/prompt", { sessionId, prompt: [{ type: "audio", mimeType: "audio/mpeg", data: "AQID" }] })).stopReason, "end_turn");
+    assert.deepEqual(model.calls.at(-1).messages.at(-1).content, [{ type: "input_audio", input_audio: { data: "AQID", format: "mp3" } }]);
+
+    const compactStart = client.notifications.length;
+    assert.equal((await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "/compact" }] })).stopReason, "end_turn");
+    const liveCompaction = client.notifications.slice(compactStart)
+      .filter((entry) => ["compaction_update", "compaction_summary_chunk"].includes(entry.params?.update?.sessionUpdate))
+      .map((entry) => entry.params.update);
+    assert.deepEqual(liveCompaction.filter((update) => update.sessionUpdate === "compaction_update").map((update) => update.status), ["in_progress", "completed"]);
+    await client.request("session/close", { sessionId });
+    const compactionReplayStart = client.notifications.length;
+    await client.request("session/load", { sessionId, cwd: workspace, mcpServers: [] });
+    const replayedCompaction = client.notifications.slice(compactionReplayStart)
+      .filter((entry) => entry.params?._meta?.isReplay === true && ["compaction_update", "compaction_summary_chunk"].includes(entry.params.update.sessionUpdate))
+      .map((entry) => entry.params.update);
+    assert.deepEqual(replayedCompaction, liveCompaction);
+  } finally {
+    await client.close();
+    await model.close();
+  }
+});
+
+test("prompt hooks preserve interleaved attachment labels in model input and replay", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-media-hook-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-media-hook-data-"));
+  const pluginDir = path.join(workspace, ".pocket-harness", "plugins");
+  fs.mkdirSync(pluginDir, { recursive: true });
+  fs.writeFileSync(path.join(pluginDir, "hook.mjs"),
+    'export default { hooks: [{ event: "userPromptSubmit", run() { return { output: "hook note" }; } }] };');
+  const model = await startFakeModel();
+  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  try {
+    await client.request("initialize", t3InitializeParams());
+    const { sessionId } = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    const prompt = [
+      { type: "text", text: "First document" },
+      { type: "resource", resource: { uri: "urn:first", mimeType: "application/pdf", blob: "AQID" } },
+      { type: "text", text: "Second document" },
+      { type: "resource", resource: { uri: "urn:second", mimeType: "application/pdf", blob: "BAUG" } },
+    ];
+    assert.equal((await client.request("session/prompt", { sessionId, prompt })).stopReason, "end_turn");
+    assert.deepEqual(model.calls.at(-1).messages.at(-1).content, [
+      { type: "text", text: "First document" },
+      { type: "file", file: { filename: "urn_first.pdf", file_data: "data:application/pdf;base64,AQID" } },
+      { type: "text", text: "Second document" },
+      { type: "file", file: { filename: "urn_second.pdf", file_data: "data:application/pdf;base64,BAUG" } },
+      { type: "text", text: "Additional context from hooks:\nhook note" },
+    ]);
+    await client.request("session/close", { sessionId });
+    const replayStart = client.notifications.length;
+    await client.request("session/load", { sessionId, cwd: workspace, mcpServers: [] });
+    const replay = client.notifications.slice(replayStart).filter((entry) => entry.params?.update?.sessionUpdate === "user_message_chunk");
+    assert.deepEqual(replay.map((entry) => entry.params.update.content), [
+      ...prompt,
+      { type: "text", text: "Additional context from hooks:\nhook note" },
+    ]);
+  } finally {
+    await client.close();
+    await model.close();
+  }
+});
+
+test("ACP Responses prompts support additional audio and embedded document types", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-responses-media-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-responses-media-data-"));
+  const model = await startFakeModel();
+  const client = new AcpClient({ ...serverEnvironment(model.baseUrl, dataDir), POCKET_HARNESS_API_STYLE: "responses", POCKET_HARNESS_MODEL: "other-model" });
+  try {
+    await client.request("initialize", t3InitializeParams());
+    const { sessionId } = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    const prompt = [
+      { type: "resource", resource: { uri: "file:///voice.webm", mimeType: "audio/webm", blob: "AQID" } },
+      { type: "text", text: "Compare these" },
+      { type: "resource", resource: { uri: "file:///report.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", blob: "BAUG" } },
+    ];
+    assert.equal((await client.request("session/prompt", { sessionId, prompt })).stopReason, "end_turn");
+    const request = model.calls.find((call) => Array.isArray(call.input));
+    assert.deepEqual(request.input.at(-1).content, [
+      { type: "input_audio", audio_url: "data:audio/webm;base64,AQID" },
+      { type: "input_text", text: "Compare these" },
+      { type: "input_file", filename: "report.docx", file_data: "data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,BAUG" },
+    ]);
+    await assert.rejects(client.request("session/prompt", { sessionId, prompt: [{ type: "audio", mimeType: "audio/pcm", data: "AQID" }] }), /WAV, MP3/);
+    await client.request("session/close", { sessionId });
+    const replayStart = client.notifications.length;
+    await client.request("session/load", { sessionId, cwd: workspace, mcpServers: [] });
+    assert.deepEqual(client.notifications.slice(replayStart).filter((entry) => entry.params?.update?.sessionUpdate === "user_message_chunk").map((entry) => entry.params.update.content), prompt);
+  } finally {
+    await client.close();
+    await model.close();
+  }
+});
+
 test("deleting a session while its prompt hook is running cannot recreate cursor files", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-delete-hook-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-delete-hook-data-"));
@@ -1147,8 +1494,8 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
     assert.match(newSession.sessionId, /^ph_[a-z0-9]+$/u);
     await assert.rejects(client.request("session/prompt", {
       sessionId: newSession.sessionId,
-      prompt: [{ type: "resource", resource: { uri: "file:///example.pdf", mimeType: "application/pdf", blob: "SGVsbG8=" } }],
-    }), (error) => error.code === -32602 && /binary resources/.test(error.message));
+      prompt: [{ type: "resource", resource: { uri: "file:///example.zip", mimeType: "application/zip", blob: "SGVsbG8=" } }],
+    }), (error) => error.code === -32602 && /PDF file attachments/.test(error.message));
     const commandsNotification = client.notifications.find(
       (message) =>
         message.method === "session/update" &&

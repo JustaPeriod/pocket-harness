@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import fsBuiltin from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { SessionConflictError, SessionNotFoundError, SessionStore } from "../dist/sessionStore.js";
+import { isValidAttachmentData, SessionAttachmentLimitError, SessionConflictError, SessionNotFoundError, SessionStore } from "../dist/sessionStore.js";
 import { HarnessCore } from "../dist/agent.js";
 
 function tempDir(name) {
@@ -84,6 +86,165 @@ function makeSession(id, overrides = {}) {
     ...overrides,
   };
 }
+
+test("attachment validation handles large base64 payloads and rejects malformed padding", () => {
+  assert.equal(isValidAttachmentData("AQID".repeat(2_000_000)), true);
+  for (const value of ["", "AAA", "====", "AA=A", "A===", "AB C", "💩"]) {
+    assert.equal(isValidAttachmentData(value), false);
+  }
+  for (const value of ["AAAA", "AAA=", "AA=="]) assert.equal(isValidAttachmentData(value), true);
+});
+
+test("audio and files share bounded storage across history and cursor checkpoints", () => {
+  const dataDir = tempDir("store-attachments");
+  try {
+    const options = { snapshotFsync: false, maxAttachmentBytes: 2048, maxSessionAttachmentBytes: 2048 };
+    const store = new SessionStore(dataDir, options);
+    const id = "ph_media1";
+    const dataA = Buffer.alloc(1024, 1).toString("base64");
+    const dataB = Buffer.alloc(1024, 2).toString("base64");
+    const dataC = Buffer.alloc(1024, 3).toString("base64");
+    const audio = { type: "audio", mimeType: "audio/wav", data: dataA };
+    const file = { type: "file", mimeType: "application/pdf", filename: "test.pdf", uri: "file:///test.pdf", data: dataB };
+    const state = makeSession(id, {
+      messages: [{ role: "user", content: [audio] }],
+      transcript: [{ id: "m1", role: "user", text: "", parts: [audio] }],
+    });
+    store.save(state);
+    const sessionsDir = path.join(dataDir, "sessions");
+    const blobDir = path.join(sessionsDir, `${id}.attachments`);
+    const snapshot = fs.readFileSync(path.join(sessionsDir, `${id}.json`), "utf8");
+    assert.equal(snapshot.includes(dataA), false);
+    store.saveCursor(id, "cursor1", { messages: state.messages, archivedMessages: [], transcript: state.transcript });
+    assert.equal(fs.readFileSync(path.join(sessionsDir, `${id}.cursors`, "cursor1.json"), "utf8").includes(dataA), false);
+    assert.equal(fs.readdirSync(blobDir).length, 1);
+    assert.deepEqual(new SessionStore(dataDir, options).load(id).messages, state.messages);
+    assert.deepEqual(store.loadCursor(id, "cursor1").transcript, state.transcript);
+    store.assertAttachmentCapacity(id, { ...state, archivedMessages: [] }, [file]);
+    const next = { ...state, messages: [{ role: "user", content: [file] }], transcript: [{ id: "m2", role: "user", text: "", parts: [file] }] };
+    store.save(next);
+    assert.equal(fs.readdirSync(blobDir).length, 2, "the cursor still needs the previous attachment");
+    assert.throws(() => store.assertAttachmentCapacity(id, { ...next, archivedMessages: [] }, [{ ...file, data: dataC }]), SessionAttachmentLimitError);
+    assert.deepEqual(new SessionStore(dataDir, options).load(id).messages, next.messages);
+    store.deleteCursor(id, "cursor1");
+    assert.equal(fs.readdirSync(blobDir).length, 1, "deleting the final reference reclaims the old attachment");
+    const abandonedBlob = path.join(blobDir, "a".repeat(64));
+    fs.writeFileSync(abandonedBlob, Buffer.alloc(1024), { mode: 0o600 });
+    store.assertAttachmentCapacity(id, { ...next, archivedMessages: [] }, [{ ...file, data: dataC }]);
+    assert.equal(fs.existsSync(abandonedBlob), false, "a blob staged before a crash does not consume the quota");
+
+    const fork = { ...next, id: "ph_mediafork", parentSessionId: id };
+    store.save(fork);
+    store.delete(id);
+    assert.equal(fs.existsSync(blobDir), false);
+    assert.deepEqual(new SessionStore(dataDir, options).load(fork.id).messages, fork.messages);
+  } finally {
+    removeDir(dataDir);
+  }
+});
+
+test("stale journal generations do not keep removed attachments against the quota", () => {
+  const dataDir = tempDir("store-stale-attachment");
+  const originalUnlink = fsBuiltin.unlinkSync;
+  try {
+    const id = "ph_stale_attachment";
+    const journalPath = path.join(dataDir, "sessions", `${id}.jsonl`);
+    const blobDir = path.join(dataDir, "sessions", `${id}.attachments`);
+    const options = { snapshotFsync: false, journalMaxRecords: 2, maxAttachmentBytes: 4, maxSessionAttachmentBytes: 4 };
+    const store = new SessionStore(dataDir, options);
+    const fileA = { type: "file", mimeType: "application/pdf", filename: "a.pdf", uri: "file:///a.pdf", data: Buffer.alloc(4, 1).toString("base64") };
+    const fileB = { ...fileA, filename: "b.pdf", uri: "file:///b.pdf", data: Buffer.alloc(4, 2).toString("base64") };
+    const base = makeSession(id, { messages: [], transcript: [], archivedMessages: [] });
+    store.save(base);
+    store.save({ ...base, messages: [{ role: "user", content: [fileA] }], transcript: [{ id: "a", role: "user", text: "", parts: [fileA] }] });
+    let blockedRemoval = false;
+    fsBuiltin.unlinkSync = (target) => {
+      if (target === journalPath && !blockedRemoval) {
+        blockedRemoval = true;
+        throw Object.assign(new Error("simulated journal removal failure"), { code: "EACCES" });
+      }
+      return originalUnlink(target);
+    };
+    syncBuiltinESMExports();
+    store.save(base);
+    fsBuiltin.unlinkSync = originalUnlink;
+    syncBuiltinESMExports();
+    assert.equal(blockedRemoval, true);
+    assert.match(fs.readFileSync(journalPath, "utf8"), /__pocket_attachment_v1__:/);
+    assert.equal(fs.readdirSync(blobDir).length, 0, "obsolete journal references must not retain the removed blob");
+    assert.doesNotThrow(() => store.assertAttachmentCapacity(id, base, [fileB]));
+
+    store.saveCursor(id, "retained", { messages: [{ role: "user", content: [fileA] }], transcript: [] });
+    assert.throws(() => store.assertAttachmentCapacity(id, base, [fileB]), SessionAttachmentLimitError);
+    store.deleteCursor(id, "retained");
+    assert.doesNotThrow(() => store.assertAttachmentCapacity(id, base, [fileB]));
+    const current = { ...base, messages: [{ role: "user", content: [fileB] }], transcript: [{ id: "b", role: "user", text: "", parts: [fileB] }] };
+    store.save(current);
+    assert.equal(fs.readdirSync(blobDir).length, 1, "current-generation journal references must retain their blob");
+    assert.deepEqual(new SessionStore(dataDir, options).load(id).messages, current.messages);
+  } finally {
+    fsBuiltin.unlinkSync = originalUnlink;
+    syncBuiltinESMExports();
+    removeDir(dataDir);
+  }
+});
+
+test("saving older inline attachments migrates them without changing replay data", () => {
+  const dataDir = tempDir("store-inline-attachments");
+  try {
+    const id = "ph_inline1";
+    const data = Buffer.alloc(1024, 7).toString("base64");
+    const part = { type: "audio", mimeType: "audio/wav", data };
+    const state = makeSession(id, { messages: [{ role: "user", content: [part] }], transcript: [{ id: "m1", role: "user", text: "", parts: [part] }] });
+    const sessionsDir = path.join(dataDir, "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    const snapshotPath = path.join(sessionsDir, `${id}.json`);
+    fs.writeFileSync(snapshotPath, JSON.stringify(state));
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const loaded = store.load(id);
+    store.save(loaded);
+    assert.equal(fs.readFileSync(snapshotPath, "utf8").includes(data), false);
+    assert.deepEqual(new SessionStore(dataDir, { snapshotFsync: false }).load(id).transcript, state.transcript);
+  } finally {
+    removeDir(dataDir);
+  }
+});
+
+test("oversized legacy attachments migrate and remain usable while new intake is limited", () => {
+  for (const [sizeA, sizeB] of [[5, 3], [4, 4]]) {
+    const dataDir = tempDir("store-oversized-legacy");
+    try {
+      const id = "ph_legacy_large";
+      const options = { snapshotFsync: false, maxAttachmentBytes: 4, maxSessionAttachmentBytes: 6 };
+      const a = { type: "audio", mimeType: "audio/wav", data: Buffer.alloc(sizeA, 1).toString("base64") };
+      const b = { type: "file", mimeType: "application/pdf", filename: "b.pdf", uri: "file:///b.pdf", data: Buffer.alloc(sizeB, 2).toString("base64") };
+      const state = makeSession(id, { messages: [{ role: "user", content: [a, b] }], transcript: [{ id: "m1", role: "user", text: "", parts: [a, b] }] });
+      const sessionsDir = path.join(dataDir, "sessions");
+      fs.mkdirSync(sessionsDir, { recursive: true });
+      fs.writeFileSync(path.join(sessionsDir, `${id}.json`), JSON.stringify(state));
+      const store = new SessionStore(dataDir, options);
+      const loaded = store.load(id);
+      store.save(loaded);
+      store.saveCursor(id, "before", { messages: loaded.messages, transcript: loaded.transcript });
+      assert.deepEqual(new SessionStore(dataDir, options).load(id).messages, state.messages);
+      assert.deepEqual(store.loadCursor(id, "before").transcript, state.transcript);
+      store.assertAttachmentCapacity(id, { ...loaded, archivedMessages: [] }, []);
+      store.assertAttachmentCapacity(id, { ...loaded, archivedMessages: [] }, [b]);
+      const fresh = { ...b, data: Buffer.from([3]).toString("base64") };
+      assert.throws(() => store.assertAttachmentCapacity(id, { ...loaded, archivedMessages: [] }, [fresh]), SessionAttachmentLimitError);
+
+      const fork = { ...loaded, id: "ph_legacy_fork", parentSessionId: id };
+      store.save(fork);
+      assert.deepEqual(new SessionStore(dataDir, options).load(fork.id).messages, state.messages);
+      const reduced = { ...loaded, messages: [{ role: "user", content: [b] }], transcript: [{ id: "m2", role: "user", text: "", parts: [b] }] };
+      store.save(reduced);
+      store.deleteCursor(id, "before");
+      store.assertAttachmentCapacity(id, { ...reduced, archivedMessages: [] }, [fresh]);
+    } finally {
+      removeDir(dataDir);
+    }
+  }
+});
 
 test("session store keeps a snapshot and appends small per-session journal deltas", () => {
   const dataDir = tempDir("store-journal");
@@ -168,6 +329,127 @@ test("session store keeps a snapshot and appends small per-session journal delta
     );
   } finally {
     removeDir(dataDir);
+  }
+});
+
+test("interrupted journal appends distinguish incomplete and completed records", () => {
+  for (const failure of ["partial", "partial-unrepaired", "complete"]) {
+    const dataDir = tempDir("store-append-failure");
+    const originalAppend = fsBuiltin.appendFileSync;
+    const originalTruncate = fsBuiltin.truncateSync;
+    try {
+      const id = "ph_append_failure";
+      const journalPath = path.join(dataDir, "sessions", `${id}.jsonl`);
+      const store = new SessionStore(dataDir, { snapshotFsync: false });
+      const base = makeSession(id);
+      store.save(base);
+      const prior = { ...base, title: "Previously committed" };
+      store.save(prior);
+      const attempted = { ...prior, title: "New title", historySummary: "Compacted summary" };
+      let failureInjected = false;
+      fsBuiltin.appendFileSync = (target, data, ...args) => {
+        if (target === journalPath && !failureInjected) {
+          failureInjected = true;
+          const written = failure === "complete" ? data : String(data).slice(0, -1);
+          originalAppend(target, written, ...args);
+          throw Object.assign(new Error("simulated append failure"), { code: "ENOSPC" });
+        }
+        return originalAppend(target, data, ...args);
+      };
+      fsBuiltin.truncateSync = (target, ...args) => {
+        if (failure === "partial-unrepaired" && target === journalPath) throw new Error("simulated truncate failure");
+        return originalTruncate(target, ...args);
+      };
+      syncBuiltinESMExports();
+      if (failure === "complete") {
+        assert.doesNotThrow(() => store.save(attempted), failure);
+      } else {
+        assert.throws(() => store.save(attempted), /simulated append failure/, failure);
+      }
+      assert.equal(failureInjected, true, failure);
+      fsBuiltin.appendFileSync = originalAppend;
+      fsBuiltin.truncateSync = originalTruncate;
+      syncBuiltinESMExports();
+      if (failure === "partial-unrepaired") {
+        const journal = fs.readFileSync(journalPath, "utf8");
+        assert.equal(journal.endsWith("\n"), false);
+        assert.doesNotThrow(() => JSON.parse(journal.split("\n").at(-1)), "the interrupted record is otherwise valid JSON");
+        const recovered = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+        assert.equal(recovered.title, prior.title);
+        assert.equal(recovered.historySummary, undefined);
+        store.load(id);
+      }
+      const later = { ...(failure === "complete" ? attempted : prior), updatedAt: "2026-01-01T00:00:05.000Z" };
+      assert.doesNotThrow(() => store.save(later), failure);
+      const loaded = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+      assert.equal(loaded.title, later.title, failure);
+      assert.equal(loaded.historySummary, later.historySummary, failure);
+    } finally {
+      fsBuiltin.appendFileSync = originalAppend;
+      fsBuiltin.truncateSync = originalTruncate;
+      syncBuiltinESMExports();
+      removeDir(dataDir);
+    }
+  }
+});
+
+test("a committed journal save remains successful when snapshot maintenance fails", () => {
+  for (const failure of ["snapshot", "journal-removal"]) {
+    const dataDir = tempDir("store-compact-maintenance");
+    const originalRename = fsBuiltin.renameSync;
+    const originalWrite = fsBuiltin.writeFileSync;
+    const originalUnlink = fsBuiltin.unlinkSync;
+    try {
+      const id = "ph_maintenance";
+      const snapshotPath = path.join(dataDir, "sessions", `${id}.json`);
+      const journalPath = path.join(dataDir, "sessions", `${id}.jsonl`);
+      const store = new SessionStore(dataDir, { snapshotFsync: false, journalMaxRecords: 1 });
+      const file = { type: "file", mimeType: "application/pdf", filename: "report.pdf", uri: "file:///report.pdf", data: "AQID" };
+      const base = makeSession(id, { messages: [{ role: "user", content: [file] }] });
+      store.save(base);
+      const next = { ...base, historySummary: "The committed summary", messages: [{ role: "user", content: "after compaction" }], archivedMessages: base.messages };
+      let failureInjected = false;
+      fsBuiltin.renameSync = (source, target) => {
+        if (failure === "snapshot" && target === snapshotPath) {
+          failureInjected = true;
+          throw Object.assign(new Error("simulated snapshot rename failure"), { code: "EACCES" });
+        }
+        return originalRename(source, target);
+      };
+      fsBuiltin.writeFileSync = (target, ...args) => {
+        if (failure === "snapshot" && target === snapshotPath) {
+          throw Object.assign(new Error("simulated snapshot replacement failure"), { code: "EACCES" });
+        }
+        return originalWrite(target, ...args);
+      };
+      fsBuiltin.unlinkSync = (target) => {
+        if (failure === "journal-removal" && target === journalPath && !failureInjected) {
+          failureInjected = true;
+          throw Object.assign(new Error("simulated journal removal failure"), { code: "EACCES" });
+        }
+        return originalUnlink(target);
+      };
+      syncBuiltinESMExports();
+      assert.doesNotThrow(() => store.save(next), failure);
+      assert.equal(failureInjected, true, failure);
+      fsBuiltin.renameSync = originalRename;
+      fsBuiltin.writeFileSync = originalWrite;
+      fsBuiltin.unlinkSync = originalUnlink;
+      syncBuiltinESMExports();
+      const later = { ...next, title: "Still writable after maintenance failure" };
+      assert.doesNotThrow(() => store.save(later), failure);
+      const loaded = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+      assert.equal(loaded.historySummary, next.historySummary, failure);
+      assert.equal(loaded.title, later.title, failure);
+      assert.deepEqual(loaded.messages, later.messages, failure);
+      assert.deepEqual(loaded.archivedMessages, base.messages, failure);
+    } finally {
+      fsBuiltin.renameSync = originalRename;
+      fsBuiltin.writeFileSync = originalWrite;
+      fsBuiltin.unlinkSync = originalUnlink;
+      syncBuiltinESMExports();
+      removeDir(dataDir);
+    }
   }
 });
 
@@ -377,6 +659,68 @@ test("session listing uses a metadata summary without loading full histories", (
     assert.equal(reader.delete(id), true);
     assert.equal(fs.existsSync(summaryPath), false);
   } finally {
+    removeDir(dataDir);
+  }
+});
+
+test("failed mixed-generation journal repair preserves later committed records", () => {
+  const dataDir = tempDir("store-repair-failure");
+  const originalUnlink = fsBuiltin.unlinkSync;
+  const originalWrite = fsBuiltin.writeFileSync;
+  try {
+    const id = "ph_repair_failure";
+    const journalPath = path.join(dataDir, "sessions", `${id}.jsonl`);
+    const store = new SessionStore(dataDir, { snapshotFsync: false, journalMaxRecords: 2, journalMaxBytes: 10_000_000 });
+    const base = makeSession(id);
+    store.save(base);
+    store.save({ ...base, title: "First save" });
+    let blockedRemoval = false;
+    fsBuiltin.unlinkSync = (target) => {
+      if (target === journalPath && !blockedRemoval) {
+        blockedRemoval = true;
+        throw Object.assign(new Error("simulated journal removal failure"), { code: "EACCES" });
+      }
+      return originalUnlink(target);
+    };
+    syncBuiltinESMExports();
+    const snapshotState = { ...base, title: "Snapshot state" };
+    store.save(snapshotState);
+    assert.equal(blockedRemoval, true);
+    fsBuiltin.unlinkSync = originalUnlink;
+    syncBuiltinESMExports();
+    const committed = { ...snapshotState, title: "Later committed save", historySummary: "Must survive repair" };
+    store.save(committed);
+    const originalJournal = fs.readFileSync(journalPath, "utf8");
+    assert.ok(new Set(originalJournal.trim().split("\n").map((line) => JSON.parse(line).g)).size > 1);
+
+    let repairFailureInjected = false;
+    fsBuiltin.writeFileSync = (target, data, ...args) => {
+      if (typeof target === "string" && (target === journalPath || target.startsWith(`${journalPath}.`))) {
+        repairFailureInjected = true;
+        originalWrite(target, "", ...args);
+        throw Object.assign(new Error("simulated repair write failure"), { code: "ENOSPC" });
+      }
+      return originalWrite(target, data, ...args);
+    };
+    syncBuiltinESMExports();
+    const reader = new SessionStore(dataDir, { snapshotFsync: false });
+    assert.throws(() => reader.load(id), /simulated repair write failure/);
+    assert.equal(repairFailureInjected, true);
+    assert.equal(fs.readFileSync(journalPath, "utf8"), originalJournal);
+    fsBuiltin.writeFileSync = originalWrite;
+    syncBuiltinESMExports();
+    const loaded = reader.load(id);
+    assert.equal(loaded.title, committed.title);
+    assert.equal(loaded.historySummary, committed.historySummary);
+    const later = { ...loaded, title: "Writable after failed repair" };
+    reader.save(later);
+    const reloaded = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+    assert.equal(reloaded.title, later.title);
+    assert.equal(reloaded.historySummary, committed.historySummary);
+  } finally {
+    fsBuiltin.unlinkSync = originalUnlink;
+    fsBuiltin.writeFileSync = originalWrite;
+    syncBuiltinESMExports();
     removeDir(dataDir);
   }
 });
