@@ -51,13 +51,21 @@ async function startFakeModel() {
   const sockets = new Set();
   const calls = [];
   const server = http.createServer(async (request, response) => {
+    if (
+      request.method === "GET" &&
+      request.url?.split("?")[0]?.endsWith("/models") === true
+    ) {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ data: [{ id: "fake-model", context_length: 128000 }] }));
+      return;
+    }
     const body = await readRequestBody(request);
     calls.push(body);
     const userText = lastUserText(body);
     const toolResult = toolResultAfterLastUser(body);
     response.writeHead(200, { "Content-Type": "text/event-stream" });
 
-    if (userText === "Write cli.txt") {
+    if (userText === "Write cli.txt" || userText === "Write cli.txt --yes --help") {
       if (toolResult === undefined) {
         response.write(
           sse({
@@ -218,6 +226,76 @@ function runCli(args, environment) {
   });
 }
 
+test("CLI keeps option-like words in a prompt and does not auto-approve them", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cli-prompt-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cli-prompt-data-"));
+  const model = await startFakeModel();
+  const env = {
+    POCKET_HARNESS_BASE_URL: model.baseUrl,
+    POCKET_HARNESS_API_KEY: "test-key",
+    POCKET_HARNESS_MODEL: "fake-model",
+    POCKET_HARNESS_DATA_DIR: dataDir,
+    POCKET_HARNESS_DEBUG: "0",
+  };
+  try {
+    const result = await runCli(["run", "--cwd", workspace, "Write", "cli.txt", "--yes", "--help"], env);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(lastUserText(model.calls[0]), "Write cli.txt --yes --help");
+    assert.equal(fs.existsSync(path.join(workspace, "cli.txt")), false);
+    assert.match(result.stdout + result.stderr, /denied/i);
+    const leadingFlag = await runCli(["run", "--cwd", workspace, "--", "--yes"], env);
+    assert.equal(leadingFlag.code, 0, leadingFlag.stderr);
+    assert.equal(lastUserText(model.calls.at(-1)), "--yes");
+  } finally {
+    await model.close();
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("CLI sends manual-only skill metadata and preserves the user's request", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cli-skill-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cli-skill-data-"));
+  const model = await startFakeModel();
+  const env = {
+    POCKET_HARNESS_BASE_URL: model.baseUrl,
+    POCKET_HARNESS_API_KEY: "test-key",
+    POCKET_HARNESS_MODEL: "fake-model",
+    POCKET_HARNESS_DATA_DIR: dataDir,
+    POCKET_HARNESS_DEBUG: "0",
+  };
+  try {
+    const skillDir = path.join(workspace, ".codex", "skills", "manual");
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, "SKILL.md"),
+      "---\nname: fixture-cli-manual\ndescription: CLI manual skill\ndisable-model-invocation: true\n---\nCLI skill instructions.\n",
+    );
+    const unrelated = await runCli(["run", "--cwd", workspace, "Hello"], env);
+    assert.equal(unrelated.code, 0, unrelated.stderr);
+    const first = model.calls.at(-1);
+    assert.match(first.messages.find((message) => message.role === "system").content, /^- fixture-cli-manual \[manual-only\]$/m);
+    assert.doesNotMatch(first.messages.find((message) => message.role === "system").content, /CLI skill instructions/);
+    assert.equal(lastUserText(first), "Hello");
+
+    const requested = await runCli(["run", "--cwd", workspace, "Use $fixture-cli-manual"], env);
+    assert.equal(requested.code, 0, requested.stderr);
+    const second = model.calls.at(-1);
+    assert.match(second.messages.find((message) => message.role === "system").content, /^- fixture-cli-manual \[manual-only\]$/m);
+    assert.equal(lastUserText(second), "Use $fixture-cli-manual");
+  } finally {
+    await model.close();
+    const tempRoot = fs.realpathSync(os.tmpdir());
+    for (const directory of [workspace, dataDir]) {
+      const target = fs.realpathSync(directory);
+      if (path.dirname(target) !== tempRoot || !path.basename(target).startsWith("pocket-harness-cli-skill-")) {
+        throw new Error(`Refusing to remove unexpected test directory: ${target}`);
+      }
+      fs.rmSync(target, { recursive: true, force: true });
+    }
+  }
+});
+
 test("CLI one-shot runs tools with --yes, denies without a terminal, and doctor reports config", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cli-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cli-data-"));
@@ -239,6 +317,11 @@ test("CLI one-shot runs tools with --yes, denies without a terminal, and doctor 
     assert.match(auto.stderr, /\[edit\] Write cli\.txt/);
     assert.match(auto.stderr, /\[auto-approved\] Write cli\.txt/);
     assert.equal(fs.readFileSync(path.join(workspace, "cli.txt"), "utf8"), "from cli\n");
+
+    const helpPrompt = await runCli(["run", "--cwd", workspace, "help", "version"], env);
+    assert.equal(helpPrompt.code, 0, helpPrompt.stderr);
+    assert.equal(helpPrompt.stdout, "ok\n");
+    assert.doesNotMatch(helpPrompt.stdout, /Usage:/);
 
     fs.rmSync(path.join(workspace, "cli.txt"));
     const denied = await runCli(
@@ -306,7 +389,7 @@ test("CLI lists and resumes sessions, attaches images, and declines questions wi
     const pngData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
     fs.writeFileSync(pngPath, Buffer.from(pngData, "base64"));
     const image = await runCli(
-      ["run", "--cwd", workspace, "Describe", "cli", "image", "--image", pngPath],
+      ["run", "--cwd", workspace, "--image", pngPath, "Describe", "cli", "image"],
       env,
     );
     assert.equal(image.code, 0, image.stderr);
@@ -322,7 +405,7 @@ test("CLI lists and resumes sessions, attaches images, and declines questions wi
       ),
     );
     const missingImage = await runCli(
-      ["run", "--cwd", workspace, "Describe", "cli", "image", "--image", "missing.png"],
+      ["run", "--cwd", workspace, "--image", "missing.png", "Describe", "cli", "image"],
       env,
     );
     assert.equal(missingImage.code, 1);

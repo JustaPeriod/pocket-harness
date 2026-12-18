@@ -5,7 +5,7 @@ import * as readline from "node:readline/promises";
 
 import { runAcpServer } from "./acp.js";
 import { HarnessCore, HarnessError, type AgentSession } from "./agent.js";
-import { ModelCatalog } from "./catalog.js";
+import { ModelCatalog, applyModelMetadata } from "./catalog.js";
 import { CliHost } from "./cliHost.js";
 import {
   configIssues,
@@ -15,7 +15,7 @@ import {
   type LoadedConfig,
 } from "./config.js";
 import { discoverCommands } from "./extensibility.js";
-import { SessionStore, type StoredSession } from "./sessionStore.js";
+import { SessionStore, type SessionSummary } from "./sessionStore.js";
 import { detectShell } from "./tools.js";
 import type { PromptContent, WireImage } from "./types.js";
 import { APP_TITLE, VERSION } from "./version.js";
@@ -50,6 +50,7 @@ Usage:
   pocket-harness run [--cwd DIR] [--yes] [--resume ID] [--image FILE]... <prompt...>
       Run one prompt and exit. --yes approves edits and shell commands.
       --resume continues a saved session. --image attaches local image files.
+      Options come before the prompt; use -- if the prompt starts with a dash.
 
   pocket-harness [--cwd DIR] [--yes] [--resume ID] [--image FILE]...
       Start a small interactive terminal session.
@@ -77,13 +78,35 @@ function parseArgs(argv: string[]): CliOptions {
   let resume: string | undefined;
   const promptParts: string[] = [];
   const images: string[] = [];
+  let literalPrompt = false;
 
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index]!;
-    if (arg === "--help" || arg === "-h" || arg === "help") {
+    const promptStarted = command === "run" && promptParts.length > 0;
+    const bareMetaCommand = command === undefined && promptParts.length === 0;
+    if (promptStarted || literalPrompt) {
+      promptParts.push(arg);
+      continue;
+    }
+    if (arg === "--" && (command === "run" || command === undefined)) {
+      command = "run";
+      literalPrompt = true;
+      continue;
+    }
+    if (
+      !promptStarted &&
+      (arg === "--help" ||
+        arg === "-h" ||
+        (bareMetaCommand && arg === "help"))
+    ) {
       return { command: "help", cwd, cwdExplicit, autoApprove, images, ...(resume ? { resume } : {}) };
     }
-    if (arg === "--version" || arg === "-v" || arg === "version") {
+    if (
+      !promptStarted &&
+      (arg === "--version" ||
+        arg === "-v" ||
+        (bareMetaCommand && arg === "version"))
+    ) {
       return { command: "version", cwd, cwdExplicit, autoApprove, images, ...(resume ? { resume } : {}) };
     }
     if (arg === "--yes" || arg === "-y" || arg === "--auto-approve") {
@@ -176,6 +199,25 @@ function readImageAttachment(
   baseDir = process.cwd(),
 ): { name: string; image: WireImage } {
   const resolved = path.resolve(baseDir, imagePath);
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(resolved);
+  } catch (error) {
+    throw new HarnessError(
+      `Could not read image ${imagePath}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!stat.isFile()) {
+    throw new HarnessError(`Image path is not a regular file: ${imagePath}`);
+  }
+  if (stat.size === 0) {
+    throw new HarnessError(`Image file is empty: ${imagePath}`);
+  }
+  if (stat.size > MAX_IMAGE_BYTES) {
+    throw new HarnessError(
+      `Image file ${imagePath} is too large (${stat.size} bytes, limit ${MAX_IMAGE_BYTES}).`,
+    );
+  }
   let buffer: Buffer;
   try {
     buffer = fs.readFileSync(resolved);
@@ -223,7 +265,16 @@ function createCore(loaded: LoadedConfig): HarnessCore {
   );
 }
 
-function formatSessionLine(session: StoredSession): string {
+async function applyCatalogMetadata(
+  core: HarnessCore,
+  session: AgentSession,
+): Promise<void> {
+  if (core.catalog === undefined) return;
+  const models = await core.catalog.ensureLoaded();
+  applyModelMetadata(session, core.config, models);
+}
+
+function formatSessionLine(session: SessionSummary): string {
   const title = session.title?.trim() || "(untitled)";
   return `${session.id}\t${session.updatedAt}\t${title}\t${session.cwd}\n`;
 }
@@ -268,6 +319,7 @@ async function runOneShot(
     options.resume === undefined
       ? core.newSession(options.cwd)
       : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit);
+  await applyCatalogMetadata(core, session);
   const host = new CliHost(session.model, options.autoApprove, {
     ...(process.stdin.isTTY === undefined ? {} : { isTTY: process.stdin.isTTY }),
   });
@@ -296,7 +348,7 @@ async function runOneShot(
     host.endTurn();
     throw error;
   } finally {
-    session.shellJobs.closeAll();
+    core.cancelBackgroundWork(session);
     process.removeListener("SIGINT", onSigint);
     rl?.close();
   }
@@ -309,28 +361,38 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
     options.resume === undefined
       ? core.newSession(options.cwd)
       : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit);
+  await applyCatalogMetadata(core, session);
   let pendingImages: Array<{ name: string; image: WireImage }> = options.images.map((imagePath) =>
     readImageAttachment(imagePath),
   );
   const host = new CliHost(session.model, options.autoApprove, {
     ...(process.stdin.isTTY === undefined ? {} : { isTTY: process.stdin.isTTY }),
   });
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stderr,
-    terminal: process.stdin.isTTY,
-    historySize: 200,
-  });
-  host.setReadline(rl);
+  let rl!: readline.Interface;
   let activeController: AbortController | undefined;
 
-  rl.on("SIGINT", () => {
+  const onSigint = () => {
     if (activeController !== undefined) {
       activeController.abort();
       return;
     }
     rl.close();
-  });
+  };
+  const attachReadline = () => {
+    rl = readline.createInterface({
+      input: process.stdin,
+      output: process.stderr,
+      terminal: process.stdin.isTTY,
+      historySize: 200,
+    });
+    rl.on("SIGINT", onSigint);
+    host.setReadline(rl, () => {
+      const previous = rl;
+      attachReadline();
+      previous.close();
+    });
+  };
+  attachReadline();
 
   const printSessions = () => {
     const sessions = core.store.list();
@@ -380,7 +442,8 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       if (trimmed === "/branch" || trimmed.startsWith("/branch ")) {
         const title = trimmed.slice("/branch".length).trim();
         const branch = core.branchSession(session, title);
-        session.shellJobs.closeAll();
+        core.cancelBackgroundWork(session);
+        await applyCatalogMetadata(core, branch);
         session = branch;
         pendingImages = [];
         process.stderr.write(
@@ -444,8 +507,10 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
           continue;
         }
         try {
-          session.shellJobs.closeAll();
-          session = core.loadSession(sessionId);
+          const resumed = core.loadSession(sessionId);
+          core.cancelBackgroundWork(session);
+          await applyCatalogMetadata(core, resumed);
+          session = resumed;
           process.stderr.write(`Resumed session ${session.id} | model: ${session.model} | cwd: ${session.cwd}\n`);
         } catch (error) {
           process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
@@ -453,8 +518,10 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
         continue;
       }
       if (trimmed === "/clear") {
-        session.shellJobs.closeAll();
-        session = core.newSession(session.cwd);
+        const fresh = core.newSession(session.cwd);
+        core.cancelBackgroundWork(session);
+        await applyCatalogMetadata(core, fresh);
+        session = fresh;
         pendingImages = [];
         process.stderr.write(`Started a fresh session: ${session.id}\n`);
         continue;
@@ -484,7 +551,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       }
     }
   } finally {
-    session.shellJobs.closeAll();
+    core.cancelBackgroundWork(session);
     rl.close();
   }
 }

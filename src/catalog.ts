@@ -155,6 +155,28 @@ function collectEntries(payload: unknown): unknown[] {
   return [];
 }
 
+export interface ModelMetadataTarget {
+  model: string;
+  contextWindow?: number;
+  maxOutputTokens?: number;
+}
+
+export function applyModelMetadata(
+  target: ModelMetadataTarget,
+  config: HarnessConfig,
+  models: readonly CatalogModel[],
+): void {
+  const model = models.find((candidate) => candidate.id === target.model);
+  if (config.contextWindow !== undefined) {
+    target.contextWindow = config.contextWindow;
+  } else if (model?.contextLength !== undefined) {
+    target.contextWindow = model.contextLength;
+  } else {
+    target.contextWindow = undefined;
+  }
+  target.maxOutputTokens = model?.maxOutputTokens;
+}
+
 export interface CatalogLookup {
   ensureLoaded(): Promise<CatalogModel[]>;
   hasLiveModels(): boolean;
@@ -238,7 +260,9 @@ export class ModelCatalog implements CatalogLookup {
           this.pending = undefined;
           const message = error instanceof Error ? error.message : String(error);
           this.log?.(`Could not load the model catalog: ${message}. Using the configured model only.`);
-          return this.fallbackModels();
+          this.models = this.fallbackModels();
+          this.live = false;
+          return this.models;
         });
     }
     return this.pending;

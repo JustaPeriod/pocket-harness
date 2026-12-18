@@ -45,6 +45,7 @@ export class CliHost implements AgentHost {
   private readonly toolTitles = new Map<string, string>();
   private readonly isTty: boolean;
   private rl: readline.Interface | undefined;
+  private onQuestionAborted: (() => void) | undefined;
 
   constructor(
     private readonly model: string,
@@ -54,8 +55,9 @@ export class CliHost implements AgentHost {
     this.isTty = options.isTTY ?? process.stdin.isTTY === true;
   }
 
-  setReadline(rl: readline.Interface | undefined): void {
+  setReadline(rl: readline.Interface | undefined, onQuestionAborted?: () => void): void {
     this.rl = rl;
+    this.onQuestionAborted = onQuestionAborted;
   }
 
   startTurn(): void {
@@ -146,6 +148,7 @@ export class CliHost implements AgentHost {
       };
       const onAbort = () => {
         process.stderr.write("\n");
+        this.onQuestionAborted?.();
         finish("__ABORT__");
       };
       signal.addEventListener("abort", onAbort, { once: true });

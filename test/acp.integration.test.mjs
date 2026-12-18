@@ -37,7 +37,7 @@ function finishStream(response) {
   response.write(
     sse({
       choices: [],
-      usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, prompt_tokens_details: { cached_tokens: 64 } },
     }),
   );
   response.end("data: [DONE]\n\n");
@@ -194,7 +194,7 @@ async function startFakeModel() {
       return;
     }
 
-    if (Array.isArray(body.tools) && body.tools.length === 0) {
+    if (body.tools === undefined) {
       const lastMessage = Array.isArray(body.messages) ? body.messages.at(-1) : undefined;
       const instructionText =
         typeof lastMessage?.content === "string" ? lastMessage.content : "";
@@ -846,6 +846,7 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
         message.params.update.sessionUpdate === "usage_update",
     );
     assert.equal(replayUsage.params.update.used, 107);
+    assert.deepEqual(replayUsage.params.update._meta.cacheUsage, { cachedPromptTokens: 64 });
     assert.equal(replayUsage.params.update.size, 65536);
     assert.ok(
       replay.some(
@@ -985,7 +986,7 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
     assert.equal(compactUsage.params.update.size, 65536);
     assert.ok(compactUsage.params.update.used < 65536);
     const summarizerCall = model.calls.at(-1);
-    assert.equal(summarizerCall.tools.length, 0);
+    assert.equal(summarizerCall.tools, undefined);
     assert.match(summarizerCall.messages[0].content, /working summary of a coding-agent conversation/);
     const compactInput = summarizerCall.messages.at(-1).content;
     assert.match(compactInput, /Create hello\.txt/);
@@ -1372,7 +1373,6 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
     const resumed = await client.request("session/resume", {
       sessionId,
       cwd: workspace,
-      additionalDirectories: [extraDir],
       systemPrompt: {
         mode: "override",
         content: [{ type: "text", text: "Override instructions only." }],
@@ -1407,7 +1407,6 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
     const forked = await client.request("session/fork", {
       sessionId,
       cwd: workspace,
-      additionalDirectories: [extraDir],
       mcpServers,
     });
     assert.notEqual(forked.sessionId, sessionId);
@@ -1421,6 +1420,7 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
     const forkCall = model.calls
       .filter((call) => lastUserText(call) === "Fork prompt")
       .at(-1);
+    assert.ok(forkCall.messages[0].content.includes(canonicalExtra));
     assert.ok(
       forkCall.messages.some(
         (message) => message.role === "assistant" && message.content === "Image described.",
@@ -1434,7 +1434,6 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
     const loaded = await client.request("session/load", {
       sessionId,
       cwd: workspace,
-      additionalDirectories: [extraDir],
       systemPrompt: {
         mode: "override",
         content: [{ type: "text", text: "Override instructions only." }],
@@ -1442,6 +1441,12 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
       mcpServers,
     });
     assert.ok(loaded.configOptions.find((option) => option.id === "reasoning_effort"));
+    const afterLoad = await client.request("session/list", { cwd: workspace });
+    assert.deepEqual(afterLoad.sessions.find((entry) => entry.sessionId === sessionId).additionalDirectories, [canonicalExtra]);
+    const clearedFork = await client.request("session/fork", { sessionId, cwd: workspace, additionalDirectories: [], mcpServers: [] });
+    const afterClearing = await client.request("session/list", { cwd: workspace });
+    assert.deepEqual(afterClearing.sessions.find((entry) => entry.sessionId === clearedFork.sessionId).additionalDirectories ?? [], []);
+    await client.request("session/delete", { sessionId: clearedFork.sessionId });
     const replay = client.notifications.slice(loadStart);
     assert.ok(
       replay.some(

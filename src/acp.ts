@@ -5,7 +5,7 @@ import { Readable, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 
 import { HarnessCore, HarnessError, type AgentSession } from "./agent.js";
-import { ModelCatalog, type CatalogModel } from "./catalog.js";
+import { ModelCatalog, applyModelMetadata, type CatalogModel } from "./catalog.js";
 import {
   REASONING_EFFORTS,
   parseReasoningEffort,
@@ -151,8 +151,8 @@ function parseClientSystemPrompt(
   return { mode, text };
 }
 
-function optionalStringArray(value: unknown, label: string): string[] {
-  if (value === undefined || value === null) return [];
+function optionalStringArray(value: unknown, label: string): string[] | undefined {
+  if (value === undefined || value === null) return undefined;
   if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string")) {
     throw acp.RequestError.invalidParams({ [label]: value }, `${label} must be an array of strings.`);
   }
@@ -412,11 +412,10 @@ function modelSelectOptions(
   return options;
 }
 
-async function configOptionsForSession(
-  catalog: ModelCatalog,
+function configOptionsForSession(
+  models: readonly CatalogModel[],
   session: AgentSession,
-): Promise<acp.SessionConfigOption[]> {
-  const models = await catalog.ensureLoaded();
+): acp.SessionConfigOption[] {
   const configOptions: acp.SessionConfigOption[] = [];
   const modelOptions = modelSelectOptions(models, session.model);
   if (modelOptions.length > 0 && session.model.length > 0) {
@@ -564,19 +563,6 @@ async function publishAvailableCommands(
   });
 }
 
-function applyContextWindow(
-  session: AgentSession,
-  config: HarnessConfig,
-  models: readonly CatalogModel[],
-): void {
-  const model = models.find((candidate) => candidate.id === session.model);
-  const windowSize = config.contextWindow ?? model?.contextLength ?? session.contextWindow;
-  if (windowSize !== undefined) {
-    session.contextWindow = windowSize;
-  }
-  session.maxOutputTokens = model?.maxOutputTokens;
-}
-
 function sessionCwdKey(cwd: string): string {
   let resolved = NodePath.resolve(cwd);
   try {
@@ -627,6 +613,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       session.workspace.cwd,
       {
         elicitation: clientSupportsElicitationForm,
+        elicitationUrl: clientSupportsElicitationUrl,
         roots,
         sampling: (request, signal) => core.sampleMcp(session, request, signal),
         onToolsChanged: (bindings) => {
@@ -654,7 +641,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   const loadSessionForRequest = (
     sessionId: string,
     cwd: string | undefined,
-    additionalDirectories: string[],
+    additionalDirectories: string[] | undefined,
     clientPrompt: ClientSystemPrompt | undefined,
   ): AgentSession => {
     try {
@@ -692,6 +679,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           1,
           Math.round(effectiveContextWindow(config.contextWindow, session.contextWindow)),
         ),
+        ...(session.lastCacheUsage === undefined ? {} : { _meta: { cacheUsage: session.lastCacheUsage } }),
       },
     });
   };
@@ -738,7 +726,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       const additional = optionalStringArray(additionalDirectories, "additionalDirectories");
       let session: AgentSession;
       try {
-        session = core.newSession(cwd, additional, clientPrompt);
+        session = core.newSession(cwd, additional ?? [], clientPrompt);
       } catch (error) {
         if (error instanceof WorkspaceError) {
           throw acp.RequestError.invalidParams(
@@ -750,8 +738,9 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       }
       sessions.set(session.id, session);
       await connectMcpForSession(session, context.params.mcpServers);
-      const configOptions = await configOptionsForSession(catalog, session);
-      applyContextWindow(session, config, await catalog.ensureLoaded());
+      const models = await catalog.ensureLoaded();
+      const configOptions = configOptionsForSession(models, session);
+      applyModelMetadata(session, config, models);
       core.persistSession(session);
       await publishAvailableCommands(context.client, session);
       return {
@@ -767,8 +756,9 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       const session = loadSessionForRequest(sessionId, cwd, additional, clientPrompt);
       sessions.set(session.id, session);
       await connectMcpForSession(session, context.params.mcpServers);
-      const configOptions = await configOptionsForSession(catalog, session);
-      applyContextWindow(session, config, await catalog.ensureLoaded());
+      const models = await catalog.ensureLoaded();
+      const configOptions = configOptionsForSession(models, session);
+      applyModelMetadata(session, config, models);
       for (const entry of session.transcript) {
         const sessionUpdate = entry.role === "user" ? "user_message_chunk" : "agent_message_chunk";
         if (entry.text.length > 0 || (entry.images ?? []).length === 0) {
@@ -810,8 +800,9 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       const session = loadSessionForRequest(sessionId, cwd, additional, clientPrompt);
       sessions.set(session.id, session);
       await connectMcpForSession(session, context.params.mcpServers);
-      const configOptions = await configOptionsForSession(catalog, session);
-      applyContextWindow(session, config, await catalog.ensureLoaded());
+      const models = await catalog.ensureLoaded();
+      const configOptions = configOptionsForSession(models, session);
+      applyModelMetadata(session, config, models);
       core.persistSession(session);
       await publishAvailableCommands(context.client, session);
       await publishSessionUsage(context.client, session);
@@ -820,7 +811,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     .onRequest("session/set_config_option", async (context) => {
       const { sessionId, configId, value } = context.params;
       const session = getSession(sessionId);
-      let models: CatalogModel[] | undefined;
+      const models = await catalog.ensureLoaded();
       if (configId === "model") {
         if (typeof value !== "string" || value.trim().length === 0) {
           throw acp.RequestError.invalidParams(
@@ -828,7 +819,6 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
             "Model value must be a non-empty string.",
           );
         }
-        models = await catalog.ensureLoaded();
         const allowed = models.some((model) => model.id === value);
         if (!allowed && value !== session.model) {
           throw acp.RequestError.invalidParams(
@@ -837,7 +827,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           );
         }
         core.setSessionModel(session, value);
-        applyContextWindow(session, config, models);
+        applyModelMetadata(session, config, models);
       } else if (configId === "reasoning_effort") {
         if (typeof value !== "string") {
           throw acp.RequestError.invalidParams(
@@ -874,7 +864,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           },
         });
       }
-      return { configOptions: await configOptionsForSession(catalog, session) };
+      return { configOptions: configOptionsForSession(models, session) };
     })
     .onRequest("session/prompt", async (context) => {
       const { sessionId, prompt } = context.params;
@@ -1061,14 +1051,24 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         forked,
         Array.isArray(raw.mcpServers) ? (raw.mcpServers as acp.McpServer[]) : [],
       );
-      const configOptions = await configOptionsForSession(catalog, forked);
-      applyContextWindow(forked, config, await catalog.ensureLoaded());
+      const models = await catalog.ensureLoaded();
+      const configOptions = configOptionsForSession(models, forked);
+      applyModelMetadata(forked, config, models);
       core.persistSession(forked);
       await publishAvailableCommands(context.client, forked);
       return { sessionId: forked.id, configOptions };
     });
 
-  return { app, close: () => mcpManager.closeAll() };
+  return {
+    app,
+    close: () => {
+      for (const controller of activePromptControllers.values()) controller.abort();
+      activePromptControllers.clear();
+      for (const session of sessions.values()) core.cancelBackgroundWork(session);
+      sessions.clear();
+      mcpManager.closeAll();
+    },
+  };
 }
 
 function elimitForm(elicitation: unknown): boolean {
