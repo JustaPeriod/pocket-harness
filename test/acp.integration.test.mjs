@@ -7,6 +7,7 @@ import * as path from "node:path";
 import * as readline from "node:readline";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { SessionStore } from "../dist/sessionStore.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = path.join(ROOT, "dist", "cli.js");
@@ -630,13 +631,24 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
     assert.equal(initialized.info, undefined);
     assert.equal(initialized.agentInfo.name, "pocket-harness");
     assert.equal(initialized.agentCapabilities.loadSession, true);
+    assert.deepEqual(initialized.agentCapabilities.mcpCapabilities, { http: true, sse: true });
     assert.equal(initialized.agentCapabilities.promptCapabilities.embeddedContext, true);
+
+    await assert.rejects(client.request("session/new", {
+      cwd: workspace,
+      mcpServers: [{ type: "http", name: "unreachable", url: "http://127.0.0.1:1/mcp", headers: [] }],
+    }), (error) => error.code === -32603 && /unreachable/.test(error.message));
+    assert.equal((await client.request("session/list", { cwd: workspace })).sessions.length, 0);
 
     const newSession = await client.request("session/new", {
       cwd: workspace,
       mcpServers,
     });
     assert.match(newSession.sessionId, /^ph_[a-z0-9]+$/u);
+    await assert.rejects(client.request("session/prompt", {
+      sessionId: newSession.sessionId,
+      prompt: [{ type: "resource", resource: { uri: "file:///example.pdf", mimeType: "application/pdf", blob: "SGVsbG8=" } }],
+    }), (error) => error.code === -32602 && /binary resources/.test(error.message));
     const commandsNotification = client.notifications.find(
       (message) =>
         message.method === "session/update" &&
@@ -795,6 +807,8 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
       "hello from pocket harness\n",
     );
     assert.deepEqual(client.parseErrors, []);
+    const liveToolUpdates = client.notifications.filter((message) =>
+      message.method === "session/update" && ["tool_call", "tool_call_update"].includes(message.params.update.sessionUpdate));
 
     await client.close();
     client = undefined;
@@ -840,6 +854,11 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
     assert.equal(replayUser.params._meta.isReplay, true);
     assert.equal(replayAssistant.params.update.content.text, "Created hello.txt.");
     assert.equal(replayAssistant.params._meta.isReplay, true);
+    const replayToolUpdates = replay.filter((message) =>
+      ["tool_call", "tool_call_update"].includes(message.params.update.sessionUpdate));
+    assert.ok(liveToolUpdates.length > 0);
+    assert.deepEqual(replayToolUpdates.map((message) => message.params.update), liveToolUpdates.map((message) => message.params.update));
+    assert.ok(replayToolUpdates.every((message) => message.params._meta.isReplay === true));
     const replayUsage = replay.find(
       (message) =>
         message.method === "session/update" &&
@@ -1030,6 +1049,9 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
       prompt: [{ type: "text", text: "Cancel me" }],
     });
     await model.cancelStarted;
+    await assert.rejects(secondClient.request("session/resume", {
+      sessionId: newSession.sessionId, cwd: workspace, mcpServers: [],
+    }), (error) => error.code === -32603 && /prompt is already running/.test(error.message));
     await secondClient.waitForNotification(
       (message) =>
         message.method === "session/update" &&
@@ -1048,6 +1070,20 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
           ["pending", "in_progress"].includes(message.params.update.status),
       );
     assert.equal(cancelledToolCalls.length, 0);
+
+    await secondClient.request("session/close", { sessionId: newSession.sessionId });
+    const replayAfterCancelStart = secondClient.notifications.length;
+    await secondClient.request("session/load", { sessionId: newSession.sessionId, cwd: workspace, mcpServers: [] });
+    const replayAfterCancel = secondClient.notifications.slice(replayAfterCancelStart);
+    assert.ok(replayAfterCancel.some((message) =>
+      message.params._meta?.isReplay === true &&
+      message.params.update.sessionUpdate === "agent_message_chunk" &&
+      message.params.update.content.text === "Starting a long answer"));
+    const replayCompaction = replayAfterCancel.filter((message) =>
+      message.params._meta?.isReplay === true &&
+      ["compaction_update", "compaction_summary_chunk"].includes(message.params.update.sessionUpdate));
+    assert.deepEqual(replayCompaction.map((message) => message.params.update),
+      compactNotes.filter((message) => ["compaction_update", "compaction_summary_chunk"].includes(message.params.update.sessionUpdate)).map((message) => message.params.update));
   } finally {
     await client?.close();
     await secondClient?.close();
@@ -1069,6 +1105,94 @@ function assistantTextSince(client, startIndex) {
     .map((message) => message.params.update.content.text)
     .join("");
 }
+
+test("a config update racing a session resume cannot be silently lost", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-config-race-"));
+  const extraDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-config-extra-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-config-data-"));
+  const model = await startFakeModel();
+  let releaseCatalog;
+  let catalogRequested;
+  const catalogSeen = new Promise((resolve) => { catalogRequested = resolve; });
+  const catalogGate = new Promise((resolve) => { releaseCatalog = resolve; });
+  const delayedModel = http.createServer(async (_request, response) => {
+    catalogRequested();
+    await catalogGate;
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ data: [{ id: "fake-model" }] }));
+  });
+  await new Promise((resolve) => delayedModel.listen(0, "127.0.0.1", resolve));
+  let first;
+  let second;
+  try {
+    first = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+    await first.request("initialize", t3InitializeParams());
+    const created = await first.request("session/new", { cwd: workspace, additionalDirectories: [extraDir], mcpServers: [] });
+    await first.close();
+    first = undefined;
+
+    second = new AcpClient(serverEnvironment(`http://127.0.0.1:${delayedModel.address().port}/v1`, dataDir));
+    await second.request("initialize", t3InitializeParams());
+    await catalogSeen;
+    const config = second.request("session/set_config_option", { sessionId: created.sessionId, configId: "access_mode", value: "full_access" })
+      .then((value) => ({ value }), (error) => ({ error }));
+    const resume = second.request("session/resume", { sessionId: created.sessionId, cwd: workspace, mcpServers: [] });
+    const store = new SessionStore(dataDir);
+    const deadline = Date.now() + 5000;
+    while (store.load(created.sessionId).additionalDirectories.length > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(store.load(created.sessionId).additionalDirectories, []);
+    releaseCatalog();
+    const [configResult] = await Promise.all([config, resume]);
+    if (configResult.error !== undefined) {
+      assert.match(configResult.error.message, /session operation is already in progress/);
+    } else {
+      assert.equal(store.load(created.sessionId).fullAccess, true);
+    }
+  } finally {
+    releaseCatalog();
+    await first?.close();
+    await second?.close();
+    delayedModel.closeAllConnections();
+    await new Promise((resolve) => delayedModel.close(resolve));
+    await model.close();
+    for (const dir of [workspace, extraDir, dataDir]) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("forking a closed session accepts a replacement for a removed workspace", async () => {
+  const oldWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-old-root-"));
+  const oldExtra = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-old-extra-"));
+  const newWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-new-root-"));
+  const canonicalOldWorkspace = fs.realpathSync.native(oldWorkspace);
+  const canonicalOldExtra = fs.realpathSync.native(oldExtra);
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-fork-data-"));
+  const model = await startFakeModel();
+  let client;
+  try {
+    client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+    await client.request("initialize", t3InitializeParams());
+    const created = await client.request("session/new", { cwd: oldWorkspace, additionalDirectories: [oldExtra], mcpServers: [] });
+    await client.request("session/close", { sessionId: created.sessionId });
+    fs.rmSync(oldWorkspace, { recursive: true, force: true });
+    fs.rmSync(oldExtra, { recursive: true, force: true });
+    const forked = await client.request("session/fork", { sessionId: created.sessionId, cwd: newWorkspace, additionalDirectories: [], mcpServers: [] });
+    const store = new SessionStore(dataDir);
+    const parent = store.load(created.sessionId);
+    assert.equal(parent.cwd, canonicalOldWorkspace);
+    assert.deepEqual(parent.additionalDirectories, [canonicalOldExtra]);
+    assert.deepEqual(parent.childSessionIds, [forked.sessionId]);
+    const child = store.load(forked.sessionId);
+    assert.equal(child.cwd, fs.realpathSync.native(newWorkspace));
+    assert.deepEqual(child.additionalDirectories, []);
+    assert.equal(child.parentSessionId, created.sessionId);
+  } finally {
+    await client?.close();
+    await model.close();
+    for (const dir of [oldWorkspace, oldExtra, newWorkspace, dataDir]) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
 
 test("ACP supports vision, system prompts, extra roots, elicitation, and session lifecycle", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cap-"));
@@ -1110,6 +1234,19 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
       mcpServers,
     });
     const sessionId = newSession.sessionId;
+
+    const failingServers = [{ type: "http", name: "unreachable", url: "http://127.0.0.1:1/mcp", headers: [] }];
+    const sessionStore = new SessionStore(dataDir);
+    const original = sessionStore.load(sessionId);
+    for (const method of ["session/load", "session/resume", "session/fork"]) {
+      await assert.rejects(client.request(method, {
+        sessionId, cwd: workspace, additionalDirectories: [], mcpServers: failingServers,
+      }), (error) => error.code === -32603 && /unreachable/.test(error.message));
+      const saved = sessionStore.load(sessionId);
+      assert.deepEqual(saved.additionalDirectories, [canonicalExtra]);
+      assert.deepEqual(saved.childSessionIds ?? [], original.childSessionIds ?? []);
+      assert.equal(sessionStore.list().length, 1);
+    }
 
     const imageStart = client.notifications.length;
     const imageResult = await client.request("session/prompt", {
@@ -1380,6 +1517,8 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
       mcpServers,
     });
     assert.ok(resumed.configOptions.find((option) => option.id === "model"));
+    const afterResume = await client.request("session/list", { cwd: workspace });
+    assert.deepEqual(afterResume.sessions.find((entry) => entry.sessionId === sessionId).additionalDirectories ?? [], []);
     assert.equal(
       client.notifications
         .slice(resumeStart)
@@ -1397,7 +1536,7 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
     const resumeSystem = resumeCall.messages[0].content;
     assert.equal(resumeSystem.startsWith("Override instructions only."), true);
     assert.equal(resumeSystem.includes("You are Pocket Harness"), false);
-    assert.ok(resumeSystem.includes(canonicalExtra));
+    assert.equal(resumeSystem.includes(canonicalExtra), false);
     assert.ok(
       resumeCall.messages.some(
         (message) => message.role === "user" && messageText(message) === "Use image tool",
@@ -1407,6 +1546,7 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
     const forked = await client.request("session/fork", {
       sessionId,
       cwd: workspace,
+      additionalDirectories: [extraDir],
       mcpServers,
     });
     assert.notEqual(forked.sessionId, sessionId);
@@ -1427,6 +1567,9 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
       ),
     );
 
+    await client.request("session/resume", { sessionId, cwd: workspace, additionalDirectories: [extraDir], mcpServers });
+    const beforeLoad = await client.request("session/list", { cwd: workspace });
+    assert.deepEqual(beforeLoad.sessions.find((entry) => entry.sessionId === sessionId).additionalDirectories, [canonicalExtra]);
     assert.deepEqual(await client.request("session/close", { sessionId }), {});
     assert.deepEqual(await client.request("session/close", { sessionId }), {});
 
@@ -1442,7 +1585,7 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
     });
     assert.ok(loaded.configOptions.find((option) => option.id === "reasoning_effort"));
     const afterLoad = await client.request("session/list", { cwd: workspace });
-    assert.deepEqual(afterLoad.sessions.find((entry) => entry.sessionId === sessionId).additionalDirectories, [canonicalExtra]);
+    assert.deepEqual(afterLoad.sessions.find((entry) => entry.sessionId === sessionId).additionalDirectories ?? [], []);
     const clearedFork = await client.request("session/fork", { sessionId, cwd: workspace, additionalDirectories: [], mcpServers: [] });
     const afterClearing = await client.request("session/list", { cwd: workspace });
     assert.deepEqual(afterClearing.sessions.find((entry) => entry.sessionId === clearedFork.sessionId).additionalDirectories ?? [], []);

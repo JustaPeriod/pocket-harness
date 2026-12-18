@@ -424,6 +424,7 @@ export class HarnessCore {
     cwd?: string,
     additionalDirectories?: readonly string[],
     clientSystemPrompt?: ClientSystemPrompt,
+    options?: { persist?: boolean },
   ): AgentSession {
     const stored = this.store.load(id);
     const effectiveCwd = cwd ?? stored.cwd;
@@ -477,7 +478,7 @@ export class HarnessCore {
           : undefined,
       deleted: false,
     };
-    this.persistSession(session);
+    if (options?.persist !== false) this.persistSession(session);
     return session;
   }
 
@@ -486,6 +487,7 @@ export class HarnessCore {
     cwd?: string,
     additionalDirectories?: readonly string[],
     clientSystemPrompt?: ClientSystemPrompt,
+    options?: { linkParent?: boolean },
   ): AgentSession {
     const now = new Date().toISOString();
     const fullAccess = source.fullAccess === true;
@@ -550,9 +552,19 @@ export class HarnessCore {
       deleted: false,
     };
     this.store.save(toStoredSession(session));
-    source.childSessionIds = [...(source.childSessionIds ?? []), session.id];
-    this.persistSession(source);
+    if (options?.linkParent !== false) this.linkFork(source, session);
     return session;
+  }
+
+  linkFork(source: AgentSession, forked: AgentSession): void {
+    const previous = source.childSessionIds;
+    source.childSessionIds = [...(previous ?? []), forked.id];
+    try {
+      this.persistSession(source);
+    } catch (error) {
+      source.childSessionIds = previous;
+      throw error;
+    }
   }
 
   branchSession(source: AgentSession, title?: string): AgentSession {
@@ -629,11 +641,13 @@ export class HarnessCore {
       if (commandText === "/undo") {
         const notice = this.undoSession(session);
         await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
+        this.persistSession(session, host);
         return "end_turn";
       }
       if (commandText === "/redo") {
         const notice = this.redoSession(session);
         await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
+        this.persistSession(session, host);
         return "end_turn";
       }
       const branchMatch = /^\/branch(?:\s+([\s\S]*))?$/u.exec(commandText);
@@ -641,6 +655,7 @@ export class HarnessCore {
         const branch = this.branchSession(session, branchMatch[1]?.trim());
         const notice = `Created branch session ${branch.id}${branch.title === undefined ? "" : ` (${branch.title})`}.`;
         await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
+        this.persistSession(session, host);
         return "end_turn";
       }
     }
@@ -691,6 +706,7 @@ export class HarnessCore {
     if (promptHook.denied) {
       const notice = `Prompt blocked by hook: ${promptHook.reason ?? "no reason given"}`;
       await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
+      this.persistSession(session, host);
       return "end_turn";
     }
     if (promptHook.output.length > 0) {
@@ -726,7 +742,7 @@ export class HarnessCore {
           const notice = `Stopped after reaching the configured max steps (${this.config.maxSteps}). Send another message to continue.`;
           const noticeId = newId("msg");
           await host.emit({ type: "message_delta", messageId: noticeId, text: notice });
-          session.transcript.push(transcriptEntry("assistant", notice));
+          session.transcript.push({ id: noticeId, role: "assistant", text: notice });
           session.messages.push({ role: "assistant", content: notice });
           stopReason = "max_turn_requests";
           break;
@@ -1457,6 +1473,7 @@ export class HarnessCore {
       this.persistSession(session, host);
       return "end_turn";
     } catch (error) {
+      this.persistSession(session, host);
       if (signal.aborted || isAbortError(error)) return "cancelled";
       throw new HarnessError(`Could not compact context: ${errorMessage(error)}`);
     }

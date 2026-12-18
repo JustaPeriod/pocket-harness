@@ -1,4 +1,5 @@
 import * as acp from "@agentclientprotocol/sdk";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -87,8 +88,9 @@ function promptToContent(blocks: acp.ContentBlock[]): PromptContent {
           if (mime.startsWith("image/")) {
             images.push({ mimeType: mime, data: resource.blob });
           } else {
-            parts.push(
-              `[Embedded binary resource: ${resource.uri} (${mime})] Binary content was not inlined.`,
+            throw acp.RequestError.invalidParams(
+              { mimeType: mime },
+              `Embedded binary resources of type ${mime} are not supported.`,
             );
           }
         } else {
@@ -163,6 +165,7 @@ interface AcpHostOptions {
   supportsCompaction: boolean;
   supportsElicitationForm: boolean;
   supportsElicitationUrl: boolean;
+  replay?: boolean;
 }
 
 function makeAcpHost(
@@ -170,13 +173,17 @@ function makeAcpHost(
   sessionId: string,
   config: HarnessConfig,
   options: AcpHostOptions,
+  session?: AgentSession,
 ): AgentHost {
   const notifyUpdate = async (update: acp.SessionUpdate): Promise<void> => {
-    await client.notify("session/update", { sessionId, update });
+    await client.notify("session/update", { sessionId, update, ...(options.replay ? { _meta: { isReplay: true } } : {}) });
   };
 
   return {
     async emit(event: AgentEvent): Promise<void> {
+      if (session !== undefined && !options.replay && event.type !== "usage_update") {
+        session.transcript.push({ id: NodeCrypto.randomUUID(), role: "event", text: "", event: structuredClone(event) });
+      }
       switch (event.type) {
         case "message_delta":
           await notifyUpdate({
@@ -477,7 +484,6 @@ function mcpHeaderEntries(raw: unknown): Array<{ name: string; value: string }> 
 
 function mcpServerSpecs(
   rawServers: readonly acp.McpServer[] | null | undefined,
-  log: (message: string) => void,
 ): McpServerSpec[] {
   const servers: McpServerSpec[] = [];
   for (const server of rawServers ?? []) {
@@ -486,8 +492,7 @@ function mcpServerSpecs(
     const type = raw.type;
     if (type === "http" || type === "sse") {
       if (typeof raw.url !== "string" || raw.url.trim().length === 0) {
-        log(`Skipping MCP server "${name}" with an invalid ${type} URL.`);
-        continue;
+        throw acp.RequestError.invalidParams(undefined, `MCP server "${name}" has an invalid ${type} URL.`);
       }
       servers.push({
         transport: type,
@@ -523,7 +528,7 @@ function mcpServerSpecs(
       });
       continue;
     }
-    log(`Skipping unsupported MCP server "${name}".`);
+    throw acp.RequestError.invalidParams(undefined, `MCP server "${name}" has an unsupported configuration.`);
   }
   return servers;
 }
@@ -605,6 +610,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   void catalog.ensureLoaded();
   const sessions = new Map<string, AgentSession>();
   const activePromptControllers = new Map<string, AbortController>();
+  const sessionTransitions = new Set<string>();
   let clientSupportsCompaction = false;
   let clientSupportsElicitationForm = false;
   let clientSupportsElicitationUrl = false;
@@ -612,29 +618,71 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   const connectMcpForSession = async (
     session: AgentSession,
     rawServers: readonly acp.McpServer[] | null | undefined,
+    connectionId = session.id,
   ): Promise<void> => {
-    const servers = mcpServerSpecs(rawServers, (message) => debugLog(config, message));
+    const servers = mcpServerSpecs(rawServers);
+    const failedServers: string[] = [];
     const roots: McpRoot[] = session.workspace.roots.map((root) => ({
       uri: pathToFileURL(root).href,
       name: NodePath.basename(root),
     }));
     session.mcpTools = await mcpManager.connectSession(
-      session.id,
+      connectionId,
       servers,
       session.workspace.cwd,
       {
         elicitation: clientSupportsElicitationForm,
         elicitationUrl: clientSupportsElicitationUrl,
         roots,
+        onConnectionFailure: (name) => { failedServers.push(name); },
         sampling: (request, signal) => core.sampleMcp(session, request, signal),
         onToolsChanged: (bindings) => {
           session.mcpTools = bindings;
         },
       },
     );
+    if (failedServers.length > 0) {
+      mcpManager.closeSession(connectionId);
+      throw new acp.RequestError(-32603, `Could not connect MCP server(s): ${failedServers.join(", ")}. Check their configuration and logs.`);
+    }
+  };
+
+  const ensureNoSessionTransition = (sessionId: string): void => {
+    if (sessionTransitions.has(sessionId)) {
+      throw new acp.RequestError(-32603, "A session operation is already in progress.", { sessionId });
+    }
+  };
+
+  const withSessionTransition = async <T>(sessionId: string, action: () => Promise<T>): Promise<T> => {
+    ensureNoSessionTransition(sessionId);
+    if (activePromptControllers.has(sessionId)) {
+      throw new acp.RequestError(-32603, "A prompt is already running for this session.", { sessionId });
+    }
+    sessionTransitions.add(sessionId);
+    try {
+      return await action();
+    } finally {
+      sessionTransitions.delete(sessionId);
+    }
+  };
+
+  const replaceSession = async (session: AgentSession, servers: readonly acp.McpServer[] | null | undefined): Promise<void> => {
+    const stagedId = `staged:${NodeCrypto.randomUUID()}`;
+    try {
+      await connectMcpForSession(session, servers, stagedId);
+      core.persistSession(session);
+      mcpManager.replaceSession(stagedId, session.id);
+    } catch (error) {
+      mcpManager.closeSession(stagedId);
+      throw error;
+    }
+    const existing = sessions.get(session.id);
+    if (existing !== undefined) core.cancelBackgroundWork(existing);
+    sessions.set(session.id, session);
   };
 
   const getSession = (sessionId: string): AgentSession => {
+    ensureNoSessionTransition(sessionId);
     const existing = sessions.get(sessionId);
     if (existing !== undefined) return existing;
     try {
@@ -659,8 +707,9 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       return core.loadSession(
         sessionId,
         cwd,
-        additionalDirectories,
+        additionalDirectories ?? [],
         clientPrompt,
+        { persist: false },
       );
     } catch (error) {
       if (error instanceof SessionNotFoundError) {
@@ -708,6 +757,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       clientSupportsElicitationUrl = elimitUrl(elicitation);
       const agentCapabilities = {
         loadSession: true,
+        mcpCapabilities: { http: true, sse: true },
         promptCapabilities: {
           image: true,
           audio: false,
@@ -747,8 +797,13 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         }
         throw toInternalError(error);
       }
+      try {
+        await connectMcpForSession(session, context.params.mcpServers);
+      } catch (error) {
+        store.delete(session.id);
+        throw error;
+      }
       sessions.set(session.id, session);
-      await connectMcpForSession(session, context.params.mcpServers);
       const models = await catalog.ensureLoaded();
       const configOptions = configOptionsForSession(models, session);
       applyModelMetadata(session, config, models);
@@ -759,18 +814,31 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         configOptions,
       };
     })
-    .onRequest("session/load", async (context) => {
+    .onRequest("session/load", async (context) => withSessionTransition(context.params.sessionId, async () => {
       const { sessionId, cwd, additionalDirectories, systemPrompt } = context.params;
       debugLog(config, `session/load ${sessionId}`);
       const clientPrompt = parseClientSystemPrompt(systemPrompt);
       const additional = optionalStringArray(additionalDirectories, "additionalDirectories");
       const session = loadSessionForRequest(sessionId, cwd, additional, clientPrompt);
-      sessions.set(session.id, session);
-      await connectMcpForSession(session, context.params.mcpServers);
+      await replaceSession(session, context.params.mcpServers);
       const models = await catalog.ensureLoaded();
       const configOptions = configOptionsForSession(models, session);
       applyModelMetadata(session, config, models);
+      const replayHost = makeAcpHost(context.client, session.id, config, {
+        supportsCompaction: clientSupportsCompaction,
+        supportsElicitationForm: clientSupportsElicitationForm,
+        supportsElicitationUrl: clientSupportsElicitationUrl,
+        replay: true,
+      });
+      const streamedMessageIds = new Set(session.transcript.flatMap((entry) =>
+        entry.event?.type === "message_delta" ? [entry.event.messageId] : [],
+      ));
       for (const entry of session.transcript) {
+        if (entry.role === "event") {
+          if (entry.event !== undefined) await replayHost.emit(entry.event);
+          continue;
+        }
+        if (entry.role === "assistant" && streamedMessageIds.has(entry.id)) continue;
         const sessionUpdate = entry.role === "user" ? "user_message_chunk" : "agent_message_chunk";
         if (entry.text.length > 0 || (entry.images ?? []).length === 0) {
           await context.client.notify("session/update", {
@@ -802,15 +870,14 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       await publishAvailableCommands(context.client, session);
       await publishSessionUsage(context.client, session);
       return { configOptions };
-    })
-    .onRequest("session/resume", async (context) => {
+    }))
+    .onRequest("session/resume", async (context) => withSessionTransition(context.params.sessionId, async () => {
       const { sessionId, cwd, additionalDirectories, systemPrompt } = context.params;
       debugLog(config, `session/resume ${sessionId}`);
       const clientPrompt = parseClientSystemPrompt(systemPrompt);
       const additional = optionalStringArray(additionalDirectories, "additionalDirectories");
       const session = loadSessionForRequest(sessionId, cwd, additional, clientPrompt);
-      sessions.set(session.id, session);
-      await connectMcpForSession(session, context.params.mcpServers);
+      await replaceSession(session, context.params.mcpServers);
       const models = await catalog.ensureLoaded();
       const configOptions = configOptionsForSession(models, session);
       applyModelMetadata(session, config, models);
@@ -818,11 +885,11 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       await publishAvailableCommands(context.client, session);
       await publishSessionUsage(context.client, session);
       return { configOptions };
-    })
+    }))
     .onRequest("session/set_config_option", async (context) => {
       const { sessionId, configId, value } = context.params;
-      const session = getSession(sessionId);
       const models = await catalog.ensureLoaded();
+      const session = getSession(sessionId);
       if (configId === "model") {
         if (typeof value !== "string" || value.trim().length === 0) {
           throw acp.RequestError.invalidParams(
@@ -911,7 +978,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
             supportsCompaction: clientSupportsCompaction,
             supportsElicitationForm: clientSupportsElicitationForm,
             supportsElicitationUrl: clientSupportsElicitationUrl,
-          }),
+          }, session),
           controller.signal,
         );
         return { stopReason };
@@ -964,6 +1031,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     })
     .onRequest("session/delete", (context) => {
       const sessionId = context.params.sessionId;
+      ensureNoSessionTransition(sessionId);
       debugLog(config, `session/delete ${sessionId}`);
       const active = sessions.get(sessionId);
       if (active !== undefined) {
@@ -983,6 +1051,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     })
     .onRequest("session/close", (context) => {
       const sessionId = context.params.sessionId;
+      ensureNoSessionTransition(sessionId);
       debugLog(config, `session/close ${sessionId}`);
       const active = sessions.get(sessionId);
       if (active !== undefined) core.cancelBackgroundWork(active);
@@ -994,6 +1063,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     })
     .onRequest("session/set_title", async (context) => {
       const sessionId = context.params.sessionId;
+      ensureNoSessionTransition(sessionId);
       if (typeof context.params.title !== "string") {
         throw acp.RequestError.invalidParams({ title: context.params.title }, "title must be a string.");
       }
@@ -1040,12 +1110,14 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       if (typeof sessionId !== "string" || typeof cwd !== "string") {
         throw acp.RequestError.invalidParams(raw, "session/fork requires sessionId and cwd.");
       }
+      return await withSessionTransition(sessionId, async () => {
       const additional = optionalStringArray(raw.additionalDirectories, "additionalDirectories");
       const clientPrompt = parseClientSystemPrompt(raw.systemPrompt as acp.SystemPrompt | undefined);
       let source = sessions.get(sessionId);
+      const sourceIsActive = source !== undefined;
       if (source === undefined) {
         try {
-          source = core.loadSession(sessionId, cwd, additional, clientPrompt);
+          source = core.loadSession(sessionId, cwd, additional, clientPrompt, { persist: false });
         } catch (error) {
           if (error instanceof SessionNotFoundError) {
             throw acp.RequestError.sessionNotFound(sessionId);
@@ -1058,24 +1130,39 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       }
       let forked: AgentSession;
       try {
-        forked = core.forkSession(source, cwd, additional, clientPrompt);
+        forked = core.forkSession(source, cwd, additional, clientPrompt, { linkParent: false });
       } catch (error) {
         if (error instanceof WorkspaceError) {
           throw acp.RequestError.invalidParams({ cwd, additionalDirectories: additional }, error.message);
         }
         throw toInternalError(error);
       }
+      try {
+        await connectMcpForSession(
+          forked,
+          Array.isArray(raw.mcpServers) ? (raw.mcpServers as acp.McpServer[]) : [],
+        );
+        if (sourceIsActive) {
+          core.linkFork(source, forked);
+        } else {
+          const storedParent = store.load(sessionId);
+          storedParent.childSessionIds = [...(storedParent.childSessionIds ?? []), forked.id];
+          storedParent.updatedAt = new Date().toISOString();
+          store.save(storedParent);
+        }
+      } catch (error) {
+        mcpManager.closeSession(forked.id);
+        store.delete(forked.id);
+        throw error;
+      }
       sessions.set(forked.id, forked);
-      await connectMcpForSession(
-        forked,
-        Array.isArray(raw.mcpServers) ? (raw.mcpServers as acp.McpServer[]) : [],
-      );
       const models = await catalog.ensureLoaded();
       const configOptions = configOptionsForSession(models, forked);
       applyModelMetadata(forked, config, models);
       core.persistSession(forked);
       await publishAvailableCommands(context.client, forked);
       return { sessionId: forked.id, configOptions };
+      });
     });
 
   return {

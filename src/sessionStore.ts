@@ -2,13 +2,14 @@ import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import type { ClientSystemPrompt, PlanItem, WireImage, WireMessage } from "./types.js";
+import type { AgentEvent, ClientSystemPrompt, PlanItem, WireImage, WireMessage } from "./types.js";
 
 export interface TranscriptEntry {
   id: string;
-  role: "user" | "assistant";
+  role: "user" | "assistant" | "event";
   text: string;
   images?: WireImage[];
+  event?: AgentEvent;
 }
 
 export interface CacheUsage {
@@ -119,7 +120,9 @@ function isValidTranscriptEntry(value: unknown): value is TranscriptEntry {
   const entry = value as Record<string, unknown>;
   return (
     typeof entry.id === "string" &&
-    (entry.role === "user" || entry.role === "assistant") &&
+    (entry.role === "user" || entry.role === "assistant" ||
+      (entry.role === "event" && entry.event !== null && typeof entry.event === "object" &&
+        typeof (entry.event as { type?: unknown }).type === "string")) &&
     typeof entry.text === "string" &&
     (entry.images === undefined ||
       (Array.isArray(entry.images) && entry.images.every(isValidWireImage)))

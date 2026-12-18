@@ -62,6 +62,7 @@ export interface McpConnectionOptions {
 
 export interface McpConnectOptions extends McpConnectionOptions {
   onToolsChanged?: (bindings: McpToolBinding[]) => void;
+  onConnectionFailure?: (name: string) => void;
 }
 
 interface McpRemoteTool {
@@ -622,6 +623,10 @@ abstract class McpConnectionBase {
     return Object.hasOwn(this.serverCapabilities, "resources");
   }
 
+  supportsTools(): boolean {
+    return Object.hasOwn(this.serverCapabilities, "tools");
+  }
+
   supportsPrompts(): boolean {
     return Object.hasOwn(this.serverCapabilities, "prompts");
   }
@@ -1021,6 +1026,7 @@ class McpHttpConnection extends McpConnectionBase {
   private async postMessage(message: unknown, requestId: number | undefined): Promise<void> {
     const response = await fetch(this.url, {
       method: "POST",
+      redirect: "manual",
       headers: this.buildHeaders("application/json, text/event-stream", true),
       body: JSON.stringify(message),
       signal: this.closeController.signal,
@@ -1075,6 +1081,7 @@ class McpHttpConnection extends McpConnectionBase {
   private async openGetStream(): Promise<void> {
     const response = await fetch(this.url, {
       method: "GET",
+      redirect: "manual",
       headers: this.buildHeaders("text/event-stream", false),
       signal: this.closeController.signal,
     });
@@ -1148,6 +1155,7 @@ class McpSseConnection extends McpConnectionBase {
     try {
       const response = await fetch(this.streamUrl, {
         method: "GET",
+        redirect: "manual",
         headers: this.buildHeaders(false),
         signal: this.closeController.signal,
       });
@@ -1165,12 +1173,12 @@ class McpSseConnection extends McpConnectionBase {
         if (event === "endpoint") {
           const trimmed = data.trim();
           if (trimmed.length > 0) {
-            try {
-              this.endpointUrl = new URL(trimmed, this.streamUrl).toString();
-              this.resolveEndpoint();
-            } catch (error) {
-              this.log?.(`MCP server "${this.name}" sent an invalid endpoint: ${errorMessage(error)}`);
+            const endpoint = new URL(trimmed, this.streamUrl);
+            if (endpoint.origin !== new URL(this.streamUrl).origin) {
+              throw new Error(`MCP server "${this.name}" sent a cross-origin SSE endpoint.`);
             }
+            this.endpointUrl = endpoint.toString();
+            this.resolveEndpoint();
           }
           return;
         }
@@ -1200,6 +1208,7 @@ class McpSseConnection extends McpConnectionBase {
         }
         const response = await fetch(this.endpointUrl, {
           method: "POST",
+          redirect: "manual",
           headers: this.buildHeaders(true),
           body: JSON.stringify(message),
           signal: this.closeController.signal,
@@ -1487,6 +1496,7 @@ interface SessionConnectionEntry {
 }
 
 interface SessionMcpState {
+  sessionId: string;
   connections: SessionConnectionEntry[];
   roots: McpRoot[];
   onToolsChanged?: (bindings: McpToolBinding[]) => void;
@@ -1791,14 +1801,13 @@ export class McpManager {
   }
 
   private async refreshTools(
-    sessionId: string,
     state: SessionMcpState,
     entry: SessionConnectionEntry,
   ): Promise<void> {
-    if (this.sessions.get(sessionId) !== state || !state.connections.includes(entry)) return;
+    if (this.sessions.get(state.sessionId) !== state || !state.connections.includes(entry) || !entry.connection.supportsTools()) return;
     try {
       const tools = await entry.connection.listTools();
-      if (this.sessions.get(sessionId) !== state || !state.connections.includes(entry)) return;
+      if (this.sessions.get(state.sessionId) !== state || !state.connections.includes(entry)) return;
       entry.tools = tools;
       const bindings = this.buildSessionBindings(state);
       this.log?.(
@@ -1819,11 +1828,15 @@ export class McpManager {
     options: McpConnectOptions = {},
   ): Promise<McpToolBinding[]> {
     this.closeSession(sessionId);
-    const entries: SessionConnectionEntry[] = servers.map((spec) => ({
-      connection: createConnection(spec, cwd, this.log, options),
-      tools: [],
-    }));
+    const entries: SessionConnectionEntry[] = [];
+    try {
+      for (const spec of servers) entries.push({ connection: createConnection(spec, cwd, this.log, options), tools: [] });
+    } catch (error) {
+      for (const entry of entries) entry.connection.close();
+      throw error;
+    }
     const state: SessionMcpState = {
+      sessionId,
       connections: entries,
       roots: [...(options.roots ?? [])],
       ...(options.onToolsChanged === undefined ? {} : { onToolsChanged: options.onToolsChanged }),
@@ -1832,7 +1845,7 @@ export class McpManager {
     for (const entry of entries) {
       entry.connection.setToolsChangedListener(() => {
         state.rebuildChain = state.rebuildChain
-          .then(() => this.refreshTools(sessionId, state, entry))
+          .then(() => this.refreshTools(state, entry))
           .catch(() => {
             // refreshTools logs its own errors.
           });
@@ -1842,13 +1855,14 @@ export class McpManager {
       entries.map(async (entry) => {
         try {
           await entry.connection.initialize();
-          entry.tools = await entry.connection.listTools();
+          entry.tools = entry.connection.supportsTools() ? await entry.connection.listTools() : [];
           this.log?.(
             `Connected MCP server "${entry.connection.name}" with ${entry.tools.length} tool(s).`,
           );
           return true;
         } catch (error) {
           entry.connection.close();
+          options.onConnectionFailure?.(entry.connection.name);
           this.log?.(
             `Could not connect MCP server "${entry.connection.name}": ${errorMessage(error)}`,
           );
@@ -1859,6 +1873,15 @@ export class McpManager {
     state.connections = entries.filter((_entry, index) => results[index] === true);
     this.sessions.set(sessionId, state);
     return this.buildSessionBindings(state);
+  }
+
+  replaceSession(stagedId: string, sessionId: string): void {
+    const staged = this.sessions.get(stagedId);
+    if (staged === undefined) throw new Error("Staged MCP session is missing.");
+    this.closeSession(sessionId);
+    this.sessions.delete(stagedId);
+    staged.sessionId = sessionId;
+    this.sessions.set(sessionId, staged);
   }
 
   updateRoots(sessionId: string, roots: readonly McpRoot[]): void {
