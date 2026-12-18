@@ -1212,12 +1212,28 @@ async function toolListDir(args: Record<string, unknown>, context: ToolContext):
   };
 }
 
-function workspaceRootForPath(context: ToolContext, targetPath: string): string {
+function workspaceRootForPath(
+  context: ToolContext,
+  targetPath: string,
+  isDirectory: boolean,
+): string {
   const root = [...context.workspace.roots]
     .sort((left, right) => right.length - left.length)
     .find((candidate) => targetPath === candidate || targetPath.startsWith(`${candidate}${path.sep}`));
-  if (root === undefined) throw new Error("Path is outside the workspace roots.");
-  return root;
+  if (root !== undefined) return root;
+  if (context.workspace.allowOutsideRoots) {
+    const start = isDirectory ? targetPath : path.dirname(targetPath);
+    let directory = start;
+    let ignoreRoot = start;
+    while (true) {
+      if (fs.existsSync(path.join(directory, ".gitignore"))) ignoreRoot = directory;
+      if (fs.existsSync(path.join(directory, ".git"))) return directory;
+      const parent = path.dirname(directory);
+      if (parent === directory) return ignoreRoot;
+      directory = parent;
+    }
+  }
+  throw new Error("Path is outside the workspace roots.");
 }
 
 async function toolSearchFiles(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
@@ -1242,7 +1258,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   if (!stat.isFile() && !stat.isDirectory()) {
     throw new Error(`${displayRoot} is neither a file nor a directory.`);
   }
-  const workspaceRoot = workspaceRootForPath(context, searchPath);
+  const workspaceRoot = workspaceRootForPath(context, searchPath, stat.isDirectory());
   const matches: string[] = [];
   let truncated = false;
   const walkState = { truncated: false };
@@ -1319,7 +1335,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
   if (!stat.isFile() && !stat.isDirectory()) {
     throw new Error(`${displayRoot} is neither a file nor a directory.`);
   }
-  const workspaceRoot = workspaceRootForPath(context, startPath);
+  const workspaceRoot = workspaceRootForPath(context, startPath, stat.isDirectory());
   let regex: RegExp;
   try {
     regex = compilePathGlob(pattern);

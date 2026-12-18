@@ -1471,3 +1471,109 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test("ACP access_mode switches to full_access, skips tool permission, allows outside roots, and persists", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-acp-fa-ws-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-acp-fa-out-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-acp-fa-data-"));
+  const outsideFile = path.join(outside, "acp-full.txt");
+  const sockets = new Set();
+  const modelServer = http.createServer(async (request, response) => {
+    if (request.url?.endsWith("/models")) {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ data: [{ id: "fake-model", name: "Fake Model" }] }));
+      return;
+    }
+    const body = await readRequestBody(request);
+    const hasToolResult = (body?.messages ?? []).some((m) => m.role === "tool");
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (!hasToolResult) {
+      response.write(
+        `data: ${JSON.stringify({
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "acp-write-out",
+                    type: "function",
+                    function: {
+                      name: "write_file",
+                      arguments: JSON.stringify({ path: outsideFile, content: "acp full ok" }),
+                    },
+                  },
+                ],
+              },
+              finish_reason: null,
+            },
+          ],
+        })}\n\n`,
+      );
+      response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+    } else {
+      response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "done" }, finish_reason: null }] })}\n\n`);
+      response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+    }
+    response.end("data: [DONE]\n\n");
+  });
+  modelServer.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => modelServer.listen(0, "127.0.0.1", resolve));
+  const address = modelServer.address();
+  const baseUrl = `http://127.0.0.1:${address.port}/v1`;
+  const env = serverEnvironment(baseUrl, dataDir);
+  let client;
+  try {
+    client = new AcpClient(env);
+    await client.request("initialize", t3InitializeParams());
+    const created = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    const accessOption = created.configOptions.find((option) => option.id === "access_mode");
+    assert.ok(accessOption);
+    assert.equal(accessOption.currentValue, "default");
+
+    const updated = await client.request("session/set_config_option", {
+      sessionId: created.sessionId,
+      configId: "access_mode",
+      value: "full_access",
+    });
+    assert.equal(
+      updated.configOptions.find((option) => option.id === "access_mode").currentValue,
+      "full_access",
+    );
+
+    const permissionCountBefore = client.incomingRequests.filter(
+      (entry) => entry.method === "session/request_permission",
+    ).length;
+    const result = await client.request("session/prompt", {
+      sessionId: created.sessionId,
+      prompt: [{ type: "text", text: "write outside" }],
+    });
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(
+      client.incomingRequests.filter((entry) => entry.method === "session/request_permission").length,
+      permissionCountBefore,
+    );
+    assert.equal(fs.readFileSync(outsideFile, "utf8"), "acp full ok");
+
+    const resumed = await client.request("session/resume", {
+      sessionId: created.sessionId,
+      cwd: workspace,
+      mcpServers: [],
+    });
+    assert.equal(
+      resumed.configOptions.find((option) => option.id === "access_mode").currentValue,
+      "full_access",
+    );
+  } finally {
+    await client?.close();
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => modelServer.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(outside, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});

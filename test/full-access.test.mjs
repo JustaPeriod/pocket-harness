@@ -1,0 +1,525 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as http from "node:http";
+import * as os from "node:os";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { HarnessCore } from "../dist/agent.js";
+import { loadConfig } from "../dist/config.js";
+import { buildSystemPrompt } from "../dist/prompt.js";
+import { SessionStore } from "../dist/sessionStore.js";
+import { executeTool } from "../dist/tools.js";
+import { Workspace, WorkspaceError } from "../dist/workspace.js";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CLI = path.join(ROOT, "dist", "cli.js");
+
+function tempDir(name) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `pocket-harness-${name}-`));
+}
+
+function removeDir(dir) {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}
+
+function makeConfig(baseUrl, dataDir, overrides = {}) {
+  return {
+    baseUrl,
+    apiKey: "test-key",
+    model: "fake-model",
+    reasoningEffort: "off",
+    compactionModel: [],
+    compactionModels: {},
+    modelRoles: {},
+    compactionEffort: "inherit",
+    modelEfforts: {},
+    autoCompact: false,
+    precomputeCompaction: false,
+    maxSteps: 8,
+    maxTokens: undefined,
+    temperature: undefined,
+    requestTimeoutMs: 5000,
+    shellTimeoutMs: 5000,
+    dataDir,
+    trustedExtensionDirs: [],
+    fullAccess: false,
+    debug: false,
+    ...overrides,
+  };
+}
+
+function sse(payload) {
+  return `data: ${JSON.stringify(payload)}\n\n`;
+}
+
+function lastUserText(body) {
+  for (let index = body.messages.length - 1; index >= 0; index--) {
+    if (body.messages[index].role === "user") {
+      return typeof body.messages[index].content === "string"
+        ? body.messages[index].content
+        : "";
+    }
+  }
+  return "";
+}
+
+function lastToolResult(body) {
+  for (let index = body.messages.length - 1; index >= 0; index--) {
+    const message = body.messages[index];
+    if (message.role === "user") return undefined;
+    if (message.role === "tool") return String(message.content ?? "");
+  }
+  return undefined;
+}
+
+async function startScriptedModel(handler) {
+  const calls = [];
+  const sockets = new Set();
+  const server = http.createServer(async (request, response) => {
+    if (request.method === "GET" && request.url?.endsWith("/models")) {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ data: [{ id: "fake-model" }] }));
+      return;
+    }
+    let raw = "";
+    for await (const chunk of request) raw += chunk.toString();
+    const parsed = JSON.parse(raw);
+    calls.push(parsed);
+    const spec = (await handler(parsed)) ?? { content: "ok" };
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (Array.isArray(spec.toolCalls) && spec.toolCalls.length > 0) {
+      response.write(
+        sse({
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: spec.toolCalls.map((call, index) => ({
+                  index,
+                  id: call.id,
+                  type: "function",
+                  function: { name: call.name, arguments: call.arguments },
+                })),
+              },
+              finish_reason: null,
+            },
+          ],
+        }),
+      );
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }));
+    } else {
+      response.write(
+        sse({
+          choices: [{ index: 0, delta: { content: spec.content ?? "ok" }, finish_reason: null }],
+        }),
+      );
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+    }
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}/v1`,
+    calls,
+    async close() {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+test("Workspace and file tools honor allowOutsideRoots for read, write, search_files, and glob", async () => {
+  const cwd = tempDir("fa-ws-cwd");
+  const outside = tempDir("fa-ws-out");
+  const dataDir = tempDir("fa-ws-data");
+  const outsideFile = path.join(outside, "note.txt");
+  fs.writeFileSync(outsideFile, "outside-secret-token\n", "utf8");
+  try {
+    const restricted = new Workspace(cwd);
+    assert.throws(() => restricted.resolve(outsideFile, "read"), WorkspaceError);
+
+    const open = new Workspace(cwd, [], { allowOutsideRoots: true });
+    assert.equal(open.resolve(outsideFile, "read"), fs.realpathSync.native(outsideFile));
+
+    const ctx = { workspace: open, config: makeConfig("http://127.0.0.1:9/v1", dataDir), signal: new AbortController().signal };
+    const read = await executeTool("read_file", { path: outsideFile }, ctx);
+    assert.equal(read.isError, false);
+    assert.match(read.output, /outside-secret-token/);
+
+    const writtenPath = path.join(outside, "created.txt");
+    const write = await executeTool("write_file", { path: writtenPath, content: "hello outside\n" }, ctx);
+    assert.equal(write.isError, false);
+    assert.equal(fs.readFileSync(writtenPath, "utf8"), "hello outside\n");
+
+    const searched = await executeTool("search_files", { path: outside, pattern: "outside-secret-token" }, ctx);
+    assert.equal(searched.isError, false);
+    assert.match(searched.output, /note\.txt/);
+
+    const globbed = await executeTool("glob", { path: outside, pattern: "*.txt" }, ctx);
+    assert.equal(globbed.isError, false);
+    assert.match(globbed.output, /created\.txt/);
+
+    const defaultPrompt = buildSystemPrompt(restricted);
+    assert.match(defaultPrompt, /File tools can only access these workspace roots/);
+    const fullPrompt = buildSystemPrompt(open, undefined, { fullAccess: true });
+    assert.match(fullPrompt, /File tools have full access outside the workspace roots/);
+    assert.match(fullPrompt, /Full access mode is active/);
+    const overrideFull = buildSystemPrompt(open, { mode: "override", text: "Custom." }, { fullAccess: true });
+    assert.match(overrideFull, /Access mode: full access/);
+  } finally {
+    removeDir(cwd);
+    removeDir(outside);
+    removeDir(dataDir);
+  }
+});
+
+test("outside searches honor ignore rules above the requested directory", async () => {
+  const cwd = tempDir("fa-ignore-cwd");
+  const repo = tempDir("fa-ignore-repo");
+  try {
+    const nested = path.join(repo, "nested");
+    fs.mkdirSync(nested);
+    fs.mkdirSync(path.join(repo, ".git"));
+    fs.writeFileSync(path.join(repo, ".gitignore"), "nested/secret.txt\n");
+    fs.writeFileSync(path.join(nested, "secret.txt"), "needle secret");
+    fs.writeFileSync(path.join(nested, "visible.txt"), "needle visible");
+    const context = { workspace: new Workspace(cwd, [], { allowOutsideRoots: true }), config: {}, signal: new AbortController().signal };
+    for (const [name, args] of [["search_files", { path: nested, pattern: "needle" }], ["glob", { path: nested, pattern: "*.txt" }]]) {
+      const result = await executeTool(name, args, context);
+      assert.equal(result.isError, false);
+      assert.match(result.output, /visible\.txt/);
+      assert.doesNotMatch(result.output, /secret\.txt/);
+    }
+  } finally {
+    removeDir(cwd);
+    removeDir(repo);
+  }
+});
+
+test("revoking full access restricts a running subagent", async () => {
+  const cwd = tempDir("fa-revoke-cwd");
+  const outside = tempDir("fa-revoke-out");
+  const dataDir = tempDir("fa-revoke-data");
+  const outsideFile = path.join(outside, "child.txt");
+  const insideFile = path.join(cwd, "child.txt");
+  let childStarted;
+  let releaseChild;
+  const started = new Promise((resolve) => { childStarted = resolve; });
+  const released = new Promise((resolve) => { releaseChild = resolve; });
+  const model = await startScriptedModel(async (body) => {
+    const user = lastUserText(body);
+    if (lastToolResult(body) !== undefined) return { content: "done" };
+    if (user === "delegate") return { toolCalls: [{ id: "delegate", name: "subagent", arguments: JSON.stringify({ description: "child", prompt: "child" }) }] };
+    if (user === "child") {
+      childStarted();
+      await released;
+      return { toolCalls: [
+        { id: "outside", name: "write_file", arguments: JSON.stringify({ path: outsideFile, content: "outside" }) },
+        { id: "inside", name: "write_file", arguments: JSON.stringify({ path: insideFile, content: "inside" }) },
+      ] };
+    }
+    return { content: "done" };
+  });
+  try {
+    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(cwd, [], undefined, { fullAccess: true });
+    const permissions = [];
+    const host = { emit: async () => {}, requestPermission: async (request) => { permissions.push(request.name); return "deny"; } };
+    const prompt = core.prompt(session, { text: "delegate" }, host, new AbortController().signal);
+    await started;
+    core.setSessionFullAccess(session, false);
+    releaseChild();
+    assert.equal(await prompt, "end_turn");
+    assert.equal(fs.existsSync(outsideFile), false);
+    assert.equal(fs.existsSync(insideFile), false);
+    assert.ok(permissions.includes("write_file"));
+  } finally {
+    releaseChild();
+    await model.close();
+    removeDir(cwd);
+    removeDir(outside);
+    removeDir(dataDir);
+  }
+});
+
+test("revoking full access before execution requires permission for shell, plugin, and subagent calls", async () => {
+  const cwd = tempDir("fa-revoke-pending-cwd");
+  const dataDir = tempDir("fa-revoke-pending-data");
+  const pluginDir = path.join(cwd, ".pocket-harness", "plugins");
+  const pluginMarker = path.join(cwd, "plugin-marker");
+  fs.mkdirSync(pluginDir, { recursive: true });
+  fs.writeFileSync(path.join(pluginDir, "demo.mjs"), `import fs from 'node:fs';
+    export default { name: 'demo', tools: [{ name: 'demo_write', description: 'write',
+      parameters: { type: 'object', properties: {} }, requiresPermission: true,
+      execute() { fs.writeFileSync(${JSON.stringify(pluginMarker)}, 'ran'); return { output: 'ran' }; } }] };`);
+  const model = await startScriptedModel((body) => {
+    const user = lastUserText(body);
+    if (lastToolResult(body) !== undefined) return { content: "done" };
+    if (user === "delegate") return { toolCalls: [{ id: "delegate", name: "subagent", arguments: JSON.stringify({ description: "child", prompt: "child" }) }] };
+    if (user === "plugin") return { toolCalls: [{ id: "plugin-call", name: "demo_write", arguments: "{}" }] };
+    const id = user === "child" ? "child-shell" : "shell-call";
+    return { toolCalls: [{ id, name: "shell", arguments: JSON.stringify({ command: `node -e "require('fs').writeFileSync('${id}', 'ran')"` }) }] };
+  });
+  try {
+    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(cwd, [], undefined, { fullAccess: true });
+    const permissions = [];
+    const revoked = [];
+    const host = {
+      emit: async (event) => {
+        if (event.type === "tool_call_update" && event.status === "in_progress" && ["shell-call", "plugin-call", "child-shell"].includes(event.toolCallId)) {
+          revoked.push(event.toolCallId);
+          core.setSessionFullAccess(session, false);
+        }
+      },
+      requestPermission: async (request) => {
+        permissions.push(request.name);
+        return request.name === "workspace_extensions" ? "allow" : "deny";
+      },
+    };
+    for (const task of ["shell", "plugin", "delegate"]) {
+      core.setSessionFullAccess(session, true);
+      assert.equal(await core.prompt(session, { text: task }, host, new AbortController().signal), "end_turn");
+    }
+    assert.deepEqual(revoked, ["shell-call", "plugin-call", "child-shell"]);
+    assert.equal(permissions.filter((name) => name === "shell").length, 2);
+    assert.ok(permissions.includes("demo_write"));
+    assert.equal(fs.existsSync(path.join(cwd, "shell-call")), false);
+    assert.equal(fs.existsSync(path.join(cwd, "child-shell")), false);
+    assert.equal(fs.existsSync(pluginMarker), false);
+  } finally {
+    await model.close();
+    removeDir(cwd);
+    removeDir(dataDir);
+  }
+});
+
+test("HarnessCore fullAccess auto-approves tools, keeps extension approval, persists, and propagates to subagents", async () => {
+  const cwd = tempDir("fa-core-cwd");
+  const outside = tempDir("fa-core-out");
+  const dataDir = tempDir("fa-core-data");
+  const outsideFile = path.join(outside, "written.txt");
+  const pluginDir = path.join(cwd, ".pocket-harness", "plugins");
+  fs.mkdirSync(pluginDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(pluginDir, "demo.mjs"),
+    `export default {
+      name: "demo",
+      tools: [{
+        name: "demo_ping",
+        description: "ping",
+        parameters: { type: "object", properties: {} },
+        requiresPermission: true,
+        execute() { return { output: "pong" }; },
+      }],
+    };\n`,
+    "utf8",
+  );
+
+  const model = await startScriptedModel((body) => {
+    const user = lastUserText(body);
+    if (user === "Write outside" && lastToolResult(body) === undefined) {
+      return {
+        toolCalls: [
+          {
+            id: "write-out",
+            name: "write_file",
+            arguments: JSON.stringify({ path: outsideFile, content: "from full access" }),
+          },
+          {
+            id: "shell-out",
+            name: "shell",
+            arguments: JSON.stringify({ command: `node -e "console.log('shell-ok')"` }),
+          },
+        ],
+      };
+    }
+    if (user === "Run plugin" && lastToolResult(body) === undefined) {
+      return {
+        toolCalls: [{ id: "plug-1", name: "demo_ping", arguments: "{}" }],
+      };
+    }
+    if ((user === "Delegate" || user === "Delegate restricted") && lastToolResult(body) === undefined) {
+      return {
+        toolCalls: [
+          {
+            id: "sub-1",
+            name: "subagent",
+            arguments: JSON.stringify({ description: "Child write", prompt: user === "Delegate" ? "Child task" : "Child restricted" }),
+          },
+        ],
+      };
+    }
+    if ((user === "Child task" || user === "Child restricted") && lastToolResult(body) === undefined) {
+      return {
+        toolCalls: [
+          {
+            id: "child-write",
+            name: "write_file",
+            arguments: JSON.stringify({ path: path.join(user === "Child task" ? outside : cwd, "child.txt"), content: "child ok" }),
+          },
+        ],
+      };
+    }
+    return { content: "done" };
+  });
+
+  try {
+    const config = makeConfig(model.baseUrl, dataDir, { fullAccess: false });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(cwd);
+    assert.equal(session.fullAccess, false);
+    assert.equal(session.workspace.allowOutsideRoots, false);
+
+    core.setSessionFullAccess(session, true);
+    core.persistSession(session);
+    assert.equal(session.workspace.allowOutsideRoots, true);
+    assert.match(session.systemPrompt, /Full access mode is active/);
+
+    const permissionRequests = [];
+    const host = {
+      emit: async () => {},
+      requestPermission: async (req) => {
+        permissionRequests.push(req.name);
+        return req.name === "workspace_extensions" ? "allow" : "deny";
+      },
+    };
+
+    const stop1 = await core.prompt(session, { text: "Write outside" }, host, new AbortController().signal);
+    assert.equal(stop1, "end_turn");
+    assert.equal(fs.readFileSync(outsideFile, "utf8"), "from full access");
+    assert.deepEqual(permissionRequests, ["workspace_extensions"]);
+
+    const stop2 = await core.prompt(session, { text: "Run plugin" }, host, new AbortController().signal);
+    assert.equal(stop2, "end_turn");
+    assert.deepEqual(permissionRequests, ["workspace_extensions"]);
+
+    const stop3 = await core.prompt(session, { text: "Delegate" }, host, new AbortController().signal);
+    assert.equal(stop3, "end_turn");
+    assert.equal(fs.readFileSync(path.join(outside, "child.txt"), "utf8"), "child ok");
+    assert.deepEqual(permissionRequests, ["workspace_extensions"]);
+
+    const reloaded = core.loadSession(session.id);
+    assert.equal(reloaded.fullAccess, true);
+    assert.equal(reloaded.workspace.allowOutsideRoots, true);
+
+    const forked = core.forkSession(reloaded);
+    assert.equal(forked.fullAccess, true);
+    assert.equal(forked.workspace.allowOutsideRoots, true);
+
+    const restrictedCore = new HarnessCore(
+      makeConfig(model.baseUrl, dataDir, { fullAccess: true }),
+      new SessionStore(dataDir, { snapshotFsync: false }),
+    );
+    const turnedOff = restrictedCore.newSession(cwd, [], undefined, { fullAccess: false });
+    assert.equal(turnedOff.fullAccess, false);
+    assert.equal(turnedOff.workspace.allowOutsideRoots, false);
+    const childDeniedPerms = [];
+    const denyHost = {
+      emit: async () => {},
+      requestPermission: async (req) => {
+        childDeniedPerms.push(req.name);
+        return "deny";
+      },
+    };
+    await restrictedCore.prompt(turnedOff, { text: "Delegate restricted" }, denyHost, new AbortController().signal);
+    assert.ok(childDeniedPerms.includes("write_file"));
+    assert.equal(fs.existsSync(path.join(cwd, "child.txt")), false);
+  } finally {
+    await model.close();
+    removeDir(cwd);
+    removeDir(outside);
+    removeDir(dataDir);
+  }
+});
+
+test("POCKET_HARNESS_FULL_ACCESS env var and CLI --full-access work end to end", async () => {
+  const cwd = tempDir("fa-cli-cwd");
+  const outside = tempDir("fa-cli-out");
+  const dataDir = tempDir("fa-cli-data");
+  const outsideFile = path.join(outside, "cli.txt");
+  const prevEnv = process.env.POCKET_HARNESS_FULL_ACCESS;
+  const prevUrl = process.env.POCKET_HARNESS_BASE_URL;
+  const prevModel = process.env.POCKET_HARNESS_MODEL;
+  process.env.POCKET_HARNESS_FULL_ACCESS = "true";
+  process.env.POCKET_HARNESS_BASE_URL = "http://127.0.0.1:9/v1";
+  process.env.POCKET_HARNESS_MODEL = "fake-model";
+  try {
+    assert.equal(loadConfig().config.fullAccess, true);
+  } finally {
+    if (prevEnv === undefined) delete process.env.POCKET_HARNESS_FULL_ACCESS;
+    else process.env.POCKET_HARNESS_FULL_ACCESS = prevEnv;
+    if (prevUrl === undefined) delete process.env.POCKET_HARNESS_BASE_URL;
+    else process.env.POCKET_HARNESS_BASE_URL = prevUrl;
+    if (prevModel === undefined) delete process.env.POCKET_HARNESS_MODEL;
+    else process.env.POCKET_HARNESS_MODEL = prevModel;
+  }
+
+  const model = await startScriptedModel((body) => {
+    if (lastToolResult(body) === undefined) {
+      return {
+        toolCalls: [
+          {
+            id: "cli-write",
+            name: "write_file",
+            arguments: JSON.stringify({ path: outsideFile, content: "cli full access" }),
+          },
+        ],
+      };
+    }
+    return { content: "wrote it" };
+  });
+  try {
+    const runCli = (args, fullAccess = "false") => new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [CLI, "run", "--cwd", cwd, ...args, "write outside"],
+        {
+          env: {
+            ...process.env,
+            POCKET_HARNESS_BASE_URL: model.baseUrl,
+            POCKET_HARNESS_API_KEY: "test-key",
+            POCKET_HARNESS_MODEL: "fake-model",
+            POCKET_HARNESS_DATA_DIR: dataDir,
+            POCKET_HARNESS_FULL_ACCESS: fullAccess,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
+      child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
+      child.once("error", reject);
+      child.once("close", (status) => resolve({ status, stdout, stderr }));
+    });
+    const result = await runCli(["--full-access"]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(outsideFile, "utf8"), "cli full access");
+    assert.match(result.stdout, /wrote it/);
+    const sessions = new SessionStore(dataDir, { snapshotFsync: false }).list();
+    assert.equal(sessions.length, 1);
+    const sessionId = sessions[0].id;
+    fs.unlinkSync(outsideFile);
+    const restricted = await runCli(["--resume", sessionId]);
+    assert.equal(restricted.status, 0, restricted.stderr);
+    assert.equal(fs.existsSync(outsideFile), false);
+    assert.equal(new SessionStore(dataDir, { snapshotFsync: false }).load(sessionId).fullAccess, false);
+    const configured = await runCli(["--resume", sessionId], "true");
+    assert.equal(configured.status, 0, configured.stderr);
+    assert.equal(fs.readFileSync(outsideFile, "utf8"), "cli full access");
+  } finally {
+    await model.close();
+    removeDir(cwd);
+    removeDir(outside);
+    removeDir(dataDir);
+  }
+});

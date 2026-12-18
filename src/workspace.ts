@@ -61,8 +61,13 @@ function pathIsWithinRoot(candidate: string, root: string): boolean {
 export class Workspace {
   readonly cwd: string;
   readonly roots: readonly string[];
+  allowOutsideRoots: boolean;
 
-  constructor(cwd: string, additionalDirectories: readonly string[] = []) {
+  constructor(
+    cwd: string,
+    additionalDirectories: readonly string[] = [],
+    options?: { allowOutsideRoots?: boolean },
+  ) {
     if (!path.isAbsolute(cwd)) {
       throw new WorkspaceError(`Working directory must be absolute: ${cwd}`);
     }
@@ -97,6 +102,7 @@ export class Workspace {
 
     this.cwd = resolvedCwd;
     this.roots = roots;
+    this.allowOutsideRoots = options?.allowOutsideRoots === true;
   }
 
   resolve(inputPath: string, mode: "read" | "write" = "read"): string {
@@ -115,7 +121,7 @@ export class Workspace {
     } catch (error) {
       throw new WorkspaceError(`Could not resolve ${inputPath}: ${errorText(error)}`);
     }
-    if (!this.contains(canonical)) {
+    if (!this.allowOutsideRoots && !this.contains(canonical)) {
       throw new WorkspaceError(
         `Path is outside the workspace roots (${mode}): ${inputPath}`,
       );

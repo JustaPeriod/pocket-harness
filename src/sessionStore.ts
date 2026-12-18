@@ -28,6 +28,7 @@ export interface StoredSession {
   clientSystemPrompt?: ClientSystemPrompt;
   model?: string;
   reasoningEffort?: string;
+  fullAccess?: boolean;
   historySummary?: string;
   contextUsedTokens?: number;
   providerPromptTokens?: number;
@@ -184,6 +185,7 @@ function parseStoredSession(value: unknown): StoredSession {
     ...(typeof record.reasoningEffort === "string"
       ? { reasoningEffort: record.reasoningEffort }
       : {}),
+    ...(typeof record.fullAccess === "boolean" ? { fullAccess: record.fullAccess } : {}),
     ...(typeof record.historySummary === "string" && record.historySummary.trim().length > 0
       ? { historySummary: record.historySummary }
       : {}),
@@ -262,6 +264,7 @@ function metaFromSession(session: StoredSession): Record<string, unknown> {
   if (session.clientSystemPrompt !== undefined) meta.clientSystemPrompt = session.clientSystemPrompt;
   if (session.model !== undefined) meta.model = session.model;
   if (session.reasoningEffort !== undefined) meta.reasoningEffort = session.reasoningEffort;
+  if (session.fullAccess !== undefined) meta.fullAccess = session.fullAccess;
   if (session.historySummary !== undefined) meta.historySummary = session.historySummary;
   if (session.contextUsedTokens !== undefined) meta.contextUsedTokens = session.contextUsedTokens;
   if (session.providerPromptTokens !== undefined) meta.providerPromptTokens = session.providerPromptTokens;

@@ -577,6 +577,7 @@ const ALL_CONFIG_KEYS = [
   "providerRouting",
   "dataDir",
   "trustedExtensionDirs",
+  "fullAccess",
   "debug",
 ] as const;
 
@@ -589,6 +590,7 @@ const BOOLEAN_KEYS = new Set<string>([
   "responseStore",
   "responsesPreviousResponseId",
   "replayReasoningItems",
+  "fullAccess",
   "debug",
 ]);
 
@@ -1269,6 +1271,7 @@ function validateAndSanitizePatch(
 
   checkString("dataDir");
   checkStringList("trustedExtensionDirs");
+  checkBoolean("fullAccess");
   checkBoolean("debug");
 
   return { sanitized, errors };
@@ -1465,6 +1468,7 @@ function buildTestConfig(draft: Record<string, unknown>): { config?: HarnessConf
         ? sanitized.webSearchUrl
         : "https://html.duckduckgo.com/html/?q={query}",
     dataDir: typeof sanitized.dataDir === "string" ? sanitized.dataDir : path.join(os.homedir(), APP_NAME),
+    fullAccess: typeof sanitized.fullAccess === "boolean" ? sanitized.fullAccess : false,
     debug: typeof sanitized.debug === "boolean" ? sanitized.debug : false,
   };
   return { config };
@@ -2463,6 +2467,7 @@ function renderHtml(token: string): string {
       fields: [
         { key: "dataDir", label: "Session Data Folder", type: "text", placeholder: "Default home folder", help: "Folder where saved conversations and transcripts are stored." },
         { key: "trustedExtensionDirs", label: "Trusted Extension Folders", type: "tag-list", placeholder: "Folder path (e.g. C:\\Users\\...\\repo)", addLabel: "Add folder", help: "Workspace folders whose plugins and hooks load automatically without asking." },
+        { key: "fullAccess", label: "Full Access", type: "boolean", defaultVal: false, help: "Auto-approve edits, shell, and plugin tools and allow file tools outside workspace roots. Untrusted workspace plugins and hooks still require approval." },
         { key: "debug", label: "Debug Logging", type: "boolean", defaultVal: false, help: "Print detailed diagnostic notes while running." },
       ],
     },

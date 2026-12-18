@@ -439,6 +439,17 @@ function configOptionsForSession(
       name: EFFORT_LABELS[effort],
     })),
   });
+  configOptions.push({
+    id: "access_mode",
+    name: "Access mode",
+    category: "mode",
+    type: "select",
+    currentValue: session.fullAccess === true ? "full_access" : "default",
+    options: [
+      { value: "default", name: "Workspace (ask permission)" },
+      { value: "full_access", name: "Full access" },
+    ],
+  });
   return configOptions;
 }
 
@@ -843,6 +854,14 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           );
         }
         session.reasoningEffort = effort;
+      } else if (configId === "access_mode") {
+        if (value !== "default" && value !== "full_access") {
+          throw acp.RequestError.invalidParams(
+            { configId, value, allowedValues: ["default", "full_access"] },
+            `Unsupported access mode: ${String(value)}`,
+          );
+        }
+        core.setSessionFullAccess(session, value === "full_access");
       } else {
         throw acp.RequestError.invalidParams(
           { configId },

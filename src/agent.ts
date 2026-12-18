@@ -147,6 +147,7 @@ export interface AgentSession {
   clientSystemPrompt?: ClientSystemPrompt;
   model: string;
   reasoningEffort: ReasoningEffort;
+  fullAccess?: boolean;
   contextWindow?: number;
   maxOutputTokens?: number;
   compactionOutputCap?: { model: string; tokens: number };
@@ -165,6 +166,7 @@ export interface AgentSession {
   todos?: PlanItem[];
   parentSessionId?: string;
   childSessionIds?: string[];
+  activeSubagents?: Set<AgentSession>;
   disabledTools?: string[];
   undoStack?: SessionCheckpoint[];
   redoStack?: SessionCheckpoint[];
@@ -252,6 +254,7 @@ function toStoredSession(session: AgentSession): StoredSession {
       : { clientSystemPrompt: session.clientSystemPrompt }),
     model: session.model,
     reasoningEffort: session.reasoningEffort,
+    ...(session.fullAccess === undefined ? {} : { fullAccess: session.fullAccess }),
     ...(session.historySummary === undefined
       ? {}
       : { historySummary: session.historySummary }),
@@ -369,9 +372,12 @@ export class HarnessCore {
     cwd: string,
     additionalDirectories: readonly string[] = [],
     clientSystemPrompt?: ClientSystemPrompt,
-    options?: { disabledTools?: readonly string[] },
+    options?: { disabledTools?: readonly string[]; fullAccess?: boolean },
   ): AgentSession {
-    const workspace = new Workspace(cwd, additionalDirectories);
+    const fullAccess = options?.fullAccess ?? (this.config.fullAccess === true);
+    const workspace = new Workspace(cwd, additionalDirectories, {
+      allowOutsideRoots: fullAccess,
+    });
     const now = new Date().toISOString();
     const disabledTools =
       options?.disabledTools !== undefined && options.disabledTools.length > 0
@@ -382,17 +388,17 @@ export class HarnessCore {
       cwd: workspace.cwd,
       additionalDirectories: [...workspace.roots.slice(1)],
       workspace,
-      systemPrompt: buildSystemPrompt(
-        workspace,
-        clientSystemPrompt,
-        disabledTools === undefined ? undefined : { disabledTools },
-      ),
+      systemPrompt: buildSystemPrompt(workspace, clientSystemPrompt, {
+        ...(disabledTools === undefined ? {} : { disabledTools }),
+        fullAccess,
+      }),
       createdAt: now,
       updatedAt: now,
       ...(clientSystemPrompt === undefined ? {} : { clientSystemPrompt }),
       ...(disabledTools === undefined ? {} : { disabledTools }),
       model: this.config.model,
       reasoningEffort: this.config.reasoningEffort ?? "off",
+      fullAccess,
       ...(this.config.contextWindow === undefined
         ? {}
         : { contextWindow: this.config.contextWindow }),
@@ -425,7 +431,10 @@ export class HarnessCore {
       additionalDirectories !== undefined
         ? additionalDirectories
         : stored.additionalDirectories;
-    const workspace = new Workspace(effectiveCwd, effectiveAdditional);
+    const fullAccess = stored.fullAccess ?? (this.config.fullAccess === true);
+    const workspace = new Workspace(effectiveCwd, effectiveAdditional, {
+      allowOutsideRoots: fullAccess,
+    });
     const effectiveSystemPrompt = clientSystemPrompt ?? stored.clientSystemPrompt;
     const storedArchived = stored.archivedMessages ?? [];
     const archivedMessages = compactArchivedImagePayloads(storedArchived).messages;
@@ -435,13 +444,14 @@ export class HarnessCore {
       cwd: workspace.cwd,
       additionalDirectories: [...workspace.roots.slice(1)],
       workspace,
-      systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt),
+      systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, { fullAccess }),
       ...(effectiveSystemPrompt === undefined
         ? { clientSystemPrompt: undefined }
         : { clientSystemPrompt: effectiveSystemPrompt }),
       model: stored.model ?? this.config.model,
       reasoningEffort:
         parseReasoningEffort(stored.reasoningEffort) ?? this.config.reasoningEffort ?? "off",
+      fullAccess,
       ...(this.config.contextWindow === undefined
         ? {}
         : { contextWindow: this.config.contextWindow }),
@@ -478,11 +488,13 @@ export class HarnessCore {
     clientSystemPrompt?: ClientSystemPrompt,
   ): AgentSession {
     const now = new Date().toISOString();
+    const fullAccess = source.fullAccess === true;
     const workspace = new Workspace(
       cwd ?? source.cwd,
       additionalDirectories !== undefined
         ? additionalDirectories
         : source.additionalDirectories,
+      { allowOutsideRoots: fullAccess },
     );
     const effectiveSystemPrompt = clientSystemPrompt ?? source.clientSystemPrompt;
     const forkedArchived = structuredClone(source.archivedMessages);
@@ -492,7 +504,7 @@ export class HarnessCore {
       cwd: workspace.cwd,
       additionalDirectories: [...workspace.roots.slice(1)],
       workspace,
-      systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt),
+      systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, { fullAccess }),
       ...(effectiveSystemPrompt === undefined
         ? {}
         : { clientSystemPrompt: effectiveSystemPrompt }),
@@ -501,6 +513,7 @@ export class HarnessCore {
       ...(source.title === undefined ? {} : { title: source.title }),
       model: source.model,
       reasoningEffort: source.reasoningEffort,
+      fullAccess,
       ...(source.contextWindow === undefined ? {} : { contextWindow: source.contextWindow }),
       ...(source.maxOutputTokens === undefined
         ? {}
@@ -573,6 +586,21 @@ export class HarnessCore {
     session.providerResponseState = undefined;
     session.responsesChainingDisabled = false;
     this.resetPrecompute(session, true);
+  }
+
+  setSessionFullAccess(session: AgentSession, fullAccess: boolean): void {
+    if (session.fullAccess === fullAccess && session.workspace.allowOutsideRoots === fullAccess) {
+      return;
+    }
+    session.fullAccess = fullAccess;
+    session.workspace.allowOutsideRoots = fullAccess;
+    session.systemPrompt = buildSystemPrompt(session.workspace, session.clientSystemPrompt, {
+      ...(session.disabledTools === undefined ? {} : { disabledTools: session.disabledTools }),
+      fullAccess,
+    });
+    for (const child of session.activeSubagents ?? []) {
+      this.setSessionFullAccess(child, fullAccess);
+    }
   }
 
   async prompt(
@@ -2213,6 +2241,7 @@ export class HarnessCore {
   }
 
   private async runMcpToolCall(
+    session: AgentSession,
     call: LlmToolCall,
     args: Record<string, unknown>,
     binding: McpToolBinding,
@@ -2228,25 +2257,32 @@ export class HarnessCore {
       kind: binding.kind,
       rawInput: args,
     });
-    if (binding.requiresPermission === true) {
+    const permissionRequest: PermissionRequest = {
+      toolCallId: call.id,
+      name: binding.mcpName,
+      title: binding.title,
+      kind: binding.kind,
+      rawInput: args,
+    };
+    let explicitlyApproved = false;
+    if (binding.requiresPermission === true && session.fullAccess !== true) {
       const denied = await this.requestToolPermission(
-        {
-          toolCallId: call.id,
-          name: binding.mcpName,
-          title: binding.title,
-          kind: binding.kind,
-          rawInput: args,
-        },
+        permissionRequest,
         host,
         signal,
       );
       if (denied !== undefined) return denied;
+      explicitlyApproved = true;
     }
     await host.emit({
       type: "tool_call_update",
       toolCallId: call.id,
       status: "in_progress",
     });
+    if (binding.requiresPermission === true && !explicitlyApproved && session.fullAccess !== true) {
+      const denied = await this.requestToolPermission(permissionRequest, host, signal);
+      if (denied !== undefined) return denied;
+    }
     try {
       throwIfAborted(signal);
       const elicit =
@@ -2347,9 +2383,13 @@ export class HarnessCore {
         session.cwd,
         session.additionalDirectories,
         session.clientSystemPrompt,
-        { disabledTools: childDisabledTools },
+        {
+          disabledTools: childDisabledTools,
+          fullAccess: session.fullAccess === true,
+        },
       );
       activeChild = child;
+      (session.activeSubagents ??= new Set()).add(child);
       child.model = session.model;
       child.reasoningEffort = session.reasoningEffort;
       if (session.contextWindow !== undefined) child.contextWindow = session.contextWindow;
@@ -2412,7 +2452,10 @@ export class HarnessCore {
       });
       return output;
     } finally {
-      if (activeChild !== undefined) this.cancelBackgroundWork(activeChild);
+      if (activeChild !== undefined) {
+        session.activeSubagents?.delete(activeChild);
+        this.cancelBackgroundWork(activeChild);
+      }
     }
   }
 
@@ -2586,7 +2629,7 @@ export class HarnessCore {
     }
 
     if (mcpBinding !== undefined) {
-      let output = await this.runMcpToolCall(call, args, mcpBinding, host, signal, pendingImages);
+      let output = await this.runMcpToolCall(session, call, args, mcpBinding, host, signal, pendingImages);
       const afterHook = await this.runHooks(
         session,
         "afterTool",
@@ -2645,20 +2688,23 @@ export class HarnessCore {
       return await this.runSubagentToolCall(session, call, args, host, signal);
     }
 
-    if (descriptor.requiresPermission) {
+    const permissionRequest: PermissionRequest = {
+      toolCallId: call.id,
+      name: descriptor.name,
+      title: descriptor.title,
+      kind: descriptor.kind,
+      rawInput: descriptor.rawInput,
+      ...(locations === undefined ? {} : { locations }),
+    };
+    let explicitlyApproved = false;
+    if (descriptor.requiresPermission && session.fullAccess !== true) {
       const denied = await this.requestToolPermission(
-        {
-          toolCallId: call.id,
-          name: descriptor.name,
-          title: descriptor.title,
-          kind: descriptor.kind,
-          rawInput: descriptor.rawInput,
-          ...(locations === undefined ? {} : { locations }),
-        },
+        permissionRequest,
         host,
         signal,
       );
       if (denied !== undefined) return denied;
+      explicitlyApproved = true;
     }
 
     await host.emit({
@@ -2666,6 +2712,10 @@ export class HarnessCore {
       toolCallId: call.id,
       status: "in_progress",
     });
+    if (descriptor.requiresPermission && !explicitlyApproved && session.fullAccess !== true) {
+      const denied = await this.requestToolPermission(permissionRequest, host, signal);
+      if (denied !== undefined) return denied;
+    }
 
     let pendingOutput: Promise<void> = Promise.resolve();
     try {

@@ -27,6 +27,7 @@ interface CliOptions {
   cwd: string;
   cwdExplicit: boolean;
   autoApprove: boolean;
+  fullAccess: boolean;
   prompt?: string;
   images: string[];
   resume?: string;
@@ -47,16 +48,17 @@ const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const USAGE = `${APP_TITLE} ${VERSION}
 
 Usage:
-  pocket-harness acp
+  pocket-harness acp [--full-access]
       Run the ACP stdio server. Point T3 Code's Local ACP command at:
       node <this folder>/dist/cli.js acp
 
-  pocket-harness run [--cwd DIR] [--yes] [--resume ID] [--image FILE]... <prompt...>
+  pocket-harness run [--cwd DIR] [--yes] [--full-access] [--resume ID] [--image FILE]... <prompt...>
       Run one prompt and exit. --yes approves edits and shell commands.
+      --full-access also allows file tools outside workspace roots.
       --resume continues a saved session. --image attaches local image files.
       Options come before the prompt; use -- if the prompt starts with a dash.
 
-  pocket-harness [--cwd DIR] [--yes] [--resume ID] [--image FILE]...
+  pocket-harness [--cwd DIR] [--yes] [--full-access] [--resume ID] [--image FILE]...
       Start a small interactive terminal session.
 
   pocket-harness sessions
@@ -81,6 +83,7 @@ function parseArgs(argv: string[]): CliOptions {
   let cwd = process.cwd();
   let cwdExplicit = false;
   let autoApprove = false;
+  let fullAccess = false;
   let command: CliOptions["command"] | undefined;
   let resume: string | undefined;
   let noOpen = false;
@@ -108,7 +111,7 @@ function parseArgs(argv: string[]): CliOptions {
         arg === "-h" ||
         (bareMetaCommand && arg === "help"))
     ) {
-      return { command: "help", cwd, cwdExplicit, autoApprove, images, ...(resume ? { resume } : {}) };
+      return { command: "help", cwd, cwdExplicit, autoApprove, fullAccess, images, ...(resume ? { resume } : {}) };
     }
     if (
       !promptStarted &&
@@ -116,10 +119,14 @@ function parseArgs(argv: string[]): CliOptions {
         arg === "-v" ||
         (bareMetaCommand && arg === "version"))
     ) {
-      return { command: "version", cwd, cwdExplicit, autoApprove, images, ...(resume ? { resume } : {}) };
+      return { command: "version", cwd, cwdExplicit, autoApprove, fullAccess, images, ...(resume ? { resume } : {}) };
     }
     if (arg === "--yes" || arg === "-y" || arg === "--auto-approve") {
       autoApprove = true;
+      continue;
+    }
+    if (arg === "--full-access") {
+      fullAccess = true;
       continue;
     }
     if (arg === "--resume" || arg === "-r") {
@@ -216,6 +223,7 @@ function parseArgs(argv: string[]): CliOptions {
     cwd,
     cwdExplicit,
     autoApprove,
+    fullAccess,
     images,
     ...(resume === undefined ? {} : { resume }),
     ...(noOpen ? { noOpen: true } : {}),
@@ -330,9 +338,12 @@ function loadSessionForCli(
   sessionId: string,
   cwd: string,
   cwdExplicit: boolean,
+  fullAccess = false,
 ): AgentSession {
   try {
-    return core.loadSession(sessionId, cwdExplicit ? cwd : undefined);
+    const session = core.loadSession(sessionId, cwdExplicit ? cwd : undefined);
+    core.setSessionFullAccess(session, fullAccess);
+    return session;
   } catch (error) {
     throw new HarnessError(
       `Could not resume session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
@@ -354,7 +365,7 @@ async function runOneShot(
   const session =
     options.resume === undefined
       ? core.newSession(options.cwd)
-      : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit);
+      : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit, loaded.config.fullAccess === true);
   await applyCatalogMetadata(core, session);
   const host = new CliHost(session.model, options.autoApprove, {
     ...(process.stdin.isTTY === undefined ? {} : { isTTY: process.stdin.isTTY }),
@@ -396,7 +407,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
   let session: AgentSession =
     options.resume === undefined
       ? core.newSession(options.cwd)
-      : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit);
+      : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit, loaded.config.fullAccess === true);
   await applyCatalogMetadata(core, session);
   let pendingImages: Array<{ name: string; image: WireImage }> = options.images.map((imagePath) =>
     readImageAttachment(imagePath),
@@ -543,7 +554,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
           continue;
         }
         try {
-          const resumed = core.loadSession(sessionId);
+          const resumed = loadSessionForCli(core, sessionId, options.cwd, false, loaded.config.fullAccess === true);
           core.cancelBackgroundWork(session);
           await applyCatalogMetadata(core, resumed);
           session = resumed;
@@ -631,6 +642,7 @@ async function main(): Promise<void> {
     const release = await registerRunningAgent("acp", options.cwd);
     try {
       const loaded = loadConfig();
+      if (options.fullAccess) loaded.config.fullAccess = true;
       await runAcpServer(loaded.config);
     } finally {
       release();
@@ -641,6 +653,7 @@ async function main(): Promise<void> {
     const release = await registerRunningAgent("run", options.cwd);
     try {
       const loaded = loadConfig();
+      if (options.fullAccess) loaded.config.fullAccess = true;
       await runOneShot(loaded, options);
     } finally {
       release();
@@ -650,6 +663,7 @@ async function main(): Promise<void> {
   const release = await registerRunningAgent("interactive", options.cwd);
   try {
     const loaded = loadConfig();
+    if (options.fullAccess) loaded.config.fullAccess = true;
     await runInteractive(loaded, options);
   } finally {
     release();
