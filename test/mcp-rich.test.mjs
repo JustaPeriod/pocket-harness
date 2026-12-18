@@ -182,6 +182,11 @@ async function startDualTransportMcpServer() {
     sseStream: null,
     legacyEndpointRequests: [],
     rootResponse: null,
+    callbackStream: null,
+    stalledStream: null,
+    cancelled: false,
+    cancellations: [],
+    toolCalls: 0,
   };
   const server = http.createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
@@ -217,11 +222,24 @@ async function startDualTransportMcpServer() {
       }
       if (message?.method === undefined) {
         if (message?.id === "srv-http-1") state.rootResponse = message.result ?? null;
+        if (message?.id === "srv-http-tool" && state.callbackStream !== null) {
+          state.rootResponse = message.result ?? null;
+          state.callbackStream.response.end(ssePayload({ jsonrpc: "2.0", id: state.callbackStream.id, result: { content: [{ type: "text", text: "callback completed" }] } }));
+          state.callbackStream = null;
+        }
         response.writeHead(202, { "Content-Type": "text/plain" });
         response.end("Accepted");
         return;
       }
       if (message.method === "notifications/initialized") {
+        response.writeHead(202, { "Content-Type": "text/plain" });
+        response.end("Accepted");
+        return;
+      }
+      if (message.method === "notifications/cancelled") {
+        state.cancelled = true;
+        state.cancellations.push(message.params.requestId);
+        if (message.params.requestId === state.stalledStream?.id) state.stalledStream.response.end();
         response.writeHead(202, { "Content-Type": "text/plain" });
         response.end("Accepted");
         return;
@@ -269,7 +287,18 @@ async function startDualTransportMcpServer() {
         return;
       }
       if (message.method === "tools/call") {
+        state.toolCalls++;
         const args = message.params?.arguments ?? {};
+        if (args.callback === true) {
+          state.callbackStream = { response, id: message.id };
+          response.writeHead(200, { "Content-Type": "text/event-stream" });
+          response.write(ssePayload({ jsonrpc: "2.0", id: "srv-http-tool", method: "roots/list", params: {} }));
+          return;
+        }
+        if (args.waitForCancel === true) {
+          state.stalledStream = { response, id: message.id };
+          return;
+        }
         const payload = {
           jsonrpc: "2.0",
           id: message.id,
@@ -391,10 +420,27 @@ test("MCP manager connects directly to HTTP and legacy SSE servers", async () =>
     assert.equal(httpJson.text, "http:json");
     const httpSse = await httpTool.call({ text: "event", sse: true }, signal);
     assert.equal(httpSse.text, "http:event");
+    const callback = await httpTool.call({ text: "callback", callback: true }, AbortSignal.timeout(3000));
+    assert.equal(callback.text, "callback completed");
+    assert.deepEqual(server.state.rootResponse.roots, roots);
+    const controller = new AbortController();
+    const stalled = httpTool.call({ text: "cancel", waitForCancel: true }, controller.signal);
+    assert.equal(await waitFor(() => server.state.stalledStream !== null), true);
+    const callsBeforeQueued = server.state.toolCalls;
+    const queuedController = new AbortController();
+    const queued = httpTool.call({ text: "must not run" }, queuedController.signal);
+    queuedController.abort();
+    await assert.rejects(queued, (error) => error.name === "AbortError");
+    controller.abort();
+    await assert.rejects(stalled, (error) => error.name === "AbortError");
+    assert.equal(await waitFor(() => server.state.cancellations.length === 2), true);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(server.state.toolCalls, callsBeforeQueued);
     assert.ok(server.state.authorizationHeaders.every((value) => value === "yes"));
     assert.ok(server.state.sessionHeaders.some((value) => value === ""));
 
     assert.equal(await waitFor(() => server.state.getStream !== null), true);
+    server.state.rootResponse = null;
     server.sendHttpRootsRequest();
     assert.equal(await waitFor(() => server.state.rootResponse !== null), true);
     assert.deepEqual(server.state.rootResponse.roots, roots);

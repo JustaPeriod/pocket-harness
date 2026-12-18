@@ -1,6 +1,7 @@
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 import { abortError } from "./abort.js";
 import { TOOL_DEFINITIONS, truncateMiddle } from "./tools.js";
@@ -54,6 +55,7 @@ export type McpServerSpec = McpStdioServerSpec | McpHttpServerSpec | McpSseServe
 
 export interface McpConnectionOptions {
   elicitation?: boolean;
+  elicitationUrl?: boolean;
   roots?: readonly McpRoot[];
   sampling?: (request: unknown, signal: AbortSignal) => Promise<unknown>;
 }
@@ -342,8 +344,11 @@ abstract class McpConnectionBase {
     const capabilities: Record<string, unknown> = {
       roots: { listChanged: true },
     };
-    if (options.elicitation === true) {
-      capabilities.elicitation = { form: {} };
+    if (options.elicitation === true || options.elicitationUrl === true) {
+      capabilities.elicitation = {
+        ...(options.elicitation === true ? { form: {} } : {}),
+        ...(options.elicitationUrl === true ? { url: {} } : {}),
+      };
     }
     if (options.sampling !== undefined) {
       capabilities.sampling = {};
@@ -371,6 +376,10 @@ abstract class McpConnectionBase {
     if (pending === undefined) return;
     this.pending.delete(id);
     pending.reject(reason);
+  }
+
+  protected hasPendingRequest(id: number): boolean {
+    return this.pending.has(id);
   }
 
   protected handleMessage(message: unknown): void {
@@ -723,8 +732,18 @@ class McpStdioConnection extends McpConnectionBase {
   ) {
     super(spec.name, log, options);
     this.child = spawnMcpProcess(spec, cwd);
-    this.child.stdout.on("data", (chunk: Buffer | string) => {
-      this.buffer += chunk.toString();
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
+    const consumeStdout = (text: string): void => {
+      this.buffer += text;
+      if (this.buffer.length > MAX_SSE_BUFFER_CHARS) {
+        this.log?.(
+          `MCP server "${this.name}" stdout buffer exceeded the maximum message size.`,
+        );
+        this.buffer = "";
+        this.close();
+        return;
+      }
       let newlineAt = this.buffer.indexOf("\n");
       while (newlineAt >= 0) {
         const line = this.buffer.slice(0, newlineAt);
@@ -745,9 +764,13 @@ class McpStdioConnection extends McpConnectionBase {
         this.handleMessage(message);
         newlineAt = this.buffer.indexOf("\n");
       }
+    };
+    this.child.stdout.on("data", (chunk: Buffer | string) => {
+      consumeStdout(typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk));
     });
     this.child.stderr.on("data", (chunk: Buffer | string) => {
-      this.stderrTail = `${this.stderrTail}${chunk.toString()}`.slice(-4000);
+      const text = typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
+      this.stderrTail = `${this.stderrTail}${text}`.slice(-4000);
     });
     this.child.stdin.on("error", () => {
       // The close or error handler reports the failure through pending requests.
@@ -762,6 +785,12 @@ class McpStdioConnection extends McpConnectionBase {
       this.markClosed(new Error(`MCP server "${this.name}" failed to start: ${errorMessage(error)}`));
     });
     this.child.on("close", (code, signal) => {
+      const stdoutTail = stdoutDecoder.end();
+      if (stdoutTail.length > 0) consumeStdout(stdoutTail);
+      const stderrTail = stderrDecoder.end();
+      if (stderrTail.length > 0) {
+        this.stderrTail = `${this.stderrTail}${stderrTail}`.slice(-4000);
+      }
       if (this.stderrTail.trim().length > 0) {
         this.log?.(`MCP server "${this.name}" stderr: ${truncateMiddle(this.stderrTail.trim(), 1200)}`);
       }
@@ -804,6 +833,7 @@ class McpHttpConnection extends McpConnectionBase {
   private readonly url: string;
   private readonly configuredHeaders: Record<string, string>;
   private sessionId: string | undefined;
+  private sendQueue: Promise<void> = Promise.resolve();
 
   constructor(
     spec: McpHttpServerSpec,
@@ -844,15 +874,36 @@ class McpHttpConnection extends McpConnectionBase {
   protected sendJson(message: unknown): void {
     if (this.exited) throw new Error(`MCP server "${this.name}" is closed.`);
     const requestId = requestMessageId(message);
-    void this.postMessage(message).catch((error: unknown) => {
-      if (this.closeController.signal.aborted) return;
-      const reason = error instanceof Error ? error : new Error(String(error));
-      this.log?.(`MCP server "${this.name}" HTTP write failed: ${errorMessage(reason)}`);
-      if (requestId !== undefined) this.rejectPending(requestId, reason);
+    const send = async (): Promise<void> => {
+      if (this.exited || (requestId !== undefined && !this.hasPendingRequest(requestId))) return;
+      try {
+        await this.postMessage(message, requestId);
+      } catch (error: unknown) {
+        this.handlePostFailure(error, requestId);
+      }
+    };
+    // Replies and cancellations must not wait behind the request they unblock.
+    const urgent = isRecord(message) &&
+      (message.method === "notifications/cancelled" ||
+        (message.method === undefined && message.id !== undefined));
+    if (urgent) {
+      void send();
+      return;
+    }
+    const task = this.sendQueue.then(send);
+    this.sendQueue = task.catch(() => {
+      // Keep outbound request headers ordered even if a queued message fails.
     });
   }
 
-  private async postMessage(message: unknown): Promise<void> {
+  private handlePostFailure(error: unknown, requestId: number | undefined): void {
+    if (this.closeController.signal.aborted) return;
+    const reason = error instanceof Error ? error : new Error(String(error));
+    this.log?.(`MCP server "${this.name}" HTTP write failed: ${errorMessage(reason)}`);
+    if (requestId !== undefined) this.rejectPending(requestId, reason);
+  }
+
+  private async postMessage(message: unknown, requestId: number | undefined): Promise<void> {
     const response = await fetch(this.url, {
       method: "POST",
       headers: this.buildHeaders("application/json, text/event-stream", true),
@@ -869,6 +920,14 @@ class McpHttpConnection extends McpConnectionBase {
     if (sessionHeader !== null && sessionHeader.length > 0) {
       this.sessionId = sessionHeader;
     }
+    // A server can keep an SSE response open while awaiting a client callback.
+    // Consume it independently so later POSTs can be sent as soon as headers arrive.
+    void this.consumePostResponse(response).catch((error: unknown) => {
+      this.handlePostFailure(error, requestId);
+    });
+  }
+
+  private async consumePostResponse(response: Response): Promise<void> {
     const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
     if (contentType.includes("text/event-stream")) {
       await readSseEvents(response, (_event, data) => {
@@ -887,10 +946,15 @@ class McpHttpConnection extends McpConnectionBase {
   }
 
   protected override afterInitialized(): void {
-    void this.openGetStream().catch((error: unknown) => {
-      if (this.closeController.signal.aborted) return;
-      this.log?.(`MCP server "${this.name}" GET stream failed: ${errorMessage(error)}`);
-    });
+    void this.sendQueue
+      .then(async () => {
+        if (this.exited) return;
+        await this.openGetStream();
+      })
+      .catch((error: unknown) => {
+        if (this.closeController.signal.aborted) return;
+        this.log?.(`MCP server "${this.name}" GET stream failed: ${errorMessage(error)}`);
+      });
   }
 
   private async openGetStream(): Promise<void> {
