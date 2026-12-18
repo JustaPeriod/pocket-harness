@@ -68,6 +68,12 @@ export interface LoadedPlugins {
   hooks: HookDefinition[];
 }
 
+export interface ExtensionSources {
+  hookFiles: string[];
+  pluginFiles: string[];
+  rootsWithExtensions: string[];
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -325,29 +331,115 @@ function parseHooksDocument(raw: unknown): HookDefinition[] {
   return entries;
 }
 
-export function loadHookDefinitions(roots: readonly string[]): HookDefinition[] {
-  const hooks: HookDefinition[] = [];
+function findHookFilesForRoot(root: string): string[] {
   const files: string[] = [];
-  for (const root of roots) {
-    for (const extensionRoot of EXTENSION_ROOTS) {
-      const base = path.join(root, extensionRoot);
-      const direct = path.join(base, "hooks.json");
-      if (fs.existsSync(direct)) files.push(direct);
-      const hooksDir = path.join(base, "hooks");
-      let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(hooksDir, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      entries.sort((left, right) => left.name.localeCompare(right.name));
-      for (const entry of entries) {
-        if (entry.isFile() && entry.name.toLowerCase().endsWith(".json")) {
-          files.push(path.join(hooksDir, entry.name));
-        }
+  for (const extensionRoot of EXTENSION_ROOTS) {
+    const base = path.join(root, extensionRoot);
+    const direct = path.join(base, "hooks.json");
+    if (fs.existsSync(direct)) files.push(direct);
+    const hooksDir = path.join(base, "hooks");
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(hooksDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.toLowerCase().endsWith(".json")) {
+        files.push(path.join(hooksDir, entry.name));
       }
     }
   }
+  return files;
+}
+
+function findPluginFilesForRoot(root: string): string[] {
+  const files: string[] = [];
+  for (const extensionRoot of EXTENSION_ROOTS) {
+    const pluginsDir = path.join(root, extensionRoot, "plugins");
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(pluginsDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      if (entry.isFile() && /\.(?:mjs|js|cjs)$/iu.test(entry.name)) {
+        files.push(path.join(pluginsDir, entry.name));
+      }
+    }
+  }
+  return files;
+}
+
+function canonicalizeTrustPath(input: string): string {
+  const resolved = path.resolve(input);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isPathWithinTrustedDir(candidate: string, trustedDir: string): boolean {
+  const normalizedCandidate =
+    process.platform === "win32" ? candidate.toLowerCase() : candidate;
+  const normalizedTrusted =
+    process.platform === "win32" ? trustedDir.toLowerCase() : trustedDir;
+  const relative = path.relative(normalizedTrusted, normalizedCandidate);
+  return (
+    relative === "" ||
+    (relative !== ".." &&
+      !relative.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relative))
+  );
+}
+
+export function discoverExtensionSources(roots: readonly string[]): ExtensionSources {
+  const hookFiles: string[] = [];
+  const pluginFiles: string[] = [];
+  const rootsWithExtensions: string[] = [];
+  for (const root of roots) {
+    const rootHookFiles = findHookFilesForRoot(root).filter((file) => {
+      const text = readTextFile(file);
+      if (text === undefined) return false;
+      try {
+        return parseHooksDocument(JSON.parse(text)).length > 0;
+      } catch {
+        return false;
+      }
+    });
+    const rootPluginFiles = findPluginFilesForRoot(root);
+    if (rootHookFiles.length > 0 || rootPluginFiles.length > 0) {
+      rootsWithExtensions.push(root);
+    }
+    hookFiles.push(...rootHookFiles);
+    pluginFiles.push(...rootPluginFiles);
+  }
+  return { hookFiles, pluginFiles, rootsWithExtensions };
+}
+
+export function isWorkspaceTrustedForExtensions(
+  roots: readonly string[],
+  trustedDirs: readonly string[] | undefined,
+): boolean {
+  if (roots.length === 0) return true;
+  if (trustedDirs === undefined || trustedDirs.length === 0) return false;
+  const canonicalTrusted = trustedDirs
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
+    .map((entry) => canonicalizeTrustPath(entry));
+  if (canonicalTrusted.length === 0) return false;
+  return roots.every((root) => {
+    const canonicalRoot = canonicalizeTrustPath(root);
+    return canonicalTrusted.some((trusted) => isPathWithinTrustedDir(canonicalRoot, trusted));
+  });
+}
+
+export function loadHookDefinitionsFromFiles(files: readonly string[]): HookDefinition[] {
+  const hooks: HookDefinition[] = [];
   for (const file of files) {
     const text = readTextFile(file);
     if (text === undefined) continue;
@@ -359,6 +451,14 @@ export function loadHookDefinitions(roots: readonly string[]): HookDefinition[] 
     }
   }
   return hooks;
+}
+
+export function loadHookDefinitions(roots: readonly string[]): HookDefinition[] {
+  const files: string[] = [];
+  for (const root of roots) {
+    files.push(...findHookFilesForRoot(root));
+  }
+  return loadHookDefinitionsFromFiles(files);
 }
 
 function normalizePluginTool(name: string, raw: unknown): PluginTool | undefined {
@@ -428,52 +528,46 @@ function normalizePluginHooks(pluginName: string, raw: unknown): HookDefinition[
   return hooks;
 }
 
-export async function loadPlugins(roots: readonly string[]): Promise<LoadedPlugins> {
+export async function loadPluginsFromFiles(files: readonly string[]): Promise<LoadedPlugins> {
   const names: string[] = [];
   const tools: PluginTool[] = [];
   const hooks: HookDefinition[] = [];
   const seenTools = new Set<string>();
-  for (const root of roots) {
-    for (const extensionRoot of EXTENSION_ROOTS) {
-      const pluginsDir = path.join(root, extensionRoot, "plugins");
-      let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(pluginsDir, { withFileTypes: true });
-      } catch {
-        continue;
+  for (const filePath of files) {
+    try {
+      const moduleUrl = `${pathToFileURL(filePath).href}?mtime=${fs.statSync(filePath).mtimeMs}`;
+      const imported: unknown = await import(moduleUrl);
+      const rawModule = isRecord(imported) && "default" in imported ? imported.default : imported;
+      if (!isRecord(rawModule)) continue;
+      const pluginName =
+        typeof rawModule.name === "string" && rawModule.name.trim().length > 0
+          ? rawModule.name.trim()
+          : path.basename(filePath, path.extname(filePath));
+      names.push(pluginName);
+      const rawTools = Array.isArray(rawModule.tools) ? rawModule.tools : [];
+      for (const rawTool of rawTools) {
+        if (!isRecord(rawTool)) continue;
+        const toolName = typeof rawTool.name === "string" ? rawTool.name.trim() : "";
+        if (toolName.length === 0 || seenTools.has(toolName)) continue;
+        const normalized = normalizePluginTool(toolName, rawTool);
+        if (normalized === undefined) continue;
+        seenTools.add(normalized.name);
+        tools.push(normalized);
       }
-      entries.sort((left, right) => left.name.localeCompare(right.name));
-      for (const entry of entries) {
-        if (!entry.isFile() || !/\.(?:mjs|js|cjs)$/iu.test(entry.name)) continue;
-        const filePath = path.join(pluginsDir, entry.name);
-        try {
-          const moduleUrl = `${pathToFileURL(filePath).href}?mtime=${fs.statSync(filePath).mtimeMs}`;
-          const imported: unknown = await import(moduleUrl);
-          const rawModule = isRecord(imported) && "default" in imported ? imported.default : imported;
-          if (!isRecord(rawModule)) continue;
-          const pluginName =
-            typeof rawModule.name === "string" && rawModule.name.trim().length > 0
-              ? rawModule.name.trim()
-              : path.basename(filePath, path.extname(filePath));
-          names.push(pluginName);
-          const rawTools = Array.isArray(rawModule.tools) ? rawModule.tools : [];
-          for (const rawTool of rawTools) {
-            if (!isRecord(rawTool)) continue;
-            const toolName = typeof rawTool.name === "string" ? rawTool.name.trim() : "";
-            if (toolName.length === 0 || seenTools.has(toolName)) continue;
-            const normalized = normalizePluginTool(toolName, rawTool);
-            if (normalized === undefined) continue;
-            seenTools.add(normalized.name);
-            tools.push(normalized);
-          }
-          hooks.push(...normalizePluginHooks(pluginName, rawModule.hooks));
-        } catch {
-          // Invalid or throwing plugin files are skipped.
-        }
-      }
+      hooks.push(...normalizePluginHooks(pluginName, rawModule.hooks));
+    } catch {
+      // Invalid or throwing plugin files are skipped.
     }
   }
   return { names, tools, hooks };
+}
+
+export async function loadPlugins(roots: readonly string[]): Promise<LoadedPlugins> {
+  const files: string[] = [];
+  for (const root of roots) {
+    files.push(...findPluginFilesForRoot(root));
+  }
+  return await loadPluginsFromFiles(files);
 }
 
 export function hookMatchesTool(hook: HookDefinition, toolName: string): boolean {

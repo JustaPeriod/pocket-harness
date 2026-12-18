@@ -435,17 +435,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "subagent",
       description:
-        "Delegate an isolated task to a child agent session and receive its final answer. Child agents cannot nest further.",
+        "Delegate an isolated task to a child subagent session and receive its final answer. Multiple subagents can be invoked in parallel. Child sessions inherit workspace and external tools and cannot nest further.",
       parameters: {
         type: "object",
         properties: {
           description: { type: "string", description: "Short task description." },
           prompt: { type: "string", description: "Complete self-contained task prompt." },
-          agent: {
-            type: "string",
-            enum: ["general", "explore"],
-            description: "Child agent type. explore is read-only. Defaults to general.",
-          },
         },
         required: ["description", "prompt"],
         additionalProperties: false,
@@ -970,15 +965,11 @@ export function describeToolCall(
       const prompt = requiredString(args, "prompt").trim();
       if (description.length === 0) throw new ToolInputError('Argument "description" cannot be empty.');
       if (prompt.length === 0) throw new ToolInputError('Argument "prompt" cannot be empty.');
-      const agent = stringArg(args, "agent", { optional: true }) ?? "general";
-      if (agent !== "general" && agent !== "explore") {
-        throw new ToolInputError('Argument "agent" must be "general" or "explore".');
-      }
       return {
         name,
         title: `Subagent: ${quotedPreview(description, 80)}`,
         kind: "other",
-        rawInput: { description, prompt, agent },
+        rawInput: { description, prompt },
         requiresPermission: false,
       };
     }

@@ -39,12 +39,15 @@ import {
 } from "./context.js";
 import {
   discoverCommands,
+  discoverExtensionSources,
   expandCustomCommand,
   hookMatchesTool,
-  loadHookDefinitions,
-  loadPlugins,
+  isWorkspaceTrustedForExtensions,
+  loadHookDefinitionsFromFiles,
+  loadPluginsFromFiles,
   type HookDefinition,
   type HookResult,
+  type PluginTool,
 } from "./extensibility.js";
 import {
   extractMaxOutputLimit,
@@ -165,30 +168,53 @@ export interface AgentSession {
   undoStack?: SessionCheckpoint[];
   redoStack?: SessionCheckpoint[];
   hooks?: HookDefinition[];
+  loadedPluginTools?: PluginTool[];
   pluginTools?: McpToolBinding[];
   extensionsLoaded?: boolean;
+  sessionStartRan?: boolean;
   providerResponseState?: { responseId: string; nextInputIndex: number };
   responsesChainingDisabled?: boolean;
   lastCacheUsage?: CacheUsage;
   deleted?: boolean;
 }
 
-const EXPLORE_DISABLED_TOOLS = [
-  "subagent",
-  "write_file",
-  "edit_file",
-  "edit_batch",
-  "apply_patch",
-  "shell",
-];
+const PARALLEL_READ_BUILTIN_TOOLS = new Set([
+  "read_file",
+  "list_dir",
+  "glob",
+  "search_files",
+  "web_fetch",
+  "web_search",
+  "job_list",
+  "job_output",
+  "skill",
+]);
+const MAX_PARALLEL_TOOL_CALLS = 8;
 
-function isReadOnlySession(session: AgentSession): boolean {
-  const disabled = session.disabledTools ?? [];
-  return disabled.includes("write_file") || disabled.includes("edit_batch");
+type ToolBatchKind = "read" | "subagent" | "sequential";
+
+function hasMatchingToolHooks(session: AgentSession, toolName: string): boolean {
+  return (session.hooks ?? []).some(
+    (hook) =>
+      (hook.event === "beforeTool" || hook.event === "afterTool") &&
+      hookMatchesTool(hook, toolName),
+  );
 }
 
-function isReadOnlyBinding(binding: McpToolBinding): boolean {
-  return binding.kind === "read" || binding.kind === "search";
+function toolBatchKind(session: AgentSession, call: LlmToolCall): ToolBatchKind {
+  if (hasMatchingToolHooks(session, call.name)) {
+    return "sequential";
+  }
+  if (call.name === "subagent") {
+    return "subagent";
+  }
+  const binding = [...session.mcpTools, ...(session.pluginTools ?? [])].find(
+    (entry) => entry.modelName === call.name,
+  );
+  if (binding !== undefined) {
+    return binding.readOnly === true && binding.requiresPermission !== true ? "read" : "sequential";
+  }
+  return PARALLEL_READ_BUILTIN_TOOLS.has(call.name) ? "read" : "sequential";
 }
 
 function newId(prefix: string): string {
@@ -594,7 +620,12 @@ export class HarnessCore {
       );
     }
 
-    await this.ensureExtensionsLoaded(session, host, signal);
+    try {
+      await this.ensureExtensionsLoaded(session, host, signal);
+    } catch (error) {
+      if (signal.aborted || isAbortError(error)) return "cancelled";
+      throw error;
+    }
     const customCommandMatch = /^\/([A-Za-z0-9_-]+)(?:\s+([\s\S]*))?$/u.exec(userText.trim());
     if (customCommandMatch !== null) {
       const commandName = customCommandMatch[1]!.toLowerCase();
@@ -606,12 +637,18 @@ export class HarnessCore {
       }
     }
 
-    const promptHook = await this.runHooks(
-      session,
-      "userPromptSubmit",
-      { prompt: userText },
-      signal,
-    );
+    let promptHook: HookOutcome;
+    try {
+      promptHook = await this.runHooks(
+        session,
+        "userPromptSubmit",
+        { prompt: userText },
+        signal,
+      );
+    } catch (error) {
+      if (signal.aborted || isAbortError(error)) return "cancelled";
+      throw error;
+    }
     if (promptHook.denied) {
       const notice = `Prompt blocked by hook: ${promptHook.reason ?? "no reason given"}`;
       await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
@@ -834,52 +871,133 @@ export class HarnessCore {
         const toolCalls = result.toolCalls;
         let cancelledDuringTools = false;
         const returnedImages: Array<{ toolName: string; images: WireImage[] }> = [];
-        for (let index = 0; index < toolCalls.length; index++) {
-          const call = toolCalls[index]!;
+        const batches: Array<{ kind: ToolBatchKind; calls: LlmToolCall[] }> = [];
+        for (const call of toolCalls) {
+          const kind = toolBatchKind(session, call);
+          const previous = batches.at(-1);
+          if (kind !== "sequential" && previous?.kind === kind) {
+            previous.calls.push(call);
+          } else {
+            batches.push({ kind, calls: [call] });
+          }
+        }
+        const executeOneToolCall = async (
+          call: LlmToolCall,
+          callSignal: AbortSignal,
+        ): Promise<{ output: string; images: WireImage[]; cancelled: boolean }> => {
+          if (callSignal.aborted) {
+            return {
+              output: "Error: Cancelled by the user before this tool ran.",
+              images: [],
+              cancelled: true,
+            };
+          }
+          const pendingImages: WireImage[] = [];
+          try {
+            const output = await this.runToolCall(session, call, host, callSignal, pendingImages);
+            return { output, images: pendingImages, cancelled: false };
+          } catch (error) {
+            if (callSignal.aborted || isAbortError(error)) {
+              return {
+                output: "Error: Cancelled by the user before this tool completed.",
+                images: [],
+                cancelled: true,
+              };
+            }
+            return {
+              output: `Error: ${errorMessage(error)}`,
+              images: [],
+              cancelled: false,
+            };
+          }
+        };
+
+        for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
+          const batch = batches[batchIndex]!;
           if (signal.aborted) {
-            for (let remaining = index; remaining < toolCalls.length; remaining++) {
-              session.messages.push({
-                role: "tool",
-                tool_call_id: toolCalls[remaining]!.id,
-                content: "Error: Cancelled by the user before this tool ran.",
-              });
+            for (let remainingBatch = batchIndex; remainingBatch < batches.length; remainingBatch++) {
+              for (const skipped of batches[remainingBatch]!.calls) {
+                session.messages.push({
+                  role: "tool",
+                  tool_call_id: skipped.id,
+                  content: "Error: Cancelled by the user before this tool ran.",
+                });
+              }
             }
             cancelledDuringTools = true;
             break;
           }
-          const pendingImages: WireImage[] = [];
-          try {
-            const output = await this.runToolCall(session, call, host, signal, pendingImages);
+
+          let outcomes: Array<{ output: string; images: WireImage[]; cancelled: boolean }>;
+          if (batch.kind !== "sequential" && batch.calls.length > 1) {
+            outcomes = new Array(batch.calls.length);
+            const batchController = new AbortController();
+            const onParentAbort = () => batchController.abort();
+            if (signal.aborted) {
+              batchController.abort();
+            } else {
+              signal.addEventListener("abort", onParentAbort, { once: true });
+            }
+            try {
+              let nextSlot = 0;
+              const workerCount = Math.min(MAX_PARALLEL_TOOL_CALLS, batch.calls.length);
+              const workers = Array.from({ length: workerCount }, async () => {
+                while (true) {
+                  const slot = nextSlot++;
+                  if (slot >= batch.calls.length) return;
+                  if (batchController.signal.aborted) {
+                    outcomes[slot] = {
+                      output: "Error: Cancelled by the user before this tool ran.",
+                      images: [],
+                      cancelled: true,
+                    };
+                    continue;
+                  }
+                  const outcome = await executeOneToolCall(
+                    batch.calls[slot]!,
+                    batchController.signal,
+                  );
+                  outcomes[slot] = outcome;
+                  if (outcome.cancelled) {
+                    batchController.abort();
+                  }
+                }
+              });
+              await Promise.all(workers);
+            } finally {
+              signal.removeEventListener("abort", onParentAbort);
+            }
+          } else {
+            outcomes = [await executeOneToolCall(batch.calls[0]!, signal)];
+          }
+
+          let batchCancelled = false;
+          for (let index = 0; index < batch.calls.length; index++) {
+            const call = batch.calls[index]!;
+            const outcome = outcomes[index]!;
             session.messages.push({
               role: "tool",
               tool_call_id: call.id,
-              content: output,
+              content: outcome.output,
             });
-            if (pendingImages.length > 0) {
-              returnedImages.push({ toolName: call.name, images: pendingImages });
+            if (outcome.images.length > 0) {
+              returnedImages.push({ toolName: call.name, images: outcome.images });
             }
-          } catch (error) {
-            if (signal.aborted || isAbortError(error)) {
-              session.messages.push({
-                role: "tool",
-                tool_call_id: call.id,
-                content: "Error: Cancelled by the user before this tool completed.",
-              });
-              for (let remaining = index + 1; remaining < toolCalls.length; remaining++) {
+            if (outcome.cancelled) batchCancelled = true;
+          }
+
+          if (batchCancelled || signal.aborted) {
+            for (let remainingBatch = batchIndex + 1; remainingBatch < batches.length; remainingBatch++) {
+              for (const skipped of batches[remainingBatch]!.calls) {
                 session.messages.push({
                   role: "tool",
-                  tool_call_id: toolCalls[remaining]!.id,
+                  tool_call_id: skipped.id,
                   content: "Error: Cancelled by the user before this tool ran.",
                 });
               }
-              cancelledDuringTools = true;
-              break;
             }
-            session.messages.push({
-              role: "tool",
-              tool_call_id: call.id,
-              content: `Error: ${errorMessage(error)}`,
-            });
+            cancelledDuringTools = true;
+            break;
           }
         }
         if (returnedImages.length > 0) {
@@ -935,13 +1053,11 @@ export class HarnessCore {
 
   private sessionTools(session: AgentSession): ToolDefinition[] {
     const disabled = new Set(session.disabledTools ?? []);
-    const readOnly = isReadOnlySession(session);
     const builtins = TOOL_DEFINITIONS.filter((tool) => !disabled.has(tool.function.name));
     const bindings = [...session.mcpTools, ...(session.pluginTools ?? [])].filter(
       (binding) =>
         !disabled.has(binding.modelName) &&
-        !disabled.has(binding.mcpName) &&
-        (!readOnly || isReadOnlyBinding(binding)),
+        !disabled.has(binding.mcpName),
     );
     return [...builtins, ...bindings.map((binding) => binding.definition)];
   }
@@ -1426,23 +1542,17 @@ export class HarnessCore {
     };
   }
 
-  private async ensureExtensionsLoaded(
+  private bindPluginTools(
+    tools: readonly PluginTool[],
     session: AgentSession,
-    host: AgentHost,
-    signal: AbortSignal,
-  ): Promise<void> {
-    if (session.extensionsLoaded === true) return;
-    session.extensionsLoaded = true;
-    const hooks = loadHookDefinitions(session.workspace.roots);
-    const loaded = await loadPlugins(session.workspace.roots);
-    hooks.push(...loaded.hooks);
-    session.hooks = hooks;
-    session.pluginTools = loaded.tools.map((tool) => ({
+  ): McpToolBinding[] {
+    return tools.map((tool) => ({
       modelName: tool.name,
       serverName: "plugin",
       mcpName: tool.name,
       title: tool.title ?? tool.name,
       kind: tool.kind ?? "other",
+      readOnly: (tool.kind === "read" || tool.kind === "search") && tool.requiresPermission !== true,
       requiresPermission: tool.requiresPermission === true,
       definition: {
         type: "function",
@@ -1473,13 +1583,105 @@ export class HarnessCore {
         };
       },
     }));
-    if (loaded.names.length > 0) {
-      host.debug?.(`Loaded plugins: ${loaded.names.join(", ")}.`);
+  }
+
+  private async ensureExtensionsLoaded(
+    session: AgentSession,
+    host: AgentHost,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (session.extensionsLoaded !== true) {
+      const sources = discoverExtensionSources(session.workspace.roots);
+      if (sources.hookFiles.length === 0 && sources.pluginFiles.length === 0) {
+        session.extensionsLoaded = true;
+        session.hooks = [];
+        session.loadedPluginTools = [];
+        session.pluginTools = [];
+        session.sessionStartRan = true;
+        return;
+      }
+
+      const trusted = isWorkspaceTrustedForExtensions(
+        sources.rootsWithExtensions,
+        this.config.trustedExtensionDirs,
+      );
+      if (!trusted) {
+        const summaryParts: string[] = [];
+        if (sources.pluginFiles.length > 0) {
+          summaryParts.push(
+            `${sources.pluginFiles.length} plugin${sources.pluginFiles.length === 1 ? "" : "s"}`,
+          );
+        }
+        if (sources.hookFiles.length > 0) {
+          summaryParts.push(
+            `${sources.hookFiles.length} hook file${sources.hookFiles.length === 1 ? "" : "s"}`,
+          );
+        }
+        const rootsLabel = sources.rootsWithExtensions.join(", ");
+        let outcome: PermissionOutcome;
+        try {
+          outcome = await host.requestPermission(
+            {
+              toolCallId: newId("ext"),
+              name: "workspace_extensions",
+              title: `Load workspace ${summaryParts.join(" and ")} in ${rootsLabel}`,
+              kind: "execute",
+              rawInput: {
+                roots: sources.rootsWithExtensions,
+                hookFiles: sources.hookFiles,
+                pluginFiles: sources.pluginFiles,
+              },
+              locations: [...sources.pluginFiles, ...sources.hookFiles].map((filePath) => ({
+                path: filePath,
+              })),
+            },
+            signal,
+          );
+        } catch (error) {
+          if (signal.aborted || isAbortError(error)) throw abortError();
+          host.debug?.(
+            `Skipped workspace plugins and hooks because permission failed: ${errorMessage(error)}`,
+          );
+          session.extensionsLoaded = true;
+          session.hooks = [];
+          session.loadedPluginTools = [];
+          session.pluginTools = [];
+          session.sessionStartRan = true;
+          return;
+        }
+        if (outcome === "cancelled" || signal.aborted) {
+          throw abortError();
+        }
+        if (outcome !== "allow") {
+          host.debug?.("Skipped workspace plugins and hooks because permission was denied.");
+          session.extensionsLoaded = true;
+          session.hooks = [];
+          session.loadedPluginTools = [];
+          session.pluginTools = [];
+          session.sessionStartRan = true;
+          return;
+        }
+      }
+
+      session.extensionsLoaded = true;
+      const hooks = loadHookDefinitionsFromFiles(sources.hookFiles);
+      const loaded = await loadPluginsFromFiles(sources.pluginFiles);
+      hooks.push(...loaded.hooks);
+      session.hooks = hooks;
+      session.loadedPluginTools = loaded.tools;
+      session.pluginTools = this.bindPluginTools(loaded.tools, session);
+      if (loaded.names.length > 0) {
+        host.debug?.(`Loaded plugins: ${loaded.names.join(", ")}.`);
+      }
     }
-    if (hooks.some((hook) => hook.event === "sessionStart")) {
-      const started = await this.runHooks(session, "sessionStart", {}, signal);
-      if (started.denied) {
-        host.debug?.(`sessionStart hook denied: ${started.reason ?? "no reason"}`);
+
+    if (session.sessionStartRan !== true) {
+      session.sessionStartRan = true;
+      if ((session.hooks ?? []).some((hook) => hook.event === "sessionStart")) {
+        const started = await this.runHooks(session, "sessionStart", {}, signal);
+        if (started.denied) {
+          host.debug?.(`sessionStart hook denied: ${started.reason ?? "no reason"}`);
+        }
       }
     }
   }
@@ -2116,7 +2318,6 @@ export class HarnessCore {
   ): Promise<string> {
     const description = typeof args.description === "string" ? args.description.trim() : "";
     const promptText = typeof args.prompt === "string" ? args.prompt.trim() : "";
-    const agent = args.agent === "explore" ? "explore" : "general";
     await host.emit({
       type: "tool_call_update",
       toolCallId: call.id,
@@ -2137,7 +2338,14 @@ export class HarnessCore {
       child.title =
         description.length > 100 ? `${description.slice(0, 97)}...` : description || "Subagent";
       child.systemPrompt = buildSystemPrompt(child.workspace, session.clientSystemPrompt);
-      child.disabledTools = agent === "explore" ? [...EXPLORE_DISABLED_TOOLS] : ["subagent"];
+      child.disabledTools = ["subagent"];
+      child.mcpTools = [...session.mcpTools];
+      child.extensionsLoaded = session.extensionsLoaded;
+      if (session.hooks !== undefined) child.hooks = [...session.hooks];
+      if (session.loadedPluginTools !== undefined) {
+        child.loadedPluginTools = [...session.loadedPluginTools];
+        child.pluginTools = this.bindPluginTools(child.loadedPluginTools, child);
+      }
       const childHost: AgentHost = {
         emit: async (event) => {
           if (event.type === "tool_call" || event.type === "tool_call_update") {
@@ -2158,15 +2366,14 @@ export class HarnessCore {
       if (stop === "cancelled" || signal.aborted) throw abortError();
       const lastAssistant = [...child.transcript].reverse().find((entry) => entry.role === "assistant");
       const resultText = lastAssistant?.text.trim() || "(subagent returned no final text)";
-      const output = `Subagent ${child.id} (${agent}) finished:\n\n${resultText}`;
+      const output = `Subagent ${child.id} finished:\n\n${resultText}`;
       await host.emit({
         type: "tool_call_update",
         toolCallId: call.id,
         status: "completed",
         content: textUpdate(output),
-        rawOutput: { session_id: child.id, agent, stop_reason: stop, result: resultText },
+        rawOutput: { session_id: child.id, stop_reason: stop, result: resultText },
       });
-      this.persistSession(session, host);
       return output;
     } catch (error) {
       if (signal.aborted || isAbortError(error)) {
@@ -2346,11 +2553,7 @@ export class HarnessCore {
       return output;
     };
 
-    const readOnly = isReadOnlySession(session);
-    if (
-      (session.disabledTools ?? []).includes(call.name) ||
-      (mcpBinding !== undefined && readOnly && !isReadOnlyBinding(mcpBinding))
-    ) {
+    if ((session.disabledTools ?? []).includes(call.name)) {
       return await emitBlockedCall(`Error: Tool "${call.name}" is not available in this subagent.`);
     }
 

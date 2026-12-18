@@ -83,6 +83,7 @@ export interface HarnessConfig {
   shellTimeoutMs: number;
   webSearchUrl: string;
   dataDir: string;
+  trustedExtensionDirs?: string[];
   debug: boolean;
   sessionId?: string;
   previousResponseId?: string;
@@ -597,6 +598,7 @@ export function loadConfig(): LoadedConfig {
     webSearchUrl:
       pickString("webSearchUrl", raw, issues) ?? "https://html.duckduckgo.com/html/?q={query}",
     dataDir,
+    trustedExtensionDirs: pickStringList("trustedExtensionDirs", raw, issues, []),
     debug: pickBoolean("debug", raw, issues) ?? false,
   };
 
@@ -705,6 +707,7 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `serviceTier:        ${config.serviceTier ?? "(unset)"}`,
     `providerRouting:    ${config.providerRouting === undefined ? "(unset)" : Object.keys(config.providerRouting).join(", ") || "(empty object)"}`,
     `dataDir:            ${config.dataDir}`,
+    `trustedExtensionDirs: ${config.trustedExtensionDirs?.join(", ") || "(none)"}`,
     `debug:              ${config.debug}`,
     `config sources:     ${loaded.sources.length > 0 ? loaded.sources.join(", ") : "(none)"}`,
   ];

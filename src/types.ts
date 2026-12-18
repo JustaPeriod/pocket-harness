@@ -195,6 +195,7 @@ export interface McpToolBinding {
   mcpName: string;
   title: string;
   kind: ToolKind;
+  readOnly?: boolean;
   requiresPermission?: boolean;
   definition: ToolDefinition;
   call(

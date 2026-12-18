@@ -325,12 +325,12 @@ abstract class McpConnectionBase {
     | ((request: unknown, signal: AbortSignal) => Promise<unknown>)
     | undefined;
   private toolsChangedListener: (() => void) | undefined;
-  private activeElicitor:
-    | {
-        handler: (request: ElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>;
-        signal: AbortSignal;
-      }
-    | undefined;
+  private readonly activeElicitors: Array<{
+    handler: (request: ElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>;
+    signal: AbortSignal;
+  }> = [];
+  private readonly activeCallSignals: AbortSignal[] = [];
+  private toolCallQueue: Promise<void> = Promise.resolve();
 
   constructor(
     name: string,
@@ -406,6 +406,42 @@ abstract class McpConnectionBase {
     this.handleClientResponse(message);
   }
 
+  private createCallbackSignal(signals: readonly AbortSignal[]): {
+    signal: AbortSignal;
+    cleanup: () => void;
+  } {
+    const unique = [...new Set(signals)];
+    if (unique.length === 0) {
+      return { signal: this.closeController.signal, cleanup: () => {} };
+    }
+    if (unique.length === 1) {
+      return { signal: unique[0]!, cleanup: () => {} };
+    }
+    const controller = new AbortController();
+    const check = () => {
+      if (this.closeController.signal.aborted || unique.every((entry) => entry.aborted)) {
+        controller.abort();
+      }
+    };
+    check();
+    if (controller.signal.aborted) {
+      return { signal: controller.signal, cleanup: () => {} };
+    }
+    this.closeController.signal.addEventListener("abort", check, { once: true });
+    for (const entry of unique) {
+      entry.addEventListener("abort", check, { once: true });
+    }
+    return {
+      signal: controller.signal,
+      cleanup: () => {
+        this.closeController.signal.removeEventListener("abort", check);
+        for (const entry of unique) {
+          entry.removeEventListener("abort", check);
+        }
+      },
+    };
+  }
+
   private async handleElicitationRequest(id: unknown, rawParams: unknown): Promise<void> {
     const params = isRecord(rawParams) ? rawParams : {};
     const request: ElicitationRequest = {
@@ -415,23 +451,28 @@ abstract class McpConnectionBase {
       ...(typeof params.url === "string" ? { url: params.url } : {}),
       ...(typeof params.elicitationId === "string" ? { elicitationId: params.elicitationId } : {}),
     };
-    const active = this.activeElicitor;
-    if (active === undefined || active.signal.aborted) {
+    const active = this.activeElicitors.find((entry) => !entry.signal.aborted);
+    if (active === undefined) {
       this.respond(id, { action: "decline" });
       return;
     }
+    const { signal, cleanup } = this.createCallbackSignal(
+      this.activeElicitors.map((entry) => entry.signal),
+    );
     try {
-      const response = await active.handler(request, active.signal);
+      const response = await active.handler(request, signal);
       this.respond(id, {
         action: response.action,
         ...(response.content === undefined ? {} : { content: response.content }),
       });
     } catch (error) {
-      if (active.signal.aborted) {
+      if (signal.aborted) {
         this.respond(id, { action: "cancel" });
         return;
       }
       this.respondError(id, -32603, `Elicitation failed: ${errorMessage(error)}`);
+    } finally {
+      cleanup();
     }
   }
 
@@ -441,7 +482,7 @@ abstract class McpConnectionBase {
       this.respondError(id, -32601, "Sampling is not supported by this client.");
       return;
     }
-    const signal = this.activeElicitor?.signal ?? this.closeController.signal;
+    const { signal, cleanup } = this.createCallbackSignal(this.activeCallSignals);
     try {
       const result = await handler(rawParams, signal);
       if (!isRecord(result)) {
@@ -455,6 +496,8 @@ abstract class McpConnectionBase {
         return;
       }
       this.respondError(id, -32603, `Sampling failed: ${errorMessage(error)}`);
+    } finally {
+      cleanup();
     }
   }
 
@@ -691,25 +734,97 @@ abstract class McpConnectionBase {
     );
   }
 
+  private serializeToolCall<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+    if (signal.aborted) return Promise.reject(abortError());
+    const previous = this.toolCallQueue;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.toolCallQueue = previous.then(
+      () => gate,
+      () => gate,
+    );
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const onAbortWhileQueued = () => {
+        if (settled) return;
+        settled = true;
+        release();
+        reject(abortError());
+      };
+      signal.addEventListener("abort", onAbortWhileQueued, { once: true });
+      void previous.then(
+        () => {
+          signal.removeEventListener("abort", onAbortWhileQueued);
+          if (settled) return;
+          if (signal.aborted) {
+            settled = true;
+            release();
+            reject(abortError());
+            return;
+          }
+          run().then(
+            (value) => {
+              if (!settled) {
+                settled = true;
+                resolve(value);
+              }
+              release();
+            },
+            (error) => {
+              if (!settled) {
+                settled = true;
+                reject(error);
+              }
+              release();
+            },
+          );
+        },
+        () => {
+          signal.removeEventListener("abort", onAbortWhileQueued);
+          if (!settled) {
+            settled = true;
+            reject(abortError());
+          }
+          release();
+        },
+      );
+    });
+  }
+
   async callTool(
     toolName: string,
     args: Record<string, unknown>,
     signal: AbortSignal,
     elicit?: (request: ElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>,
   ): Promise<McpCallOutcome> {
-    const previousElicitor = this.activeElicitor;
-    this.activeElicitor =
-      elicit === undefined ? undefined : { handler: elicit, signal };
-    try {
-      const rawResult = await this.request(
-        "tools/call",
-        { name: toolName, arguments: args },
-        { signal },
-      );
-      return convertMcpCallResult(rawResult, toolName);
-    } finally {
-      this.activeElicitor = previousElicitor;
-    }
+    const canElicit = this.clientCapabilities.elicitation !== undefined && elicit !== undefined;
+    const needsSerialization =
+      this.clientCapabilities.elicitation !== undefined ||
+      this.samplingHandler !== undefined ||
+      elicit !== undefined;
+    const execute = async (): Promise<McpCallOutcome> => {
+      const entry = canElicit ? { handler: elicit, signal } : undefined;
+      this.activeCallSignals.push(signal);
+      if (entry !== undefined) this.activeElicitors.push(entry);
+      try {
+        const rawResult = await this.request(
+          "tools/call",
+          { name: toolName, arguments: args },
+          { signal },
+        );
+        return convertMcpCallResult(rawResult, toolName);
+      } finally {
+        const signalIndex = this.activeCallSignals.indexOf(signal);
+        if (signalIndex >= 0) this.activeCallSignals.splice(signalIndex, 1);
+        if (entry !== undefined) {
+          const index = this.activeElicitors.indexOf(entry);
+          if (index >= 0) this.activeElicitors.splice(index, 1);
+        }
+      }
+    };
+    return needsSerialization ? await this.serializeToolCall(signal, execute) : await execute();
   }
 
   close(): void {
@@ -1406,12 +1521,14 @@ function buildBindings(
           parameters: normalizeInputSchema(tool.inputSchema),
         },
       };
+      const readOnly = isRecord(tool.annotations) && tool.annotations.readOnlyHint === true;
       bindings.push({
         modelName,
         serverName: connection.name,
         mcpName: tool.name,
         title: tool.title ?? humanizeToolName(tool.name),
         kind: inferMcpToolKind(tool),
+        readOnly,
         definition,
         call: (args, signal, elicit) => connection.callTool(tool.name, args, signal, elicit),
       });
@@ -1489,6 +1606,7 @@ export class McpManager {
         mcpName: "mcp_list_resources",
         title: "List MCP resources",
         kind: "read",
+        readOnly: true,
         definition: {
           type: "function",
           function: {
@@ -1537,6 +1655,7 @@ export class McpManager {
         mcpName: "mcp_read_resource",
         title: "Read MCP resource",
         kind: "read",
+        readOnly: true,
         definition: {
           type: "function",
           function: {
@@ -1574,6 +1693,7 @@ export class McpManager {
         mcpName: "mcp_list_prompts",
         title: "List MCP prompts",
         kind: "read",
+        readOnly: true,
         definition: {
           type: "function",
           function: {
@@ -1622,6 +1742,7 @@ export class McpManager {
         mcpName: "mcp_get_prompt",
         title: "Get MCP prompt",
         kind: "read",
+        readOnly: true,
         definition: {
           type: "function",
           function: {

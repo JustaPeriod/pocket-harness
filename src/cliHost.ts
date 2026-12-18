@@ -46,6 +46,16 @@ export class CliHost implements AgentHost {
   private readonly isTty: boolean;
   private rl: readline.Interface | undefined;
   private onQuestionAborted: (() => void) | undefined;
+  private promptQueue: Promise<void> = Promise.resolve();
+
+  private runSerializedPrompt<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.promptQueue.then(task, task);
+    this.promptQueue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
 
   constructor(
     private readonly model: string,
@@ -163,23 +173,32 @@ export class CliHost implements AgentHost {
     request: PermissionRequest,
     signal: AbortSignal,
   ): Promise<PermissionOutcome> {
-    this.ensureOutputLineClosed();
-    if (this.autoApprove) {
-      process.stderr.write(`  [auto-approved] ${request.title}\n`);
-      return "allow";
-    }
-    if (!this.isTty || this.rl === undefined) {
-      process.stderr.write(`  [denied: non-interactive] ${request.title}\n`);
-      return "deny";
-    }
-    if (signal.aborted) return "cancelled";
-    const answer = await this.askLine(`Allow ${request.title}? [y/N] `, signal);
-    if (answer === "__ABORT__" || answer === "__NO_TERMINAL__" || signal.aborted) return "cancelled";
-    const normalized = answer.trim().toLowerCase();
-    return normalized === "y" || normalized === "yes" ? "allow" : "deny";
+    return await this.runSerializedPrompt(async () => {
+      this.ensureOutputLineClosed();
+      if (this.autoApprove) {
+        process.stderr.write(`  [auto-approved] ${request.title}\n`);
+        return "allow";
+      }
+      if (!this.isTty || this.rl === undefined) {
+        process.stderr.write(`  [denied: non-interactive] ${request.title}\n`);
+        return "deny";
+      }
+      if (signal.aborted) return "cancelled";
+      const answer = await this.askLine(`Allow ${request.title}? [y/N] `, signal);
+      if (answer === "__ABORT__" || answer === "__NO_TERMINAL__" || signal.aborted) return "cancelled";
+      const normalized = answer.trim().toLowerCase();
+      return normalized === "y" || normalized === "yes" ? "allow" : "deny";
+    });
   }
 
   async elicit(
+    request: ElicitationRequest,
+    signal: AbortSignal,
+  ): Promise<ElicitationResponse> {
+    return await this.runSerializedPrompt(async () => this.elicitSerialized(request, signal));
+  }
+
+  private async elicitSerialized(
     request: ElicitationRequest,
     signal: AbortSignal,
   ): Promise<ElicitationResponse> {

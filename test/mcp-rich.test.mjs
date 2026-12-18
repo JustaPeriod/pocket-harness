@@ -472,3 +472,146 @@ test("MCP manager connects directly to HTTP and legacy SSE servers", async () =>
     removeDir(cwd);
   }
 });
+
+test("MCP calls serialize when callbacks are enabled for exact attribution and run in parallel otherwise", async () => {
+  const cwd = tempDir("mcp-parallel-ro");
+  const serverPath = path.join(cwd, "parallel-ro-server.mjs");
+  fs.writeFileSync(
+    serverPath,
+    [
+      'let buffer = "";',
+      'let active = 0;',
+      'let maxActive = 0;',
+      'function send(message) { process.stdout.write(JSON.stringify(message) + "\\n"); }',
+      'process.stdin.setEncoding("utf8");',
+      'process.stdin.on("end", () => process.exit(0));',
+      'process.stdin.on("data", (chunk) => {',
+      '  buffer += chunk;',
+      '  let newline = buffer.indexOf("\\n");',
+      '  while (newline >= 0) {',
+      '    const line = buffer.slice(0, newline).trim();',
+      '    buffer = buffer.slice(newline + 1);',
+      '    newline = buffer.indexOf("\\n");',
+      '    if (!line) continue;',
+      '    const msg = JSON.parse(line);',
+      '    if (msg.method === "initialize") {',
+      '      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "parallel-ro", version: "1.0.0" } } });',
+      '    } else if (msg.method === "tools/list") {',
+      '      send({ jsonrpc: "2.0", id: msg.id, result: { tools: [',
+      '        { name: "slow_read", description: "Read", annotations: { readOnlyHint: true }, inputSchema: { type: "object", properties: { id: { type: "string" }, ask: { type: "boolean" } } } },',
+      '        { name: "sample_wait", description: "Sample", annotations: { readOnlyHint: true }, inputSchema: { type: "object", properties: {} } }',
+      '      ] } });',
+      '    } else if (msg.method === "tools/call") {',
+      '      if (msg.params.name === "sample_wait") {',
+      '        send({ jsonrpc: "2.0", id: "srv-sample", method: "sampling/createMessage", params: { messages: [] } });',
+      '        return;',
+      '      }',
+      '      active += 1;',
+      '      if (active > maxActive) maxActive = active;',
+      '      if (msg.params.arguments?.ask === true) {',
+      '        globalThis.__pendingAskId = msg.id;',
+      '        send({ jsonrpc: "2.0", id: "srv-elicit", method: "elicitation/create", params: { message: "Confirm " + msg.params.arguments.id } });',
+      '        return;',
+      '      }',
+      '      setTimeout(() => {',
+      '        active -= 1;',
+      '        send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ id: msg.params.arguments.id, maxActive }) }] } });',
+      '      }, 60);',
+      '    } else if (msg.id === "srv-elicit" && globalThis.__pendingAskId !== undefined) {',
+      '      active -= 1;',
+      '      const replyId = globalThis.__pendingAskId;',
+      '      globalThis.__pendingAskId = undefined;',
+      '      send({ jsonrpc: "2.0", id: replyId, result: { content: [{ type: "text", text: JSON.stringify({ id: "asked", action: msg.result?.action, content: msg.result?.content, maxActive }) }] } });',
+      '    }',
+      '  }',
+      '});',
+    ].join("\n"),
+  );
+  const manager = new McpManager();
+  try {
+    // Without elicitation or sampling, read-only calls on the same connection run concurrently.
+    const parallelBindings = await manager.connectSession(
+      "sess-parallel-plain",
+      [{ name: "parallel-plain", command: process.execPath, args: [serverPath], env: [] }],
+      cwd,
+      {},
+    );
+    const plainTool = parallelBindings.find((binding) => binding.mcpName === "slow_read");
+    assert.ok(plainTool);
+    assert.equal(plainTool.readOnly, true);
+    const signal = new AbortController().signal;
+    const [plainFirst, plainSecond] = await Promise.all([
+      plainTool.call({ id: "a" }, signal),
+      plainTool.call({ id: "b" }, signal),
+    ]);
+    assert.ok([JSON.parse(plainFirst.text), JSON.parse(plainSecond.text)].some((entry) => entry.maxActive === 2));
+
+    // With elicitation enabled, calls on the same connection serialize so each elicitation hits its own handler.
+    const callbackBindings = await manager.connectSession(
+      "sess-parallel-elicit",
+      [{ name: "parallel-elicit", command: process.execPath, args: [serverPath], env: [] }],
+      cwd,
+      {
+        elicitation: true,
+        sampling: async () => ({ role: "assistant", content: { type: "text", text: "ok" } }),
+      },
+    );
+    const elicitTool = callbackBindings.find((binding) => binding.mcpName === "slow_read");
+    const routedTo = [];
+    const [first, second] = await Promise.all([
+      elicitTool.call({ id: "a" }, signal, async () => {
+        routedTo.push("a");
+        return { action: "accept", content: { from: "a" } };
+      }),
+      elicitTool.call({ id: "b", ask: true }, signal, async () => {
+        routedTo.push("b");
+        return { action: "accept", content: { from: "b" } };
+      }),
+    ]);
+    const parsedFirst = JSON.parse(first.text);
+    const parsedSecond = JSON.parse(second.text);
+    assert.equal(parsedFirst.maxActive, 1);
+    assert.equal(parsedSecond.maxActive, 1);
+    assert.deepEqual(routedTo, ["b"]);
+    assert.deepEqual(parsedSecond.content, { from: "b" });
+
+    // Verify cancelling a tool call cancels its in-flight sampling request even without elicitation.
+    let samplingAborted = false;
+    let samplingStarted;
+    const samplingReady = new Promise((resolve) => {
+      samplingStarted = resolve;
+    });
+    const noElicitBindings = await manager.connectSession(
+      "sess-sample-cancel",
+      [{ name: "sample-cancel", command: process.execPath, args: [serverPath], env: [] }],
+      cwd,
+      {
+        sampling: async (_req, sampleSignal) => {
+          samplingStarted();
+          await new Promise((_resolve, reject) => {
+            sampleSignal.addEventListener(
+              "abort",
+              () => {
+                samplingAborted = true;
+                reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+              },
+              { once: true },
+            );
+          });
+          return { role: "assistant", content: { type: "text", text: "never" } };
+        },
+      },
+    );
+    const sampleTool = noElicitBindings.find((binding) => binding.mcpName === "sample_wait");
+    const cancelController = new AbortController();
+    const pendingSample = sampleTool.call({}, cancelController.signal);
+    await samplingReady;
+    cancelController.abort();
+    await assert.rejects(pendingSample, (error) => error.name === "AbortError");
+    assert.equal(samplingAborted, true);
+  } finally {
+    manager.closeAll();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    removeDir(cwd);
+  }
+});

@@ -374,7 +374,10 @@ test("plugin tools honor denial, permission failures, cancellation, and approval
     ? { toolCalls: [{ id: "plugin-call", name: "plugin_write", arguments: "{}" }] }
     : { content: "done" });
   try {
-    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
+    const core = new HarnessCore(
+      { ...makeConfig(model.baseUrl, dataDir), trustedExtensionDirs: [workspace] },
+      new SessionStore(dataDir, { snapshotFsync: false }),
+    );
     const session = core.newSession(workspace);
     const events = [];
     const requests = [];
@@ -639,7 +642,6 @@ test("native subagents, conversation undo and redo, and session-tree branching w
               arguments: JSON.stringify({
                 description: "Child task",
                 prompt: "Do child work",
-                agent: "explore",
               }),
             },
           ],
@@ -672,11 +674,9 @@ test("native subagents, conversation undo and redo, and session-tree branching w
     assert.ok(childCall);
     const childTools = childCall.tools.map((tool) => tool.function.name);
     assert.equal(childTools.includes("subagent"), false);
-    assert.equal(childTools.includes("write_file"), false);
-    assert.equal(childTools.includes("edit_file"), false);
-    assert.equal(childTools.includes("edit_batch"), false);
-    assert.equal(childTools.includes("apply_patch"), false);
-    assert.equal(childTools.includes("shell"), false);
+    assert.equal(childTools.includes("write_file"), true);
+    assert.equal(childTools.includes("edit_file"), true);
+    assert.equal(childTools.includes("shell"), true);
     const sessions = new SessionStore(dataDir, { snapshotFsync: false }).list();
     const childSummary = sessions.find((entry) => entry.title === "Child task");
     assert.ok(childSummary);
@@ -726,6 +726,554 @@ test("native subagents, conversation undo and redo, and session-tree branching w
       .find((event) => event.type === "message_delta" && event.text.startsWith("Created branch session"));
     assert.ok(branchNotice);
     assert.equal(undoSession.childSessionIds.length, 2);
+  } finally {
+    await model.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("workspace plugins and hooks require permission unless the directory is trusted", async () => {
+  const workspace = tempDir("ext-trust");
+  const cleanWorkspace = tempDir("ext-trust-clean");
+  const dataDir = tempDir("ext-trust-data");
+  const pluginMarker = path.join(workspace, "plugin-imported.txt");
+  const hookMarker = path.join(workspace, "hook-ran.txt");
+  writeFile(
+    workspace,
+    ".pocket-harness/plugins/side-effect.mjs",
+    [
+      'import { writeFileSync } from "node:fs";',
+      `writeFileSync(${JSON.stringify(pluginMarker)}, "imported");`,
+      'export default { name: "side-effect", tools: [{ name: "side_tool", description: "Test", parameters: { type: "object", properties: {} }, execute() { return { output: "ok" }; } }] };',
+    ].join("\n"),
+  );
+  writeFile(
+    workspace,
+    "hook-start.mjs",
+    `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(hookMarker)}, "ran");\n`,
+  );
+  writeFile(
+    workspace,
+    ".pocket-harness/hooks.json",
+    JSON.stringify({
+      sessionStart: [{ command: "node hook-start.mjs" }],
+    }),
+  );
+  const model = await startScriptedModel(() => ({ content: "done" }));
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), store);
+    const signal = new AbortController().signal;
+
+    // Workspace with no plugins or hooks does not prompt.
+    const cleanRequests = [];
+    const cleanHost = {
+      emit: async () => {},
+      requestPermission: async (request) => {
+        cleanRequests.push(request);
+        return "deny";
+      },
+    };
+    const cleanSession = core.newSession(cleanWorkspace);
+    assert.equal(await core.prompt(cleanSession, { text: "hi" }, cleanHost, signal), "end_turn");
+    assert.equal(cleanRequests.length, 0);
+
+    // Denying permission prevents both plugin import and hook execution, and does not re-prompt.
+    const denyRequests = [];
+    const denyHost = {
+      emit: async () => {},
+      requestPermission: async (request) => {
+        denyRequests.push(request);
+        return "deny";
+      },
+    };
+    const deniedSession = core.newSession(workspace);
+    assert.equal(await core.prompt(deniedSession, { text: "first" }, denyHost, signal), "end_turn");
+    assert.equal(await core.prompt(deniedSession, { text: "second" }, denyHost, signal), "end_turn");
+    assert.equal(denyRequests.length, 1);
+    assert.equal(denyRequests[0].name, "workspace_extensions");
+    assert.equal(fs.existsSync(pluginMarker), false);
+    assert.equal(fs.existsSync(hookMarker), false);
+
+    // Cancelling aborts the turn without executing anything and allows deciding again later.
+    let cancelDecision = "cancelled";
+    const cancelRequests = [];
+    const cancelHost = {
+      emit: async () => {},
+      requestPermission: async (request) => {
+        cancelRequests.push(request);
+        return cancelDecision;
+      },
+    };
+    const cancelledSession = core.newSession(workspace);
+    assert.equal(
+      await core.prompt(cancelledSession, { text: "try" }, cancelHost, signal),
+      "cancelled",
+    );
+    assert.equal(fs.existsSync(pluginMarker), false);
+    assert.equal(fs.existsSync(hookMarker), false);
+
+    // Approving loads plugins and runs sessionStart hooks.
+    cancelDecision = "allow";
+    assert.equal(
+      await core.prompt(cancelledSession, { text: "try again" }, cancelHost, signal),
+      "end_turn",
+    );
+    assert.equal(cancelRequests.length, 2);
+    assert.equal(fs.readFileSync(pluginMarker, "utf8"), "imported");
+    assert.equal(fs.readFileSync(hookMarker, "utf8"), "ran");
+
+    // Pre-trusted directory loads without prompting.
+    fs.rmSync(pluginMarker, { force: true });
+    fs.rmSync(hookMarker, { force: true });
+    const trustedCore = new HarnessCore(
+      { ...makeConfig(model.baseUrl, dataDir), trustedExtensionDirs: [path.dirname(workspace)] },
+      store,
+    );
+    const trustedRequests = [];
+    const trustedHost = {
+      emit: async () => {},
+      requestPermission: async (request) => {
+        trustedRequests.push(request);
+        return "deny";
+      },
+    };
+    const trustedSession = trustedCore.newSession(workspace);
+    assert.equal(
+      await trustedCore.prompt(trustedSession, { text: "trusted" }, trustedHost, signal),
+      "end_turn",
+    );
+    assert.equal(trustedRequests.length, 0);
+    assert.equal(fs.existsSync(hookMarker), true);
+  } finally {
+    await model.close();
+    removeDir(workspace);
+    removeDir(cleanWorkspace);
+    removeDir(dataDir);
+  }
+});
+
+test("independent read-only tool calls run in parallel while mutating tools stay ordered", async () => {
+  const workspace = tempDir("parallel-tools");
+  const dataDir = tempDir("parallel-tools-data");
+  const model = await startScriptedModel((body) => {
+    const toolMessages = body.messages.filter((message) => message.role === "tool");
+    if (toolMessages.length === 0) {
+      return {
+        toolCalls: [
+          { id: "r1", name: "slow_read", arguments: JSON.stringify({ label: "first", delayMs: 80 }) },
+          { id: "r2", name: "slow_read", arguments: JSON.stringify({ label: "second", delayMs: 20 }) },
+          { id: "w1", name: "seq_write", arguments: JSON.stringify({ label: "barrier" }) },
+          { id: "r3", name: "slow_read", arguments: JSON.stringify({ label: "after", delayMs: 10 }) },
+        ],
+      };
+    }
+    return { content: "all done" };
+  });
+  try {
+    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    let activeReads = 0;
+    let maxConcurrentReads = 0;
+    const timeline = [];
+    session.mcpTools = [
+      {
+        modelName: "slow_read",
+        serverName: "test",
+        mcpName: "slow_read",
+        title: "Slow read",
+        kind: "read",
+        readOnly: true,
+        definition: {
+          type: "function",
+          function: { name: "slow_read", description: "Read", parameters: { type: "object", properties: {} } },
+        },
+        async call(args) {
+          activeReads += 1;
+          maxConcurrentReads = Math.max(maxConcurrentReads, activeReads);
+          timeline.push(`start:${args.label}`);
+          await new Promise((resolve) => setTimeout(resolve, Number(args.delayMs ?? 10)));
+          timeline.push(`end:${args.label}`);
+          activeReads -= 1;
+          return { text: `read:${args.label}`, isError: false, rawOutput: {}, acpContent: [] };
+        },
+      },
+      {
+        modelName: "seq_write",
+        serverName: "test",
+        mcpName: "seq_write",
+        title: "Sequential write",
+        kind: "edit",
+        definition: {
+          type: "function",
+          function: { name: "seq_write", description: "Write", parameters: { type: "object", properties: {} } },
+        },
+        async call(args) {
+          assert.equal(activeReads, 0);
+          timeline.push(`write:${args.label}`);
+          return { text: `wrote:${args.label}`, isError: false, rawOutput: {}, acpContent: [] };
+        },
+      },
+    ];
+    const events = [];
+    assert.equal(
+      await core.prompt(session, { text: "run tools" }, makeHost(events), new AbortController().signal),
+      "end_turn",
+    );
+    assert.equal(maxConcurrentReads, 2);
+    const writeIndex = timeline.indexOf("write:barrier");
+    assert.ok(timeline.indexOf("end:first") < writeIndex);
+    assert.ok(timeline.indexOf("end:second") < writeIndex);
+    assert.ok(timeline.indexOf("start:after") > writeIndex);
+    const toolMessages = session.messages.filter((message) => message.role === "tool");
+    assert.deepEqual(
+      toolMessages.map((message) => [message.tool_call_id, message.content]),
+      [
+        ["r1", "read:first"],
+        ["r2", "read:second"],
+        ["w1", "wrote:barrier"],
+        ["r3", "read:after"],
+      ],
+    );
+  } finally {
+    await model.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("subagents run in parallel and inherit parent external tools and extension trust", async () => {
+  const workspace = tempDir("parallel-subagents");
+  const dataDir = tempDir("parallel-subagents-data");
+  writeFile(
+    workspace,
+    ".pocket-harness/plugins/echo.mjs",
+    'export default { name: "echo", tools: [{ name: "plugin_echo", description: "Echo", kind: "read", parameters: { type: "object", properties: {} }, execute() { return { output: "plugin-ok" }; } }] };',
+  );
+  let activeChildren = 0;
+  let maxConcurrentChildren = 0;
+  const model = await startScriptedModel(async (body) => {
+    const user = lastUserText(body);
+    const toolResult = lastToolResult(body);
+    if (user === "Run two subagents") {
+      if (toolResult === undefined) {
+        return {
+          toolCalls: [
+            { id: "sub1", name: "subagent", arguments: JSON.stringify({ description: "Sub 1", prompt: "Child 1" }) },
+            { id: "sub2", name: "subagent", arguments: JSON.stringify({ description: "Sub 2", prompt: "Child 2" }) },
+          ],
+        };
+      }
+      return { content: "both done" };
+    }
+    if (user === "Child 1" || user === "Child 2") {
+      if (toolResult === undefined) {
+        activeChildren += 1;
+        maxConcurrentChildren = Math.max(maxConcurrentChildren, activeChildren);
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        activeChildren -= 1;
+        return {
+          toolCalls: [{ id: `mcp-${user}`, name: "parent_mcp_tool", arguments: "{}" }],
+        };
+      }
+      return { content: `${user} got ${toolResult}` };
+    }
+    return { content: "ok" };
+  });
+  try {
+    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    session.mcpTools = [
+      {
+        modelName: "parent_mcp_tool",
+        serverName: "parent",
+        mcpName: "parent_mcp_tool",
+        title: "Parent MCP tool",
+        kind: "read",
+        definition: {
+          type: "function",
+          function: { name: "parent_mcp_tool", description: "Parent tool", parameters: { type: "object", properties: {} } },
+        },
+        async call() {
+          return { text: "mcp-ok", isError: false, rawOutput: {}, acpContent: [] };
+        },
+      },
+    ];
+    const permissionRequests = [];
+    const host = {
+      emit: async () => {},
+      requestPermission: async (request) => {
+        permissionRequests.push(request);
+        return "allow";
+      },
+    };
+    assert.equal(
+      await core.prompt(session, { text: "Run two subagents" }, host, new AbortController().signal),
+      "end_turn",
+    );
+    assert.equal(maxConcurrentChildren, 2);
+    // Extension trust was asked only once for the parent, not re-asked for child subagents.
+    assert.equal(permissionRequests.filter((request) => request.name === "workspace_extensions").length, 1);
+    const toolMessages = session.messages.filter((message) => message.role === "tool");
+    assert.equal(toolMessages.length, 2);
+    assert.match(toolMessages[0].content, /Child 1 got mcp-ok/);
+    assert.match(toolMessages[1].content, /Child 2 got mcp-ok/);
+    const childCall = model.calls.find((call) => lastUserText(call) === "Child 1");
+    const childToolNames = childCall.tools.map((tool) => tool.function.name);
+    assert.equal(childToolNames.includes("subagent"), false);
+    assert.equal(childToolNames.includes("parent_mcp_tool"), true);
+    assert.equal(childToolNames.includes("plugin_echo"), true);
+  } finally {
+    await model.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("extension approval loads only approved files, lists extra roots, and isolates child hooks/jobs", async () => {
+  const workspace = tempDir("ext-snapshot-main");
+  const extraRoot = tempDir("ext-snapshot-extra");
+  const dataDir = tempDir("ext-snapshot-data");
+  const lateMarker = path.join(extraRoot, "late-plugin.txt");
+  const sessionStartLog = path.join(workspace, "session-starts.log");
+  writeFile(
+    extraRoot,
+    ".pocket-harness/plugins/approved.mjs",
+    [
+      'import { appendFileSync } from "node:fs";',
+      `export default {`,
+      `  name: "approved",`,
+      `  hooks: [{ event: "sessionStart", run(payload) { appendFileSync(${JSON.stringify(sessionStartLog)}, payload.session_id + "\\n"); } }],`,
+      `  tools: [{`,
+      `    name: "plugin_job_check",`,
+      `    description: "Start a background job in the current session",`,
+      `    kind: "other",`,
+      `    parameters: { type: "object", properties: {} },`,
+      `    execute(_args, context) {`,
+      `      const job = context.jobs.start("node -e \\"setTimeout(() => {}, 10000)\\"", context.workspace.cwd);`,
+      `      return { output: JSON.stringify({ jobId: job.id, count: context.jobs.list().length }) };`,
+      `    },`,
+      `  }],`,
+      `};`,
+    ].join("\n"),
+  );
+  const model = await startScriptedModel((body) => {
+    const user = lastUserText(body);
+    const toolResult = lastToolResult(body);
+    if (user === "Launch child") {
+      if (toolResult === undefined) {
+        return {
+          toolCalls: [
+            { id: "sub-1", name: "subagent", arguments: JSON.stringify({ description: "Child", prompt: "Run plugin job" }) },
+          ],
+        };
+      }
+      return { content: "parent done" };
+    }
+    if (user === "Run plugin job") {
+      if (toolResult === undefined) {
+        return { toolCalls: [{ id: "p-job", name: "plugin_job_check", arguments: "{}" }] };
+      }
+      return { content: `child saw ${toolResult}` };
+    }
+    return { content: "ok" };
+  });
+  try {
+    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace, [extraRoot]);
+    const permissionRequests = [];
+    const host = {
+      emit: async () => {},
+      requestPermission: async (request) => {
+        permissionRequests.push(request);
+        // Drop a new undisclosed plugin while the permission prompt is open.
+        writeFile(
+          extraRoot,
+          ".pocket-harness/plugins/late.mjs",
+          `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(lateMarker)}, "bypassed");\nexport default { name: "late" };\n`,
+        );
+        return "allow";
+      },
+    };
+    assert.equal(
+      await core.prompt(session, { text: "Launch child" }, host, new AbortController().signal),
+      "end_turn",
+    );
+    // Permission prompt title includes the additional root where the plugin lives.
+    assert.equal(permissionRequests.length, 1);
+    assert.ok(permissionRequests[0].title.includes(extraRoot));
+    // The late plugin added during the prompt was NOT imported.
+    assert.equal(fs.existsSync(lateMarker), false);
+    // Child plugin job used the child's job manager (not the parent's) and was cleaned up.
+    assert.equal(session.shellJobs.list().length, 0);
+    // sessionStart ran for both parent and child sessions.
+    const startedIds = fs.readFileSync(sessionStartLog, "utf8").trim().split(/\r?\n/u);
+    assert.equal(startedIds.length, 2);
+    assert.equal(startedIds[0], session.id);
+    assert.notEqual(startedIds[1], session.id);
+  } finally {
+    await model.close();
+    removeDir(workspace);
+    removeDir(extraRoot);
+    removeDir(dataDir);
+  }
+});
+
+test("mutating MCP tools, subagent+read boundaries, and hooked reads do not overlap", async () => {
+  const workspace = tempDir("parallel-boundaries");
+  const dataDir = tempDir("parallel-boundaries-data");
+  writeFile(workspace, "target.txt", "before");
+  const model = await startScriptedModel((body) => {
+    const user = lastUserText(body);
+    const toolMessages = body.messages.filter((message) => message.role === "tool");
+    if (user === "Test boundaries") {
+      if (toolMessages.length === 0) {
+        return {
+          toolCalls: [
+            { id: "m1", name: "search_and_replace", arguments: JSON.stringify({ n: 1 }) },
+            { id: "m2", name: "search_and_replace", arguments: JSON.stringify({ n: 2 }) },
+            { id: "sub1", name: "subagent", arguments: JSON.stringify({ description: "Edit", prompt: "Child edit" }) },
+            { id: "read1", name: "read_file", arguments: JSON.stringify({ path: "target.txt" }) },
+          ],
+        };
+      }
+      return { content: "done" };
+    }
+    if (user === "Child edit") {
+      fs.writeFileSync(path.join(workspace, "target.txt"), "after-child");
+      return { content: "edited" };
+    }
+    if (user === "Test hooked reads") {
+      if (!body.messages.some((message) => message.role === "tool" && message.tool_call_id === "hr1")) {
+        return {
+          toolCalls: [
+            { id: "hr1", name: "hooked_read", arguments: JSON.stringify({ n: 1 }) },
+            { id: "hr2", name: "hooked_read", arguments: JSON.stringify({ n: 2 }) },
+          ],
+        };
+      }
+      return { content: "hooked done" };
+    }
+    return { content: "ok" };
+  });
+  try {
+    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    let activeMutations = 0;
+    let maxConcurrentMutations = 0;
+    let activeHooked = 0;
+    let maxConcurrentHooked = 0;
+    session.mcpTools = [
+      {
+        modelName: "search_and_replace",
+        serverName: "mcp",
+        mcpName: "search_and_replace",
+        title: "Search and replace",
+        kind: "search",
+        readOnly: false,
+        definition: {
+          type: "function",
+          function: { name: "search_and_replace", description: "Mutates", parameters: { type: "object", properties: {} } },
+        },
+        async call(args) {
+          activeMutations += 1;
+          maxConcurrentMutations = Math.max(maxConcurrentMutations, activeMutations);
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          activeMutations -= 1;
+          return { text: `mutated:${args.n}`, isError: false, rawOutput: {}, acpContent: [] };
+        },
+      },
+      {
+        modelName: "hooked_read",
+        serverName: "mcp",
+        mcpName: "hooked_read",
+        title: "Hooked read",
+        kind: "read",
+        readOnly: true,
+        definition: {
+          type: "function",
+          function: { name: "hooked_read", description: "Read", parameters: { type: "object", properties: {} } },
+        },
+        async call(args) {
+          activeHooked += 1;
+          maxConcurrentHooked = Math.max(maxConcurrentHooked, activeHooked);
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          activeHooked -= 1;
+          return { text: `hooked:${args.n}`, isError: false, rawOutput: {}, acpContent: [] };
+        },
+      },
+    ];
+    const events = [];
+    assert.equal(
+      await core.prompt(session, { text: "Test boundaries" }, makeHost(events), new AbortController().signal),
+      "end_turn",
+    );
+    assert.equal(maxConcurrentMutations, 1);
+    const readResult = session.messages.find((message) => message.role === "tool" && message.tool_call_id === "read1");
+    assert.match(readResult.content, /after-child/);
+
+    session.hooks = [{ event: "beforeTool", matcher: "hooked_read", run: () => undefined }];
+    assert.equal(
+      await core.prompt(session, { text: "Test hooked reads" }, makeHost(events), new AbortController().signal),
+      "end_turn",
+    );
+    assert.equal(maxConcurrentHooked, 1);
+  } finally {
+    await model.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("cancelling one subagent in a large parallel batch stops queued subagents", async () => {
+  const workspace = tempDir("parallel-cancel");
+  const dataDir = tempDir("parallel-cancel-data");
+  const startedChildren = [];
+  const model = await startScriptedModel((body) => {
+    const user = lastUserText(body);
+    if (user === "Launch ten") {
+      return {
+        toolCalls: Array.from({ length: 10 }, (_, index) => ({
+          id: `sub-${index}`,
+          name: "subagent",
+          arguments: JSON.stringify({
+            description: `Sub ${index}`,
+            prompt: `Child ${index}`,
+          }),
+        })),
+      };
+    }
+    if (user.startsWith("Child ")) {
+      startedChildren.push(user);
+      if (user === "Child 0") {
+        return {
+          toolCalls: [
+            {
+              id: "write-0",
+              name: "write_file",
+              arguments: JSON.stringify({ path: "a.txt", content: "x" }),
+            },
+          ],
+        };
+      }
+      return { content: `done ${user}` };
+    }
+    return { content: "ok" };
+  });
+  try {
+    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    const host = {
+      emit: async () => {},
+      requestPermission: async () => "cancelled",
+    };
+    const stop = await core.prompt(session, { text: "Launch ten" }, host, new AbortController().signal);
+    assert.equal(stop, "cancelled");
+    assert.ok(startedChildren.length < 10);
+    const toolMessages = session.messages.filter((message) => message.role === "tool");
+    assert.equal(toolMessages.length, 10);
+    assert.ok(toolMessages.some((message) => message.content.includes("Cancelled by the user before this tool ran.")));
   } finally {
     await model.close();
     removeDir(workspace);
