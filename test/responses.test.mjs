@@ -356,7 +356,7 @@ test("responses API maps input, images, tools, reasoning, streams output, and ha
       assert.equal(body.model, "fake-model");
       assert.equal(body.instructions, "system instructions");
       assert.equal(body.max_output_tokens, 321);
-      assert.equal(body.store, false);
+      assert.equal(body.store, true);
       assert.deepEqual(body.reasoning, { effort: "high", summary: "auto" });
       assert.equal(body.tools.length, 1);
       assert.equal(body.tools[0].type, "function");

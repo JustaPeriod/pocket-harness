@@ -1,0 +1,1171 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as http from "node:http";
+import * as os from "node:os";
+import * as path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+import { ModelCatalog } from "../dist/catalog.js";
+import { resolveKeepRecentTokens, resolveSummaryMaxTokens } from "../dist/context.js";
+import { registerRunningAgent } from "../dist/runningAgents.js";
+import { startConfigUiServer } from "../dist/configUi.js";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CLI = path.join(ROOT, "dist", "cli.js");
+
+function makeTempDirs() {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "ph-config-ui-"));
+  const projectDir = path.join(base, "project");
+  const userDir = path.join(base, "user");
+  fs.mkdirSync(projectDir, { recursive: true });
+  fs.mkdirSync(userDir, { recursive: true });
+  return {
+    base,
+    projectDir,
+    userDir,
+    cleanup() {
+      fs.rmSync(base, { recursive: true, force: true });
+    },
+  };
+}
+
+async function apiFetch(server, pathname, options = {}) {
+  const headers = {
+    "Content-Type": "application/json",
+    "X-Pocket-Harness-Token": server.token,
+    ...(options.headers ?? {}),
+  };
+  const res = await fetch(`${server.url.replace(/\/$/, "")}${pathname}`, {
+    ...options,
+    headers,
+  });
+  const body = await res.json().catch(() => ({}));
+  return { status: res.status, body };
+}
+
+test("config UI serves HTML and enforces session token and Host header", async () => {
+  const dirs = makeTempDirs();
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {},
+  });
+
+  try {
+    const htmlRes = await fetch(server.url);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.ok(html.includes("Pocket Harness Settings"));
+    assert.ok(html.includes(server.token));
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/u.exec(html);
+    assert.ok(scriptMatch, "Expected inline script block in HTML");
+    assert.doesNotThrow(() => new Function(scriptMatch[1]));
+
+    // Missing token -> 403
+    const noToken = await fetch(`${server.url}api/config`);
+    assert.equal(noToken.status, 403);
+
+    // Wrong token -> 403
+    const badToken = await fetch(`${server.url}api/config`, {
+      headers: { "X-Pocket-Harness-Token": "wrong-token" },
+    });
+    assert.equal(badToken.status, 403);
+
+    // Spoofed Host header -> 403
+    const spoofedStatus = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: server.port,
+          path: "/api/config",
+          method: "GET",
+          headers: {
+            Host: "evil.example:80",
+            "X-Pocket-Harness-Token": server.token,
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(spoofedStatus, 403);
+  } finally {
+    await server.close();
+    dirs.cleanup();
+  }
+});
+
+test("config UI saves settings, preserves unknown keys, and validates hostile inputs", async () => {
+  const dirs = makeTempDirs();
+  const personalPath = path.join(dirs.userDir, "config.json");
+  fs.writeFileSync(personalPath, JSON.stringify({ customNote: "keep-me", model: "old-model" }, null, 2));
+
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {},
+  });
+
+  try {
+    // Reject bad URL protocol
+    const badUrl = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        values: { baseUrl: "javascript:alert(1)" },
+      }),
+    });
+    assert.equal(badUrl.status, 400);
+
+    // Reject out-of-range numbers and malformed JSON
+    const badNums = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        values: {
+          requestRetries: 99,
+          temperature: 5,
+          compactBuffer: "150%",
+          extraHeaders: "{not json",
+        },
+      }),
+    });
+    assert.equal(badNums.status, 400);
+
+    // Reject non-string value in extraHeaders
+    const badHeaders = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        values: { extraHeaders: { "X-Num": 123 } },
+      }),
+    });
+    assert.equal(badHeaders.status, 400);
+
+    // Reject invalid scope
+    const badScope = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({ scope: "global", values: {} }),
+    });
+    assert.equal(badScope.status, 400);
+
+    // Reject oversized body (>2MB)
+    const huge = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({ scope: "personal", values: { user: "a".repeat(2.5 * 1024 * 1024) } }),
+    });
+    assert.equal(huge.status, 400);
+
+    // Valid save
+    const saved = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        values: {
+          baseUrl: "https://api.example.com/v1",
+          apiKey: "sk-test-123",
+          model: "gpt-test",
+          apiStyle: "responses",
+          reasoningEffort: "high",
+          compactBuffer: "20%",
+          keepRecentTokens: "10%",
+          summaryMaxTokens: "3%",
+          maxSteps: 45,
+          requestRetries: "5",
+          compactionModel: "fast-a, fast-b",
+          extraHeaders: '{"X-App": "pocket"}',
+          debug: true,
+        },
+      }),
+    });
+    assert.equal(saved.status, 200);
+    assert.deepEqual(saved.body.issues, []);
+
+    const onDisk = JSON.parse(fs.readFileSync(personalPath, "utf8"));
+    assert.equal(onDisk.customNote, "keep-me");
+    assert.equal(onDisk.baseUrl, "https://api.example.com/v1");
+    assert.equal(onDisk.apiKey, "sk-test-123");
+    assert.equal(onDisk.model, "gpt-test");
+    assert.equal(onDisk.apiStyle, "responses");
+    assert.equal(onDisk.compactBuffer, "20%");
+    assert.equal(onDisk.keepRecentTokens, "10%");
+    assert.equal(onDisk.summaryMaxTokens, "3%");
+    assert.equal(resolveKeepRecentTokens(200000, onDisk.keepRecentTokens), 20000);
+    assert.equal(resolveSummaryMaxTokens(200000, 20000, onDisk.summaryMaxTokens), 6000);
+    assert.equal(onDisk.maxSteps, 45);
+    assert.equal(onDisk.requestRetries, 5);
+    assert.deepEqual(onDisk.compactionModel, ["fast-a", "fast-b"]);
+    assert.deepEqual(onDisk.extraHeaders, { "X-App": "pocket" });
+    assert.equal(onDisk.debug, true);
+  } finally {
+    await server.close();
+    dirs.cleanup();
+  }
+});
+
+test("config UI reports overrides and safely removes specific .env overrides", async () => {
+  const dirs = makeTempDirs();
+  const dotEnvPath = path.join(dirs.projectDir, ".env");
+  fs.writeFileSync(
+    dotEnvPath,
+    [
+      "# Project settings",
+      "POCKET_HARNESS_MODEL=env-model",
+      "POCKET_HARNESS_BASE_URL=https://override.example/v1",
+      "UNRELATED_KEY=stay-put",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: { POCKET_HARNESS_API_KEY: "from-shell-env" },
+  });
+
+  try {
+    const initial = await apiFetch(server, "/api/config");
+    assert.equal(initial.status, 200);
+    assert.equal(initial.body.sources.apiKey.source, "env");
+    assert.equal(initial.body.sources.apiKey.canClearDotEnv, false);
+    assert.equal(initial.body.sources.model.source, "project-dotenv");
+    assert.equal(initial.body.sources.model.canClearDotEnv, true);
+
+    const cleared = await apiFetch(server, "/api/clear-dotenv-override", {
+      method: "POST",
+      body: JSON.stringify({ scope: "project", key: "model" }),
+    });
+    assert.equal(cleared.status, 200);
+    assert.equal(cleared.body.sources.model.source, "default");
+
+    const updatedEnv = fs.readFileSync(dotEnvPath, "utf8");
+    assert.ok(!updatedEnv.includes("POCKET_HARNESS_MODEL"));
+    assert.ok(updatedEnv.includes("# Project settings"));
+    assert.ok(updatedEnv.includes("POCKET_HARNESS_BASE_URL=https://override.example/v1"));
+    assert.ok(updatedEnv.includes("UNRELATED_KEY=stay-put"));
+  } finally {
+    await server.close();
+    dirs.cleanup();
+  }
+});
+
+test("config UI tests provider connection and handles shutdown cleanly", async () => {
+  const dirs = makeTempDirs();
+
+  // Fake provider /models server
+  let providerMode = "ok";
+  const providerServer = http.createServer((req, res) => {
+    if (providerMode === "error") {
+      res.writeHead(401, { "Content-Type": "text/plain" });
+      res.end("Unauthorized");
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        data: [
+          { id: "alpha-1", context_length: 128000 },
+          { id: "beta-2", context_length: 64000 },
+        ],
+      }),
+    );
+  });
+  await new Promise((resolve) => providerServer.listen(0, "127.0.0.1", resolve));
+  const providerPort = providerServer.address().port;
+
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {},
+  });
+
+  try {
+    const okRes = await apiFetch(server, "/api/test-connection", {
+      method: "POST",
+      body: JSON.stringify({
+        config: {
+          baseUrl: `http://127.0.0.1:${providerPort}/v1`,
+          apiKey: "test-key",
+          apiStyle: "chat",
+        },
+      }),
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.body.ok, true);
+    assert.deepEqual(
+      okRes.body.models.map((m) => m.id),
+      ["alpha-1", "beta-2"],
+    );
+
+    providerMode = "error";
+    const errRes = await apiFetch(server, "/api/test-connection", {
+      method: "POST",
+      body: JSON.stringify({
+        config: {
+          baseUrl: `http://127.0.0.1:${providerPort}/v1`,
+          apiKey: "bad-key",
+          apiStyle: "chat",
+        },
+      }),
+    });
+    assert.equal(errRes.status, 502);
+    assert.ok(typeof errRes.body.error === "string" && errRes.body.error.includes("401"));
+
+    // Shutdown endpoint closes server cleanly
+    const shut = await apiFetch(server, "/api/shutdown", { method: "POST", body: "{}" });
+    assert.equal(shut.status, 200);
+    await server.waitUntilClosed();
+  } finally {
+    await new Promise((resolve) => providerServer.close(resolve));
+    await server.close();
+    dirs.cleanup();
+  }
+});
+
+test("CLI config --no-open starts helper and rejects invalid --port", async () => {
+  // Invalid port fails fast
+  const badPort = await new Promise((resolve) => {
+    const child = spawn(process.execPath, [CLI, "config", "--no-open", "--port", "99999"], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (d) => (stderr += d.toString()));
+    child.on("close", (code) => resolve({ code, stderr }));
+  });
+  assert.notEqual(badPort.code, 0);
+  assert.ok(badPort.stderr.includes("--port"));
+
+  // Valid launch prints local URL and responds to GET /
+  const child = spawn(process.execPath, [CLI, "config", "--no-open"], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  try {
+    const url = await new Promise((resolve, reject) => {
+      let stdout = "";
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for config UI URL")), 8000);
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk.toString();
+        const match = /(http:\/\/127\.0\.0\.1:\d+\/)/.exec(stdout);
+        if (match) {
+          clearTimeout(timer);
+          resolve(match[1]);
+        }
+      });
+      child.on("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Exited early with code ${code}: ${stdout}`));
+      });
+    });
+
+    const res = await fetch(url);
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.ok(html.includes("Pocket Harness Settings"));
+  } finally {
+    child.kill();
+    await new Promise((resolve) => child.on("close", resolve));
+  }
+});
+
+test("config UI refuses to overwrite malformed config.json", async () => {
+  const dirs = makeTempDirs();
+  const personalPath = path.join(dirs.userDir, "config.json");
+  const brokenContent = "{ not valid json";
+  fs.writeFileSync(personalPath, brokenContent, "utf8");
+
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {},
+  });
+
+  try {
+    const res = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        values: { model: "new-model" },
+      }),
+    });
+    assert.equal(res.status, 409);
+    assert.equal(fs.readFileSync(personalPath, "utf8"), brokenContent);
+  } finally {
+    await server.close();
+    dirs.cleanup();
+  }
+});
+
+test("config UI preserves meaningful empty lists and objects on save", async () => {
+  const dirs = makeTempDirs();
+  const projectPath = path.join(dirs.projectDir, "config.json");
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {},
+  });
+
+  try {
+    const saved = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "project",
+        values: {
+          sessionIdHeaders: "",
+          trustedExtensionDirs: [],
+          extraHeaders: {},
+          extraBody: "{}",
+          compactionModels: {},
+          modelRoles: {},
+          modelEfforts: {},
+        },
+      }),
+    });
+    assert.equal(saved.status, 200);
+    const onDisk = JSON.parse(fs.readFileSync(projectPath, "utf8"));
+    assert.deepEqual(onDisk.sessionIdHeaders, []);
+    assert.deepEqual(onDisk.trustedExtensionDirs, []);
+    assert.deepEqual(onDisk.extraHeaders, {});
+    assert.deepEqual(onDisk.extraBody, {});
+    assert.deepEqual(onDisk.compactionModels, {});
+    assert.deepEqual(onDisk.modelRoles, {});
+    assert.deepEqual(onDisk.modelEfforts, {});
+  } finally {
+    await server.close();
+    dirs.cleanup();
+  }
+});
+
+test("config UI normalizes env values, ignores JSON-only env vars, and matches empty env precedence", async () => {
+  const dirs = makeTempDirs();
+  fs.writeFileSync(
+    path.join(dirs.projectDir, ".env"),
+    "POCKET_HARNESS_MODEL=from-dotenv\nPOCKET_HARNESS_AUTO_COMPACT=false\nPOCKET_HARNESS_MODEL_ROLES={\"a\":[\"b\"]}\n",
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(dirs.userDir, "config.json"),
+    JSON.stringify({ model: "from-json", apiStyle: "responses" }),
+    "utf8",
+  );
+
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {
+      POCKET_HARNESS_MODEL: "",
+      POCKET_HARNESS_MODEL_ROLES: '{"env":["nope"]}',
+      POCKET_HARNESS_COMPACTION_MODELS: '{"a":["b"]}',
+      POCKET_HARNESS_MODEL_EFFORTS: '{"a":["low"]}',
+    },
+  });
+
+  try {
+    const state = await apiFetch(server, "/api/config");
+    assert.equal(state.status, 200);
+    // Empty process env blocks .env and falls through to JSON
+    assert.equal(state.body.effective.model, "from-json");
+    assert.equal(state.body.sources.model.source, "personal-json");
+    // Boolean from .env is normalized to a real boolean
+    assert.strictEqual(state.body.effective.autoCompact, false);
+    // JSON-only keys ignore env and .env
+    assert.equal(state.body.sources.modelRoles.source, "default");
+    assert.equal(state.body.effective.modelRoles, undefined);
+    assert.equal(state.body.sources.compactionModels.source, "default");
+    assert.equal(state.body.sources.modelEfforts.source, "default");
+  } finally {
+    await server.close();
+    dirs.cleanup();
+  }
+});
+
+test("config UI connection test respects higher-priority overrides over lower-scope draft", async () => {
+  const dirs = makeTempDirs();
+  const hits = [];
+  const effectiveProvider = http.createServer((req, res) => {
+    hits.push({ url: req.url, auth: req.headers.authorization });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: "effective-model" }] }));
+  });
+  await new Promise((resolve) => effectiveProvider.listen(0, "127.0.0.1", resolve));
+  const effectivePort = effectiveProvider.address().port;
+
+  const wrongHits = [];
+  const wrongProvider = http.createServer((req, res) => {
+    wrongHits.push({ url: req.url, auth: req.headers.authorization });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: "wrong-model" }] }));
+  });
+  await new Promise((resolve) => wrongProvider.listen(0, "127.0.0.1", resolve));
+  const wrongPort = wrongProvider.address().port;
+
+  fs.writeFileSync(
+    path.join(dirs.projectDir, "config.json"),
+    JSON.stringify({
+      baseUrl: `http://127.0.0.1:${effectivePort}/v1`,
+      apiKey: "project-key",
+    }),
+    "utf8",
+  );
+
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {},
+  });
+
+  try {
+    const res = await apiFetch(server, "/api/test-connection", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        draft: {
+          baseUrl: `http://127.0.0.1:${wrongPort}/v1`,
+          apiKey: "personal-draft-key",
+        },
+      }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(wrongHits.length, 0);
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].auth, "Bearer project-key");
+    assert.deepEqual(
+      res.body.models.map((m) => m.id),
+      ["effective-model"],
+    );
+  } finally {
+    await new Promise((resolve) => effectiveProvider.close(resolve));
+    await new Promise((resolve) => wrongProvider.close(resolve));
+    await server.close();
+    dirs.cleanup();
+  }
+});
+
+test("config UI loads and filters models.dev provider catalog and falls back gracefully offline", async () => {
+  const dirs = makeTempDirs();
+  let catalogMode = "ok";
+  const catalogServer = http.createServer((req, res) => {
+    if (catalogMode === "error") {
+      res.writeHead(503, { "Content-Type": "text/plain" });
+      res.end("Service Unavailable");
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        openai: {
+          id: "openai",
+          name: "OpenAI",
+          npm: "@ai-sdk/openai",
+          env: ["OPENAI_API_KEY"],
+          doc: "https://platform.openai.com/docs/models",
+          models: {
+            "gpt-5": { id: "gpt-5", name: "GPT-5", reasoning: true, limit: { context: 400000 } },
+          },
+        },
+        anthropic: {
+          id: "anthropic",
+          name: "Anthropic",
+          npm: "@ai-sdk/anthropic",
+          api: "https://api.anthropic.com/v1",
+          models: {
+            "claude-4": { id: "claude-4", name: "Claude 4" },
+          },
+        },
+        "custom-cloud": {
+          id: "custom-cloud",
+          name: "Acme AI",
+          npm: "@ai-sdk/openai-compatible",
+          api: "https://api.acme.example/v1",
+          models: {
+            "acme-fast": { id: "acme-fast", name: "Acme Fast", limit: { context: 128000 } },
+          },
+        },
+      }),
+    );
+  });
+  await new Promise((resolve) => catalogServer.listen(0, "127.0.0.1", resolve));
+  const catalogPort = catalogServer.address().port;
+
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {},
+    providerCatalogUrl: `http://127.0.0.1:${catalogPort}/api.json`,
+  });
+
+  try {
+    const res = await apiFetch(server, "/api/providers");
+    assert.equal(res.status, 200);
+    assert.equal(res.body.source, "models.dev");
+    const ids = res.body.providers.map((p) => p.id);
+    // OpenAI included with built-in baseUrl fallback and responses style
+    assert.ok(ids.includes("openai"));
+    const openai = res.body.providers.find((p) => p.id === "openai");
+    assert.equal(openai.baseUrl, "https://api.openai.com/v1");
+    assert.equal(openai.apiStyle, "responses");
+    assert.equal(openai.models[0].id, "gpt-5");
+    assert.equal(openai.models[0].contextLength, 400000);
+    // Compatible provider included
+    assert.ok(ids.includes("custom-cloud"));
+    // Incompatible native-only provider excluded
+    assert.ok(!ids.includes("anthropic"));
+    // Built-in local providers always available
+    assert.ok(ids.includes("ollama-local"));
+    assert.ok(ids.includes("lmstudio-local"));
+
+    // Offline fallback on refresh=1 when catalog fails
+    catalogMode = "error";
+    const fallbackRes = await apiFetch(server, "/api/providers?refresh=1");
+    assert.equal(fallbackRes.status, 200);
+    assert.equal(fallbackRes.body.source, "fallback");
+    assert.ok(fallbackRes.body.providers.some((p) => p.id === "openai"));
+  } finally {
+    await new Promise((resolve) => catalogServer.close(resolve));
+    await server.close();
+    dirs.cleanup();
+  }
+});
+
+test("config UI enriches live provider models with models.dev details without overwriting provider values", async () => {
+  const dirs = makeTempDirs();
+  const catalogServer = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        openai: {
+          id: "openai",
+          name: "OpenAI",
+          npm: "@ai-sdk/openai",
+          models: {
+            "gpt-5": {
+              id: "gpt-5",
+              name: "GPT-5 Flagship",
+              reasoning: true,
+              reasoning_options: [{ type: "effort", values: ["none", "low", "medium", "high", "xhigh"] }],
+              attachment: true,
+              tool_call: true,
+              structured_output: true,
+              temperature: false,
+              modalities: { input: ["text", "image", "pdf"], output: ["text"] },
+              limit: { context: 400000, input: 350000, output: 128000 },
+              cost: { input: 5, output: 30, cache_read: 0.5 },
+            },
+          },
+        },
+        deepseek: {
+          id: "deepseek",
+          name: "DeepSeek",
+          npm: "@ai-sdk/openai-compatible",
+          api: "https://api.deepseek.com/v1",
+          models: {
+            "deepseek-r1": {
+              id: "deepseek-r1",
+              name: "DeepSeek R1",
+              reasoning: true,
+              limit: { context: 128000, output: 32768 },
+            },
+          },
+        },
+      }),
+    );
+  });
+  await new Promise((resolve) => catalogServer.listen(0, "127.0.0.1", resolve));
+  const catalogPort = catalogServer.address().port;
+
+  const providerServer = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        data: [
+          { id: "gpt-5" },
+          { id: "vendor/deepseek-r1", context_length: 65536 },
+        ],
+      }),
+    );
+  });
+  await new Promise((resolve) => providerServer.listen(0, "127.0.0.1", resolve));
+  const providerPort = providerServer.address().port;
+
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {},
+    providerCatalogUrl: `http://127.0.0.1:${catalogPort}/api.json`,
+  });
+
+  try {
+    const res = await apiFetch(server, "/api/test-connection", {
+      method: "POST",
+      body: JSON.stringify({
+        config: {
+          baseUrl: `http://127.0.0.1:${providerPort}/v1`,
+          apiKey: "test-key",
+        },
+      }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.enrichedCount, 2);
+
+    const gpt5 = res.body.models.find((m) => m.id === "gpt-5");
+    assert.equal(gpt5.name, "GPT-5 Flagship");
+    assert.equal(gpt5.contextLength, 400000);
+    assert.equal(gpt5.inputLimit, 350000);
+    assert.equal(gpt5.maxOutputTokens, 128000);
+    assert.equal(gpt5.reasoning, true);
+    assert.deepEqual(gpt5.supportedEfforts, ["off", "low", "medium", "high", "xhigh"]);
+    assert.equal(gpt5.attachment, true);
+    assert.equal(gpt5.toolCall, true);
+    assert.equal(gpt5.structuredOutput, true);
+    assert.equal(gpt5.temperature, false);
+    assert.deepEqual(gpt5.inputModalities, ["text", "image", "pdf"]);
+    assert.equal(gpt5.supportsImages, true);
+    assert.deepEqual(gpt5.cost, { input: 5, output: 30, cacheRead: 0.5 });
+    assert.equal(gpt5.enrichedFromModelsDev, true);
+
+    const r1 = res.body.models.find((m) => m.id === "vendor/deepseek-r1");
+    assert.equal(r1.name, "DeepSeek R1");
+    // Preserves provider-reported context length instead of overwriting it
+    assert.equal(r1.contextLength, 65536);
+    assert.equal(r1.maxOutputTokens, 32768);
+    assert.equal(r1.reasoning, true);
+  } finally {
+    await new Promise((resolve) => catalogServer.close(resolve));
+    await new Promise((resolve) => providerServer.close(resolve));
+    await server.close();
+    dirs.cleanup();
+  }
+});
+
+test("config UI tests selected model live and restricts advertised models when availableModels is saved", async () => {
+  const dirs = makeTempDirs();
+  let modelMode = "ok";
+  let lastTestedModel = "";
+  let lastTestBody = null;
+  const providerServer = http.createServer(async (req, res) => {
+    if (req.method === "GET" && req.url?.endsWith("/models")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            { id: "alpha-1", context_length: 128000 },
+            { id: "beta-2", context_length: 64000 },
+          ],
+        }),
+      );
+      return;
+    }
+    let raw = "";
+    for await (const chunk of req) raw += chunk.toString();
+    const body = raw ? JSON.parse(raw) : {};
+    lastTestedModel = body.model ?? "";
+    lastTestBody = body;
+    if (modelMode === "error") {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Model not found" } }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.end(
+      `data: ${JSON.stringify({
+        choices: [{ delta: { content: "OK." }, finish_reason: "stop" }],
+      })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise((resolve) => providerServer.listen(0, "127.0.0.1", resolve));
+  const providerPort = providerServer.address().port;
+  const baseUrl = `http://127.0.0.1:${providerPort}/v1`;
+
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {},
+  });
+
+  try {
+    // Missing model -> 400
+    const missing = await apiFetch(server, "/api/test-model", {
+      method: "POST",
+      body: JSON.stringify({ config: { baseUrl, apiKey: "k" } }),
+    });
+    assert.equal(missing.status, 400);
+
+    // Working model -> 200 with replyPreview, forwarding modelCatalog maxTokensField, serviceTier, providerRouting
+    const okRes = await apiFetch(server, "/api/test-model", {
+      method: "POST",
+      body: JSON.stringify({
+        config: {
+          baseUrl,
+          apiKey: "k",
+          model: "alpha-1",
+          apiStyle: "chat",
+          serviceTier: "priority",
+          providerRouting: { order: ["acme"], allow_fallbacks: false },
+          modelCatalog: {
+            "alpha-1": { maxTokensField: "max_completion_tokens" },
+          },
+        },
+      }),
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.body.ok, true);
+    assert.equal(okRes.body.model, "alpha-1");
+    assert.equal(lastTestedModel, "alpha-1");
+    assert.equal(lastTestBody.max_completion_tokens, 128);
+    assert.equal(lastTestBody.max_tokens, undefined);
+    assert.equal(lastTestBody.service_tier, "priority");
+    assert.deepEqual(lastTestBody.provider, { order: ["acme"], allow_fallbacks: false });
+    assert.equal(okRes.body.replyPreview, "OK.");
+
+    // Get models ignores saved availableModels restriction so all live models stay discoverable
+    const getAllRes = await apiFetch(server, "/api/test-connection", {
+      method: "POST",
+      body: JSON.stringify({
+        config: { baseUrl, apiKey: "k", model: "alpha-1", availableModels: ["alpha-1"] },
+      }),
+    });
+    assert.equal(getAllRes.status, 200);
+    assert.deepEqual(
+      getAllRes.body.models.map((m) => m.id),
+      ["alpha-1", "beta-2"],
+    );
+
+    // Failing model -> 502
+    modelMode = "error";
+    const errRes = await apiFetch(server, "/api/test-model", {
+      method: "POST",
+      body: JSON.stringify({
+        config: { baseUrl, apiKey: "k", model: "missing-model", apiStyle: "chat" },
+      }),
+    });
+    assert.equal(errRes.status, 502);
+    assert.ok(errRes.body.error.includes("Model not found"));
+
+    // ModelCatalog restricts advertised models when availableModels is set (Save only selected model)
+    const restrictedCatalog = new ModelCatalog({
+      baseUrl,
+      apiKey: "k",
+      model: "alpha-1",
+      availableModels: ["alpha-1"],
+      apiStyle: "chat",
+      apiKeyHeader: "Authorization",
+      apiKeyPrefix: "Bearer ",
+      maxTokensField: "max_tokens",
+      includeStreamUsage: true,
+      responsesPreviousResponseId: false,
+      replayReasoningItems: true,
+      sessionIdHeaders: [],
+      extraHeaders: {},
+      extraBody: {},
+      chatExtraBody: {},
+      responsesExtraBody: {},
+      requestRetries: 0,
+      requestRetryDelayMs: 0,
+      reasoningEffort: undefined,
+      compactionModel: [],
+      compactionModels: {},
+      modelRoles: {},
+      compactionEffort: "inherit",
+      modelEfforts: {},
+      contextWindow: undefined,
+      autoCompact: true,
+      precomputeCompaction: true,
+      compactBuffer: undefined,
+      archivedMessageLimit: 200,
+      keepRecentTokens: undefined,
+      summaryMaxTokens: undefined,
+      maxSteps: 32,
+      maxTokens: undefined,
+      temperature: undefined,
+      requestTimeoutMs: 30000,
+      shellTimeoutMs: 30000,
+      webSearchUrl: "https://html.duckduckgo.com/html/?q={query}",
+      dataDir: dirs.userDir,
+      debug: false,
+    });
+    const restricted = await restrictedCatalog.ensureLoaded();
+    assert.deepEqual(
+      restricted.map((m) => m.id),
+      ["alpha-1"],
+    );
+    assert.equal(restricted[0].contextLength, 128000);
+
+    // Without availableModels (Save all models), all provider models are advertised
+    const openCatalog = new ModelCatalog({
+      baseUrl,
+      apiKey: "k",
+      model: "alpha-1",
+      apiStyle: "chat",
+      apiKeyHeader: "Authorization",
+      apiKeyPrefix: "Bearer ",
+      maxTokensField: "max_tokens",
+      includeStreamUsage: true,
+      responsesPreviousResponseId: false,
+      replayReasoningItems: true,
+      sessionIdHeaders: [],
+      extraHeaders: {},
+      extraBody: {},
+      chatExtraBody: {},
+      responsesExtraBody: {},
+      requestRetries: 0,
+      requestRetryDelayMs: 0,
+      reasoningEffort: undefined,
+      compactionModel: [],
+      compactionModels: {},
+      modelRoles: {},
+      compactionEffort: "inherit",
+      modelEfforts: {},
+      contextWindow: undefined,
+      autoCompact: true,
+      precomputeCompaction: true,
+      compactBuffer: undefined,
+      archivedMessageLimit: 200,
+      keepRecentTokens: undefined,
+      summaryMaxTokens: undefined,
+      maxSteps: 32,
+      maxTokens: undefined,
+      temperature: undefined,
+      requestTimeoutMs: 30000,
+      shellTimeoutMs: 30000,
+      webSearchUrl: "https://html.duckduckgo.com/html/?q={query}",
+      dataDir: dirs.userDir,
+      debug: false,
+    });
+    const allModels = await openCatalog.ensureLoaded();
+    assert.deepEqual(
+      allModels.map((m) => m.id),
+      ["alpha-1", "beta-2"],
+    );
+
+    // Saved modelCatalog fills missing metadata on bare live models and when /models fails
+    const savedCatRes = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        values: {
+          baseUrl,
+          apiKey: "k",
+          model: "alpha-1",
+          modelCatalog: {
+            "alpha-1": {
+              name: "Alpha Flagship",
+              contextLength: 256000,
+              inputLimit: 200000,
+              maxOutputTokens: 32768,
+              reasoning: true,
+              supportedEfforts: ["off", "low", "high"],
+              attachment: true,
+              toolCall: true,
+              structuredOutput: true,
+              temperature: true,
+              inputModalities: ["text", "image"],
+              outputModalities: ["text"],
+              supportsImages: true,
+              cost: { input: 2, output: 8, cacheRead: 0.2 },
+            },
+            "beta-2": {
+              name: "Beta Fast",
+              contextLength: 64000,
+              maxOutputTokens: 8192,
+              reasoning: false,
+            },
+          },
+        },
+      }),
+    });
+    assert.equal(savedCatRes.status, 200);
+    const savedJson = JSON.parse(fs.readFileSync(path.join(dirs.userDir, "config.json"), "utf8"));
+    assert.equal(savedJson.modelCatalog["alpha-1"].maxOutputTokens, 32768);
+    assert.equal(savedJson.modelCatalog["beta-2"].reasoning, false);
+
+    const enrichedRuntimeCatalog = new ModelCatalog({
+      baseUrl,
+      apiKey: "k",
+      model: "alpha-1",
+      modelCatalog: savedJson.modelCatalog,
+      apiStyle: "chat",
+      apiKeyHeader: "Authorization",
+      apiKeyPrefix: "Bearer ",
+      maxTokensField: "max_tokens",
+      includeStreamUsage: true,
+      responsesPreviousResponseId: false,
+      replayReasoningItems: true,
+      sessionIdHeaders: [],
+      extraHeaders: {},
+      extraBody: {},
+      chatExtraBody: {},
+      responsesExtraBody: {},
+      requestRetries: 0,
+      requestRetryDelayMs: 0,
+      reasoningEffort: undefined,
+      compactionModel: [],
+      compactionModels: {},
+      modelRoles: {},
+      compactionEffort: "inherit",
+      modelEfforts: {},
+      contextWindow: undefined,
+      autoCompact: true,
+      precomputeCompaction: true,
+      compactBuffer: undefined,
+      archivedMessageLimit: 200,
+      keepRecentTokens: undefined,
+      summaryMaxTokens: undefined,
+      maxSteps: 32,
+      maxTokens: undefined,
+      temperature: undefined,
+      requestTimeoutMs: 30000,
+      shellTimeoutMs: 30000,
+      webSearchUrl: "https://html.duckduckgo.com/html/?q={query}",
+      dataDir: dirs.userDir,
+      debug: false,
+    });
+    const runtimeModels = await enrichedRuntimeCatalog.ensureLoaded();
+    const alpha = runtimeModels.find((m) => m.id === "alpha-1");
+    const beta = runtimeModels.find((m) => m.id === "beta-2");
+    assert.equal(alpha.name, "Alpha Flagship");
+    // Saved modelCatalog overrides live provider values when explicitly set
+    assert.equal(alpha.contextLength, 256000);
+    assert.equal(alpha.inputLimit, 200000);
+    assert.equal(alpha.maxOutputTokens, 32768);
+    assert.deepEqual(alpha.supportedEfforts, ["off", "low", "high"]);
+    assert.equal(alpha.supportsImages, true);
+    assert.equal(alpha.toolCall, true);
+    assert.deepEqual(alpha.cost, { input: 2, output: 8, cacheRead: 0.2 });
+    assert.equal(beta.name, "Beta Fast");
+    assert.equal(beta.maxOutputTokens, 8192);
+    assert.deepEqual(beta.supportedEfforts, ["off"]);
+  } finally {
+    await new Promise((resolve) => providerServer.close(resolve));
+    await server.close();
+    dirs.cleanup();
+  }
+});
+
+test("config UI blocks saving and clearing overrides while agents are running, and cleans stale markers", async () => {
+  const dirs = makeTempDirs();
+  const runningDir = path.join(dirs.userDir, "running");
+  fs.mkdirSync(runningDir, { recursive: true });
+  fs.writeFileSync(path.join(dirs.projectDir, ".env"), "POCKET_HARNESS_MODEL=old-model\n", "utf8");
+
+  // Write a stale marker for a dead PID and a stale marker with a reused live PID (closed port)
+  const stalePath = path.join(runningDir, "pid-99999999-dead.json");
+  fs.writeFileSync(
+    stalePath,
+    JSON.stringify({
+      pid: 99999999,
+      mode: "acp",
+      startedAt: new Date().toISOString(),
+      cwd: dirs.projectDir,
+      port: 1,
+      nonce: "dead",
+    }),
+    "utf8",
+  );
+  const reusedPidPath = path.join(runningDir, `pid-${process.pid}-reused.json`);
+  fs.writeFileSync(
+    reusedPidPath,
+    JSON.stringify({
+      pid: process.pid,
+      mode: "acp",
+      startedAt: new Date().toISOString(),
+      cwd: dirs.projectDir,
+      port: 1,
+      nonce: "stale-nonce",
+    }),
+    "utf8",
+  );
+
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    runningAgentsDir: runningDir,
+    env: {},
+  });
+
+  try {
+    // Both stale markers are cleaned up and do not block
+    const cleanState = await apiFetch(server, "/api/running-agents");
+    assert.equal(cleanState.status, 200);
+    assert.equal(cleanState.body.runningAgents.length, 0);
+    assert.equal(fs.existsSync(stalePath), false);
+    assert.equal(fs.existsSync(reusedPidPath), false);
+
+    // Agent registering while a save request body is in flight blocks the save with 409
+    let releaseMidFlight;
+    const midFlightStatus = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: server.port,
+          path: "/api/config",
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Pocket-Harness-Token": server.token,
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        },
+      );
+      req.on("error", reject);
+      req.write('{"scope":"personal","values":');
+      setTimeout(async () => {
+        try {
+          releaseMidFlight = await registerRunningAgent("run", dirs.projectDir, runningDir);
+          req.end('{"model":"mid-flight"}}');
+        } catch (err) {
+          reject(err);
+        }
+      }, 30);
+    });
+    if (releaseMidFlight) releaseMidFlight();
+    assert.equal(midFlightStatus, 409);
+    assert.equal(fs.existsSync(path.join(dirs.userDir, "config.json")), false);
+
+    // Register a live running agent (current process PID)
+    const release = await registerRunningAgent("acp", dirs.projectDir, runningDir);
+    try {
+      const lockedState = await apiFetch(server, "/api/config");
+      assert.equal(lockedState.status, 200);
+      assert.equal(lockedState.body.runningAgents.length, 1);
+      assert.equal(lockedState.body.runningAgents[0].mode, "acp");
+
+      // Saving config is blocked with 409
+      const blockedSave = await apiFetch(server, "/api/config", {
+        method: "POST",
+        body: JSON.stringify({ scope: "personal", values: { model: "blocked-model" } }),
+      });
+      assert.equal(blockedSave.status, 409);
+      assert.equal(fs.existsSync(path.join(dirs.userDir, "config.json")), false);
+
+      // Clearing .env override is also blocked with 409
+      const blockedClear = await apiFetch(server, "/api/clear-dotenv-override", {
+        method: "POST",
+        body: JSON.stringify({ scope: "project", key: "model" }),
+      });
+      assert.equal(blockedClear.status, 409);
+      assert.ok(fs.readFileSync(path.join(dirs.projectDir, ".env"), "utf8").includes("POCKET_HARNESS_MODEL"));
+    } finally {
+      release();
+    }
+
+    // Once released, saving works again
+    const unlockedSave = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({ scope: "personal", values: { model: "allowed-model" } }),
+    });
+    assert.equal(unlockedSave.status, 200);
+    assert.equal(unlockedSave.body.runningAgents.length, 0);
+  } finally {
+    await server.close();
+    dirs.cleanup();
+  }
+});

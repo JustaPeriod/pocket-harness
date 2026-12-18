@@ -114,22 +114,35 @@ export function resolvePrecomputeTrigger(contextWindow: number, threshold: numbe
 
 export function resolveKeepRecentTokens(
   contextWindow: number,
-  configured: number | undefined,
+  configured: CompactBuffer | undefined,
 ): number {
-  const requested = configured ?? Math.floor(contextWindow * DEFAULT_KEEP_SHARE);
+  let requested: number;
+  if (typeof configured === "number") {
+    requested = configured;
+  } else if (typeof configured === "string") {
+    const percent = Number(configured.replace(/%$/u, ""));
+    requested = Math.floor((contextWindow * percent) / 100);
+  } else {
+    requested = Math.floor(contextWindow * DEFAULT_KEEP_SHARE);
+  }
   return Math.max(0, Math.min(requested, Math.max(0, contextWindow - 1)));
 }
 
 export function resolveSummaryMaxTokens(
   contextWindow: number,
   keepRecentTokens: number,
-  configured: number | undefined,
+  configured: CompactBuffer | undefined,
 ): number {
   const cap =
     keepRecentTokens > 0
       ? Math.max(1, Math.floor(keepRecentTokens / 2))
       : Math.max(1, Math.floor(contextWindow / 32));
-  return configured === undefined ? cap : Math.max(1, Math.min(configured, cap));
+  if (configured === undefined) return cap;
+  const requested =
+    typeof configured === "string"
+      ? Math.max(1, Math.floor((contextWindow * Number(configured.replace(/%$/u, ""))) / 100))
+      : configured;
+  return Math.max(1, Math.min(requested, cap));
 }
 
 export function estimateTokens(text: string): number {

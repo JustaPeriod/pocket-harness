@@ -56,10 +56,37 @@ export function parseApiStyle(value: unknown): ApiStyle | undefined {
   return undefined;
 }
 
+export interface SavedModelCost {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+}
+
+export interface SavedModelMetadata {
+  name?: string;
+  contextLength?: number;
+  inputLimit?: number;
+  maxOutputTokens?: number;
+  reasoning?: boolean;
+  supportedEfforts?: ReasoningEffort[];
+  attachment?: boolean;
+  toolCall?: boolean;
+  structuredOutput?: boolean;
+  temperature?: boolean;
+  inputModalities?: string[];
+  outputModalities?: string[];
+  supportsImages?: boolean;
+  maxTokensField?: ChatMaxTokensField;
+  cost?: SavedModelCost;
+}
+
 export interface HarnessConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
+  availableModels?: string[];
+  modelCatalog?: Record<string, SavedModelMetadata>;
   apiStyle: ApiStyle;
   requestRetries: number;
   requestRetryDelayMs: number;
@@ -74,9 +101,9 @@ export interface HarnessConfig {
   precomputeCompaction: boolean;
   compactBuffer: CompactBuffer | undefined;
   archivedMessageLimit: number;
-  keepRecentTokens: number | undefined;
-  summaryMaxTokens: number | undefined;
-  maxSteps: number;
+  keepRecentTokens: CompactBuffer | undefined;
+  summaryMaxTokens: CompactBuffer | undefined;
+  maxSteps?: number;
   maxTokens: number | undefined;
   temperature: number | undefined;
   requestTimeoutMs: number;
@@ -104,7 +131,7 @@ export interface HarnessConfig {
   maxTokensField: ChatMaxTokensField;
   includeStreamUsage: boolean;
   responseStore?: boolean;
-  responsesPreviousResponseId: boolean;
+  responsesPreviousResponseId?: boolean;
   replayReasoningItems: boolean;
 }
 
@@ -228,6 +255,48 @@ function pickNumber(
     return undefined;
   }
   return candidate;
+}
+
+function pickTokenOrPercent(
+  key: string,
+  raw: Record<string, unknown>,
+  issues: string[],
+  options: { minTokens: number; minPercent: number },
+): CompactBuffer | undefined {
+  const eKey = envName(key);
+  const fromEnv = envValue(eKey);
+  const candidate: unknown = fromEnv !== undefined ? fromEnv : raw[key];
+  if (candidate === undefined) return undefined;
+  if (typeof candidate === "number") {
+    if (Number.isFinite(candidate) && Number.isInteger(candidate) && candidate >= options.minTokens) {
+      return candidate;
+    }
+    issues.push(
+      `${eKey} must be a whole token count (>= ${options.minTokens}) or a percentage from ${options.minPercent}% to 99%.`,
+    );
+    return undefined;
+  }
+  if (typeof candidate !== "string") {
+    issues.push(
+      `${eKey} must be a whole token count (>= ${options.minTokens}) or a percentage from ${options.minPercent}% to 99%.`,
+    );
+    return undefined;
+  }
+  const trimmed = candidate.trim();
+  if (trimmed.length === 0) return undefined;
+  if (/^\d+$/u.test(trimmed)) {
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric) && numeric >= options.minTokens) return numeric;
+  }
+  const percent = /^(\d+(?:\.\d+)?)%$/u.exec(trimmed);
+  if (percent !== null) {
+    const value = Number(percent[1]);
+    if (Number.isFinite(value) && value >= options.minPercent && value < 100) return `${value}%`;
+  }
+  issues.push(
+    `${eKey} must be a whole token count (>= ${options.minTokens}) or a percentage from ${options.minPercent}% to 99%.`,
+  );
+  return undefined;
 }
 
 function pickCompactBuffer(
@@ -359,6 +428,95 @@ function pickModelEffortMap(
   return result;
 }
 
+function pickModelCatalog(
+  raw: Record<string, unknown>,
+  issues: string[],
+): Record<string, SavedModelMetadata> | undefined {
+  const value = raw.modelCatalog;
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    issues.push("modelCatalog must be an object mapping model ids to metadata objects.");
+    return undefined;
+  }
+  const result: Record<string, SavedModelMetadata> = {};
+  for (const [modelId, entry] of Object.entries(value as Record<string, unknown>)) {
+    const trimmedId = modelId.trim();
+    if (trimmedId.length === 0) continue;
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+      issues.push(`modelCatalog.${modelId} must be an object.`);
+      continue;
+    }
+    const rec = entry as Record<string, unknown>;
+    const meta: SavedModelMetadata = {};
+    if (typeof rec.name === "string" && rec.name.trim().length > 0) {
+      meta.name = rec.name.trim();
+    }
+    if (typeof rec.contextLength === "number" && Number.isFinite(rec.contextLength) && rec.contextLength > 0) {
+      meta.contextLength = Math.floor(rec.contextLength);
+    }
+    if (typeof rec.inputLimit === "number" && Number.isFinite(rec.inputLimit) && rec.inputLimit > 0) {
+      meta.inputLimit = Math.floor(rec.inputLimit);
+    }
+    if (
+      typeof rec.maxOutputTokens === "number" &&
+      Number.isFinite(rec.maxOutputTokens) &&
+      rec.maxOutputTokens > 0
+    ) {
+      meta.maxOutputTokens = Math.floor(rec.maxOutputTokens);
+    }
+    if (typeof rec.reasoning === "boolean") {
+      meta.reasoning = rec.reasoning;
+    }
+    if (Array.isArray(rec.supportedEfforts)) {
+      const efforts: ReasoningEffort[] = [];
+      for (const effortValue of rec.supportedEfforts) {
+        const effort = parseModelReasoningEffort(effortValue);
+        if (effort !== undefined && !efforts.includes(effort)) efforts.push(effort);
+      }
+      if (efforts.length > 0) meta.supportedEfforts = efforts;
+    }
+    if (typeof rec.attachment === "boolean") meta.attachment = rec.attachment;
+    if (typeof rec.toolCall === "boolean") meta.toolCall = rec.toolCall;
+    if (typeof rec.structuredOutput === "boolean") meta.structuredOutput = rec.structuredOutput;
+    if (typeof rec.temperature === "boolean") meta.temperature = rec.temperature;
+    if (Array.isArray(rec.inputModalities)) {
+      const mods = rec.inputModalities
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        .map((v) => v.trim().toLowerCase());
+      if (mods.length > 0) meta.inputModalities = mods;
+    }
+    if (Array.isArray(rec.outputModalities)) {
+      const mods = rec.outputModalities
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        .map((v) => v.trim().toLowerCase());
+      if (mods.length > 0) meta.outputModalities = mods;
+    }
+    if (typeof rec.supportsImages === "boolean") {
+      meta.supportsImages = rec.supportsImages;
+    } else if (meta.inputModalities) {
+      meta.supportsImages = meta.inputModalities.includes("image");
+    }
+    if (rec.maxTokensField === "max_tokens" || rec.maxTokensField === "max_completion_tokens") {
+      meta.maxTokensField = rec.maxTokensField;
+    }
+    if (rec.cost !== null && typeof rec.cost === "object" && !Array.isArray(rec.cost)) {
+      const c = rec.cost as Record<string, unknown>;
+      const cost: SavedModelCost = {};
+      if (typeof c.input === "number" && Number.isFinite(c.input) && c.input >= 0) cost.input = c.input;
+      if (typeof c.output === "number" && Number.isFinite(c.output) && c.output >= 0) cost.output = c.output;
+      if (typeof c.cacheRead === "number" && Number.isFinite(c.cacheRead) && c.cacheRead >= 0) {
+        cost.cacheRead = c.cacheRead;
+      }
+      if (typeof c.cacheWrite === "number" && Number.isFinite(c.cacheWrite) && c.cacheWrite >= 0) {
+        cost.cacheWrite = c.cacheWrite;
+      }
+      if (Object.keys(cost).length > 0) meta.cost = cost;
+    }
+    if (Object.keys(meta).length > 0) result[trimmedId] = meta;
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
 function pickCompactionEffort(
   raw: Record<string, unknown>,
   issues: string[],
@@ -483,6 +641,15 @@ function pickRawString(
   return value;
 }
 
+export function shouldUseResponsesChaining(
+  config: Pick<HarnessConfig, "apiStyle" | "responseStore" | "responsesPreviousResponseId">,
+): boolean {
+  if ((config.apiStyle ?? "chat") !== "responses") return false;
+  if (config.responsesPreviousResponseId === false) return false;
+  if (config.responsesPreviousResponseId === true) return true;
+  return config.responseStore !== false;
+}
+
 export function loadConfig(): LoadedConfig {
   const sources: string[] = [];
   const issues: string[] = [];
@@ -526,11 +693,17 @@ export function loadConfig(): LoadedConfig {
   const metadata = pickJsonObject("metadata", raw, issues);
   const providerRouting = pickJsonObject("providerRouting", raw, issues);
   const responseStore = pickBoolean("responseStore", raw, issues);
+  const responsesPreviousResponseId = pickBoolean("responsesPreviousResponseId", raw, issues);
 
+  const availableModelsRaw = pickStringList("availableModels", raw, issues, []);
+  const modelCatalog = pickModelCatalog(raw, issues);
+  const maxSteps = pickNumber("maxSteps", raw, issues, { integer: true, min: 1 });
   const parsed: HarnessConfig = {
     baseUrl: pickString("baseUrl", raw, issues) ?? "",
     apiKey: pickString("apiKey", raw, issues) ?? "",
     model: pickString("model", raw, issues) ?? "",
+    ...(availableModelsRaw.length === 0 ? {} : { availableModels: availableModelsRaw }),
+    ...(modelCatalog === undefined ? {} : { modelCatalog }),
     apiStyle: apiStyle ?? "chat",
     apiKeyHeader,
     apiKeyPrefix,
@@ -540,8 +713,7 @@ export function loadConfig(): LoadedConfig {
     maxTokensField,
     includeStreamUsage: pickBoolean("includeStreamUsage", raw, issues) ?? true,
     ...(responseStore === undefined ? {} : { responseStore }),
-    responsesPreviousResponseId:
-      pickBoolean("responsesPreviousResponseId", raw, issues) ?? false,
+    ...(responsesPreviousResponseId === undefined ? {} : { responsesPreviousResponseId }),
     replayReasoningItems: pickBoolean("replayReasoningItems", raw, issues) ?? true,
     sessionIdHeaders: pickStringList("sessionIdHeaders", raw, issues, [
       "CommandCode-Session-Id",
@@ -586,9 +758,15 @@ export function loadConfig(): LoadedConfig {
         min: 1,
         max: 100_000,
       }) ?? 200,
-    keepRecentTokens: pickNumber("keepRecentTokens", raw, issues, { integer: true, min: 0 }),
-    summaryMaxTokens: pickNumber("summaryMaxTokens", raw, issues, { integer: true, min: 1 }),
-    maxSteps: pickNumber("maxSteps", raw, issues, { integer: true, min: 1, max: 200 }) ?? 32,
+    keepRecentTokens: pickTokenOrPercent("keepRecentTokens", raw, issues, {
+      minTokens: 0,
+      minPercent: 0,
+    }),
+    summaryMaxTokens: pickTokenOrPercent("summaryMaxTokens", raw, issues, {
+      minTokens: 1,
+      minPercent: 1,
+    }),
+    ...(maxSteps === undefined ? {} : { maxSteps }),
     maxTokens: pickNumber("maxTokens", raw, issues, { integer: true, min: 1 }),
     temperature: pickNumber("temperature", raw, issues, { min: 0, max: 2 }),
     requestTimeoutMs:
@@ -646,6 +824,8 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
   const lines = [
     `baseUrl:            ${config.baseUrl || "(unset)"}`,
     `model:              ${config.model || "(unset)"}`,
+    `availableModels:    ${config.availableModels && config.availableModels.length > 0 ? config.availableModels.join(", ") : "(all provider models)"}`,
+    `modelCatalog:       ${config.modelCatalog ? `${Object.keys(config.modelCatalog).length} saved model(s)` : "(none)"}`,
     `apiKey:             ${config.apiKey ? `set (${config.apiKey.length} chars)` : "(unset)"}`,
     `apiStyle:           ${config.apiStyle}`,
     `requestRetries:     ${config.requestRetries}`,
@@ -681,7 +861,7 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `archivedMessageLimit: ${config.archivedMessageLimit}`,
     `keepRecentTokens:   ${config.keepRecentTokens ?? "(1/16 of window, 65536 at 1048576)"}`,
     `summaryMaxTokens:   ${config.summaryMaxTokens ?? "(up to 50% of kept tail, capped by tail)"}`,
-    `maxSteps:           ${config.maxSteps}`,
+    `maxSteps:           ${config.maxSteps ?? "(unlimited)"}`,
     `maxTokens:          ${config.maxTokens ?? "(provider default)"}`,
     `temperature:        ${config.temperature ?? "(provider default)"}`,
     `requestTimeoutMs:   ${config.requestTimeoutMs}`,
@@ -693,7 +873,7 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `maxTokensField:     ${config.maxTokensField}`,
     `includeStreamUsage: ${config.includeStreamUsage}`,
     `responseStore:      ${config.responseStore === undefined ? "(unset)" : String(config.responseStore)}`,
-    `responsesPreviousResponseId: ${config.responsesPreviousResponseId}`,
+    `responsesPreviousResponseId: ${config.responsesPreviousResponseId === undefined ? "(automatic)" : String(config.responsesPreviousResponseId)}`,
     `replayReasoningItems: ${config.replayReasoningItems}`,
     `sessionIdHeaders:   ${config.sessionIdHeaders.join(", ") || "(none)"}`,
     `extraHeaders:       ${Object.keys(config.extraHeaders).join(", ") || "(none)"}`,
@@ -724,4 +904,8 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
 
 export function projectRoot(): string {
   return PROJECT_ROOT;
+}
+
+export function userConfigDir(): string {
+  return USER_HOME_DIR;
 }

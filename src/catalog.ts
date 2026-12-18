@@ -1,4 +1,10 @@
-import type { ApiStyle, HarnessConfig, ReasoningEffort } from "./config.js";
+import type {
+  ApiStyle,
+  HarnessConfig,
+  ReasoningEffort,
+  SavedModelCost,
+  SavedModelMetadata,
+} from "./config.js";
 import { REASONING_EFFORTS, parseModelReasoningEffort } from "./config.js";
 import { providerRequestHeaders, providerUrl } from "./llm.js";
 
@@ -6,8 +12,18 @@ export interface CatalogModel {
   id: string;
   name: string;
   contextLength?: number;
+  inputLimit?: number;
   maxOutputTokens?: number;
+  reasoning?: boolean;
   supportedEfforts?: ReasoningEffort[];
+  attachment?: boolean;
+  toolCall?: boolean;
+  structuredOutput?: boolean;
+  temperature?: boolean;
+  inputModalities?: string[];
+  outputModalities?: string[];
+  supportsImages?: boolean;
+  cost?: SavedModelCost;
 }
 
 const MAX_ADVERTISED_MODELS = 256;
@@ -190,29 +206,104 @@ export class ModelCatalog implements CatalogLookup {
   constructor(
     private readonly config: HarnessConfig,
     private readonly log?: (message: string) => void,
+    private readonly maxModels = MAX_ADVERTISED_MODELS,
   ) {}
 
   hasLiveModels(): boolean {
     return this.live;
   }
 
+  private applySavedMetadata(model: CatalogModel): CatalogModel {
+    const saved: SavedModelMetadata | undefined = this.config.modelCatalog?.[model.id];
+    if (!saved) return model;
+    const name = saved.name && saved.name.length > 0 ? saved.name : model.name;
+    const contextLength = saved.contextLength ?? model.contextLength;
+    const inputLimit = saved.inputLimit ?? model.inputLimit;
+    const maxOutputTokens = saved.maxOutputTokens ?? model.maxOutputTokens;
+    const reasoning = saved.reasoning ?? model.reasoning;
+    const supportedEfforts =
+      saved.supportedEfforts ??
+      (saved.reasoning === false ? (["off"] as ReasoningEffort[]) : undefined) ??
+      model.supportedEfforts;
+    const attachment = saved.attachment ?? model.attachment;
+    const toolCall = saved.toolCall ?? model.toolCall;
+    const structuredOutput = saved.structuredOutput ?? model.structuredOutput;
+    const temperature = saved.temperature ?? model.temperature;
+    const inputModalities = saved.inputModalities ?? model.inputModalities;
+    const outputModalities = saved.outputModalities ?? model.outputModalities;
+    const supportsImages =
+      saved.supportsImages ??
+      model.supportsImages ??
+      (inputModalities ? inputModalities.includes("image") : undefined);
+    const cost = saved.cost ?? model.cost;
+    return {
+      id: model.id,
+      name,
+      ...(contextLength === undefined ? {} : { contextLength }),
+      ...(inputLimit === undefined ? {} : { inputLimit }),
+      ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+      ...(reasoning === undefined ? {} : { reasoning }),
+      ...(supportedEfforts === undefined ? {} : { supportedEfforts }),
+      ...(attachment === undefined ? {} : { attachment }),
+      ...(toolCall === undefined ? {} : { toolCall }),
+      ...(structuredOutput === undefined ? {} : { structuredOutput }),
+      ...(temperature === undefined ? {} : { temperature }),
+      ...(inputModalities === undefined ? {} : { inputModalities }),
+      ...(outputModalities === undefined ? {} : { outputModalities }),
+      ...(supportsImages === undefined ? {} : { supportsImages }),
+      ...(cost === undefined ? {} : { cost }),
+    };
+  }
+
   private fallbackModels(): CatalogModel[] {
+    if (this.config.availableModels && this.config.availableModels.length > 0) {
+      const ids: string[] = [];
+      if (this.config.model.length > 0) ids.push(this.config.model);
+      for (const id of this.config.availableModels) {
+        if (id.length > 0 && !ids.includes(id)) ids.push(id);
+      }
+      return ids
+        .slice(0, this.maxModels)
+        .map((id) => this.applySavedMetadata({ id, name: id }));
+    }
+    if (this.config.modelCatalog && Object.keys(this.config.modelCatalog).length > 0) {
+      const ids: string[] = [];
+      if (this.config.model.length > 0) ids.push(this.config.model);
+      for (const id of Object.keys(this.config.modelCatalog)) {
+        if (id.length > 0 && !ids.includes(id)) ids.push(id);
+      }
+      return ids
+        .slice(0, this.maxModels)
+        .map((id) => this.applySavedMetadata({ id, name: id }));
+    }
     return this.config.model.length > 0
-      ? [{ id: this.config.model, name: this.config.model }]
+      ? [this.applySavedMetadata({ id: this.config.model, name: this.config.model })]
       : [];
   }
 
   private normalizeModels(models: CatalogModel[]): CatalogModel[] {
     const configured = this.config.model;
-    const ordered = [...models];
+    if (this.config.availableModels && this.config.availableModels.length > 0) {
+      const byId = new Map<string, CatalogModel>();
+      for (const model of models) byId.set(model.id, model);
+      const allowedIds: string[] = [];
+      if (configured.length > 0) allowedIds.push(configured);
+      for (const id of this.config.availableModels) {
+        if (id.length > 0 && !allowedIds.includes(id)) allowedIds.push(id);
+      }
+      return allowedIds
+        .slice(0, this.maxModels)
+        .map((id) => this.applySavedMetadata(byId.get(id) ?? { id, name: id }));
+    }
+    const ordered = models.map((model) => this.applySavedMetadata(model));
     const configuredIndex = ordered.findIndex((model) => model.id === configured);
     if (configuredIndex > 0) {
       const [match] = ordered.splice(configuredIndex, 1);
       if (match !== undefined) ordered.unshift(match);
     } else if (configuredIndex < 0 && configured.length > 0) {
-      ordered.unshift({ id: configured, name: configured });
+      ordered.unshift(this.applySavedMetadata({ id: configured, name: configured }));
     }
-    return ordered.slice(0, MAX_ADVERTISED_MODELS);
+    return ordered.slice(0, this.maxModels);
   }
 
   private async fetchModels(): Promise<CatalogModel[]> {
@@ -238,7 +329,7 @@ export class ModelCatalog implements CatalogLookup {
       if (model === undefined || seen.has(model.id)) continue;
       seen.add(model.id);
       models.push(model);
-      if (models.length >= MAX_ADVERTISED_MODELS) break;
+      if (models.length >= this.maxModels) break;
     }
     if (models.length === 0) {
       throw new Error("The endpoint returned no chat-completions models.");

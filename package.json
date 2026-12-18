@@ -13,6 +13,7 @@
     "test": "npm run build && node --test test/*.test.mjs",
     "start": "node dist/cli.js",
     "acp": "node dist/cli.js acp",
+    "config": "node dist/cli.js config",
     "doctor": "node dist/cli.js doctor"
   },
   "engines": {

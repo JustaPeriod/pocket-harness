@@ -10,6 +10,7 @@ import {
 import {
   configIssues,
   parseReasoningEffort,
+  shouldUseResponsesChaining,
   type HarnessConfig,
   type ReasoningEffort,
 } from "./config.js";
@@ -683,7 +684,7 @@ export class HarnessCore {
 
     try {
       while (true) {
-        if (stepNumber >= this.config.maxSteps) {
+        if (this.config.maxSteps !== undefined && stepNumber >= this.config.maxSteps) {
           const notice = `Stopped after reaching the configured max steps (${this.config.maxSteps}). Send another message to continue.`;
           const noticeId = newId("msg");
           await host.emit({ type: "message_delta", messageId: noticeId, text: notice });
@@ -707,8 +708,7 @@ export class HarnessCore {
           throwIfAborted(signal);
           localRequestTokens = this.localContextTokens(session, tools);
           const useResponsesChain =
-            (requestConfig.apiStyle ?? "chat") === "responses" &&
-            this.config.responsesPreviousResponseId === true &&
+            shouldUseResponsesChaining(requestConfig) &&
             session.responsesChainingDisabled !== true &&
             session.providerResponseState !== undefined;
           const messagesForRequest = useResponsesChain
@@ -719,7 +719,12 @@ export class HarnessCore {
                 ...requestConfig,
                 previousResponseId: session.providerResponseState!.responseId,
               }
-            : requestConfig;
+            : session.responsesChainingDisabled === true
+              ? {
+                  ...requestConfig,
+                  responsesPreviousResponseId: false,
+                }
+              : requestConfig;
           const modelMessages: WireMessage[] = [
             {
               role: "system",
@@ -801,7 +806,7 @@ export class HarnessCore {
         session.messages.push(assistantMessage);
         if ((requestConfig.apiStyle ?? "chat") === "responses") {
           if (
-            this.config.responsesPreviousResponseId === true &&
+            shouldUseResponsesChaining(requestConfig) &&
             session.responsesChainingDisabled !== true &&
             typeof result.responseId === "string" &&
             result.responseId.length > 0

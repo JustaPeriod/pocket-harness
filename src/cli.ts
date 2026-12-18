@@ -14,20 +14,24 @@ import {
   type HarnessConfig,
   type LoadedConfig,
 } from "./config.js";
+import { runConfigUi } from "./configUi.js";
 import { discoverCommands } from "./extensibility.js";
+import { registerRunningAgent } from "./runningAgents.js";
 import { SessionStore, type SessionSummary } from "./sessionStore.js";
 import { detectShell } from "./tools.js";
 import type { PromptContent, WireImage } from "./types.js";
 import { APP_TITLE, VERSION } from "./version.js";
 
 interface CliOptions {
-  command: "acp" | "doctor" | "run" | "interactive" | "sessions" | "help" | "version";
+  command: "acp" | "config" | "doctor" | "run" | "interactive" | "sessions" | "help" | "version";
   cwd: string;
   cwdExplicit: boolean;
   autoApprove: boolean;
   prompt?: string;
   images: string[];
   resume?: string;
+  noOpen?: boolean;
+  port?: number;
 }
 
 const IMAGE_MIME_TYPES: Record<string, string> = {
@@ -61,6 +65,9 @@ Usage:
   pocket-harness doctor
       Show model configuration, paths, issues, and shell details.
 
+  pocket-harness config [--no-open] [--port PORT]
+      Open a local browser settings page to view and edit configuration.
+
 Interactive commands:
   /help, /clear, /model, /image FILE, /images, /clear-images, /resume ID, /sessions, /exit
 
@@ -76,6 +83,8 @@ function parseArgs(argv: string[]): CliOptions {
   let autoApprove = false;
   let command: CliOptions["command"] | undefined;
   let resume: string | undefined;
+  let noOpen = false;
+  let port: number | undefined;
   const promptParts: string[] = [];
   const images: string[] = [];
   let literalPrompt = false;
@@ -159,12 +168,37 @@ function parseArgs(argv: string[]): CliOptions {
       cwdExplicit = true;
       continue;
     }
+    if (arg === "--no-open") {
+      noOpen = true;
+      continue;
+    }
+    if (arg === "--port") {
+      const value = argv[++index];
+      const parsedPort = value === undefined ? Number.NaN : Number(value);
+      if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+        throw new HarnessError("--port needs a port number between 0 and 65535.");
+      }
+      port = parsedPort;
+      continue;
+    }
+    if (arg.startsWith("--port=")) {
+      const parsedPort = Number(arg.slice("--port=".length));
+      if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+        throw new HarnessError("--port needs a port number between 0 and 65535.");
+      }
+      port = parsedPort;
+      continue;
+    }
     if (arg.startsWith("-")) {
       throw new HarnessError(`Unknown option: ${arg}`);
     }
     if (command === undefined) {
       if (arg === "acp" || arg === "doctor" || arg === "run" || arg === "sessions") {
         command = arg;
+        continue;
+      }
+      if (arg === "config" || arg === "settings") {
+        command = "config";
         continue;
       }
       command = "run";
@@ -184,6 +218,8 @@ function parseArgs(argv: string[]): CliOptions {
     autoApprove,
     images,
     ...(resume === undefined ? {} : { resume }),
+    ...(noOpen ? { noOpen: true } : {}),
+    ...(port === undefined ? {} : { port }),
   };
   if (command === undefined) {
     return { command: "interactive", ...base };
@@ -566,9 +602,16 @@ async function main(): Promise<void> {
     process.stdout.write(`${VERSION}\n`);
     return;
   }
+  if (options.command === "config") {
+    await runConfigUi({
+      ...(options.noOpen ? { open: false } : {}),
+      ...(options.port === undefined ? {} : { port: options.port }),
+    });
+    return;
+  }
 
-  const loaded = loadConfig();
   if (options.command === "doctor") {
+    const loaded = loadConfig();
     const shell = detectShell();
     const lines = [
       `${APP_TITLE} ${VERSION}`,
@@ -581,18 +624,36 @@ async function main(): Promise<void> {
     return;
   }
   if (options.command === "sessions") {
-    runSessions(loaded);
+    runSessions(loadConfig());
     return;
   }
   if (options.command === "acp") {
-    await runAcpServer(loaded.config);
+    const release = await registerRunningAgent("acp", options.cwd);
+    try {
+      const loaded = loadConfig();
+      await runAcpServer(loaded.config);
+    } finally {
+      release();
+    }
     return;
   }
   if (options.command === "run") {
-    await runOneShot(loaded, options);
+    const release = await registerRunningAgent("run", options.cwd);
+    try {
+      const loaded = loadConfig();
+      await runOneShot(loaded, options);
+    } finally {
+      release();
+    }
     return;
   }
-  await runInteractive(loaded, options);
+  const release = await registerRunningAgent("interactive", options.cwd);
+  try {
+    const loaded = loadConfig();
+    await runInteractive(loaded, options);
+  } finally {
+    release();
+  }
 }
 
 main().catch((error: unknown) => {

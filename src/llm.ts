@@ -1,7 +1,7 @@
 import * as NodeCrypto from "node:crypto";
 
 import { abortError, isAbortError } from "./abort.js";
-import type { HarnessConfig } from "./config.js";
+import { shouldUseResponsesChaining, type HarnessConfig } from "./config.js";
 import type {
   ToolDefinition,
   WireContentPart,
@@ -790,7 +790,10 @@ function buildChatBody(
     body.reasoning_effort = config.reasoningEffort;
   }
   if (config.maxTokens !== undefined) {
-    const field = config.maxTokensField ?? "max_tokens";
+    const field =
+      config.modelCatalog?.[config.model]?.maxTokensField ??
+      config.maxTokensField ??
+      "max_tokens";
     body[field] = config.maxTokens;
   }
   if (config.temperature !== undefined) body.temperature = config.temperature;
@@ -931,7 +934,7 @@ function buildResponsesBody(
     model: config.model,
     input,
     stream: true,
-    store: config.responseStore ?? config.responsesPreviousResponseId === true,
+    store: config.responseStore ?? shouldUseResponsesChaining(config),
   };
   if (
     typeof config.previousResponseId === "string" &&
