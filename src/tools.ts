@@ -1,6 +1,8 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 import { abortError, isAbortError, throwIfAborted } from "./abort.js";
 import { loadSkill } from "./extensibility.js";
@@ -24,6 +26,11 @@ const DEFAULT_SEARCH_MATCHES = 80;
 const MAX_SEARCH_FILE_BYTES = 1_000_000;
 const MAX_SEARCH_VISITED_FILES = 5000;
 const MAX_DIFF_CHARS = 200_000;
+const MAX_EDIT_FILE_BYTES = 20_000_000;
+
+function decodeChunk(decoder: StringDecoder, chunk: Buffer | string): string {
+  return typeof chunk === "string" ? chunk : decoder.write(chunk);
+}
 
 export class ToolInputError extends Error {
   override readonly name = "ToolInputError";
@@ -487,7 +494,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "skill",
       description:
-        "Load the full instructions of a discovered workspace skill by id. Load a skill before following its instructions.",
+        "Load the full instructions of a discovered workspace or personal skill by id. Load a skill before following its instructions. Only use a manual-only skill when the user explicitly asks for it.",
       parameters: {
         type: "object",
         properties: {
@@ -1036,7 +1043,7 @@ function isBinary(buffer: Buffer): boolean {
 async function readTextFileIfPresent(filePath: string): Promise<string | null> {
   try {
     const stat = await fs.promises.stat(filePath);
-    if (!stat.isFile()) return null;
+    if (!stat.isFile() || stat.size > MAX_EDIT_FILE_BYTES) return null;
     const buffer = await fs.promises.readFile(filePath);
     if (isBinary(buffer)) return null;
     return buffer.toString("utf8");
@@ -1055,44 +1062,131 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   throwIfAborted(context.signal);
   const stat = await fs.promises.stat(filePath);
   if (stat.isDirectory()) throw new Error(`${display} is a directory. Use list_dir instead.`);
-  const buffer = await fs.promises.readFile(filePath);
-  if (isBinary(buffer)) throw new Error(`${display} looks like a binary file.`);
-  const text = buffer.toString("utf8");
-  const lines = text.length === 0
-    ? []
-    : text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-  if (lines.length === 0) {
+  let totalLines = 0;
+  const selected: Array<{ lineNumber: number; text: string; clipped: boolean }> = [];
+  let selectedChars = 0;
+  let omittedSelectedLine: number | undefined;
+  let currentLine = "";
+  let currentLineClipped = false;
+  let lineHasChars = false;
+  let pendingCR = false;
+  const finishLine = (): void => {
+    const lineNumber = totalLines + 1;
+    totalLines = lineNumber;
+    if (lineNumber >= offset && lineNumber < offset + limit) {
+      if (selectedChars < MAX_MODEL_OUTPUT_CHARS) {
+        selected.push({
+          lineNumber,
+          text: currentLine,
+          clipped: currentLineClipped,
+        });
+        selectedChars += currentLine.length;
+      } else if (omittedSelectedLine === undefined) {
+        omittedSelectedLine = lineNumber;
+      }
+    }
+    currentLine = "";
+    currentLineClipped = false;
+    lineHasChars = false;
+  };
+  const consumeText = (decoded: string): void => {
+    for (let index = 0; index < decoded.length; index++) {
+      const char = decoded[index]!;
+      if (pendingCR) {
+        pendingCR = false;
+        if (char === "\n") continue;
+      }
+      if (char === "\n") {
+        finishLine();
+        continue;
+      }
+      if (char === "\r") {
+        finishLine();
+        pendingCR = true;
+        continue;
+      }
+      lineHasChars = true;
+      const lineNumber = totalLines + 1;
+      if (lineNumber < offset || lineNumber >= offset + limit) continue;
+      const remaining = MAX_MODEL_OUTPUT_CHARS - selectedChars;
+      if (remaining <= 0) continue;
+      if (currentLine.length < remaining) currentLine += char;
+      else currentLineClipped = true;
+    }
+  };
+  const handle = await fs.promises.open(filePath, "r");
+  const buffer = Buffer.alloc(64 * 1024);
+  const decoder = new StringDecoder("utf8");
+  let position = 0;
+  try {
+    while (true) {
+      throwIfAborted(context.signal);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+      if (bytesRead <= 0) break;
+      position += bytesRead;
+      const slice = buffer.subarray(0, bytesRead);
+      if (isBinary(slice)) throw new Error(`${display} looks like a binary file.`);
+      consumeText(decoder.write(slice));
+    }
+    const tail = decoder.end();
+    if (tail.length > 0) consumeText(tail);
+  } finally {
+    await handle.close();
+  }
+  if (lineHasChars || currentLine.length > 0 || currentLineClipped) finishLine();
+  if (totalLines === 0) {
     return { output: `${display}: empty file (0 lines)`, isError: false, rawOutput: { path: filePath, lines: 0 } };
   }
-  if (offset > lines.length) {
+  if (offset > totalLines) {
     return {
-      output: `${display} has ${lines.length} lines; offset ${offset} is past the end.`,
+      output: `${display} has ${totalLines} lines; offset ${offset} is past the end.`,
       isError: false,
-      rawOutput: { path: filePath, lines: lines.length },
+      rawOutput: { path: filePath, lines: totalLines },
     };
   }
-  const startIndex = offset - 1;
-  const endIndex = Math.min(lines.length, startIndex + limit);
+  const endIndex = Math.min(totalLines, offset - 1 + limit);
   const width = String(endIndex).length;
   const chunks: string[] = [];
   let totalChars = 0;
-  let lastShown = startIndex;
-  for (let index = startIndex; index < endIndex; index++) {
-    const line = `${String(index + 1).padStart(width, " ")} | ${lines[index]}`;
-    if (totalChars + line.length + 1 > MAX_MODEL_OUTPUT_CHARS) {
-      chunks.push(`... (output limit reached at line ${index})`);
+  let lastShown = offset - 1;
+  let outputLimitLine = omittedSelectedLine;
+  const marker = " … (line truncated)";
+  for (const line of selected) {
+    const prefix = `${String(line.lineNumber).padStart(width, " ")} | `;
+    const separator = chunks.length > 0 ? 1 : 0;
+    const availableText = MAX_MODEL_OUTPUT_CHARS - totalChars - separator - prefix.length;
+    if (availableText <= 0) {
+      if (outputLimitLine === undefined || line.lineNumber < outputLimitLine) {
+        outputLimitLine = line.lineNumber;
+      }
       break;
     }
-    chunks.push(line);
-    totalChars += line.length + 1;
-    lastShown = index + 1;
+    const clipped = line.clipped || line.text.length > availableText;
+    let suffix = "";
+    let textLimit = availableText;
+    if (clipped) {
+      if (availableText > marker.length) {
+        suffix = marker;
+        textLimit = availableText - marker.length;
+      }
+      if (outputLimitLine === undefined || line.lineNumber < outputLimitLine) {
+        outputLimitLine = line.lineNumber;
+      }
+    }
+    const text = line.text.slice(0, Math.max(0, textLimit));
+    const rendered = `${prefix}${text}${suffix}`;
+    chunks.push(rendered);
+    totalChars += rendered.length + separator;
+    lastShown = line.lineNumber;
   }
-  const header = `${display} (lines ${offset}-${lastShown} of ${lines.length})`;
+  if (outputLimitLine !== undefined) {
+    chunks.push(`... (output limit reached at line ${outputLimitLine})`);
+  }
+  const header = `${display} (lines ${offset}-${lastShown} of ${totalLines})`;
   return {
     output: `${header}\n${chunks.join("\n")}`,
     isError: false,
-    rawOutput: { path: filePath, lines: lines.length, offset, endLine: lastShown },
+    rawOutput: { path: filePath, lines: totalLines, offset, endLine: lastShown },
   };
 }
 
@@ -1323,6 +1417,12 @@ async function toolEditFile(args: Record<string, unknown>, context: ToolContext)
   const filePath = context.workspace.resolve(inputPath, "write");
   const display = context.workspace.display(filePath);
   throwIfAborted(context.signal);
+  const fileStat = await fs.promises.stat(filePath);
+  if (fileStat.size > MAX_EDIT_FILE_BYTES) {
+    throw new Error(
+      `${display} is too large to edit (${fileStat.size} bytes, limit ${MAX_EDIT_FILE_BYTES}).`,
+    );
+  }
   const buffer = await fs.promises.readFile(filePath);
   if (isBinary(buffer)) throw new Error(`${display} looks like a binary file.`);
   const oldText = buffer.toString("utf8");
@@ -1400,6 +1500,8 @@ interface PatchHunk {
   newStart: number;
   newCount: number;
   lines: PatchLine[];
+  oldNoNewline: boolean;
+  newNoNewline: boolean;
 }
 
 interface PatchFile {
@@ -1463,32 +1565,43 @@ function parseUnifiedPatch(patchText: string): PatchFile[] {
         newStart: Number(match[3]),
         newCount: Number(match[4] ?? "1"),
         lines: [],
+        oldNoNewline: false,
+        newNoNewline: false,
       };
       index += 1;
       let oldSeen = 0;
       let newSeen = 0;
-      while (index < lines.length) {
+      let lastKind: PatchLine["kind"] | undefined;
+      const consumeMarker = (): void => {
+        if (lastKind === "-" || lastKind === " ") hunk.oldNoNewline = true;
+        if (lastKind === "+" || lastKind === " ") hunk.newNoNewline = true;
+        index += 1;
+      };
+      while (oldSeen < hunk.oldCount || newSeen < hunk.newCount) {
+        if (index >= lines.length) break;
         const hunkLine = lines[index]!;
-        if (
-          hunkLine.startsWith("@@") ||
-          hunkLine.startsWith("--- ") ||
-          hunkLine.startsWith("diff --git ")
-        ) {
-          break;
-        }
         if (hunkLine.startsWith("\\ No newline")) {
-          index += 1;
+          consumeMarker();
           continue;
         }
         const kind = hunkLine[0];
-        if (kind === " " || kind === "-" || kind === "+") {
-          hunk.lines.push({ kind, text: hunkLine.slice(1) });
-          if (kind !== "+") oldSeen += 1;
-          if (kind !== "-") newSeen += 1;
-          index += 1;
-          continue;
+        if (kind !== " " && kind !== "-" && kind !== "+") break;
+        const addsOld = kind !== "+";
+        const addsNew = kind !== "-";
+        if (
+          (addsOld && oldSeen >= hunk.oldCount) ||
+          (addsNew && newSeen >= hunk.newCount)
+        ) {
+          break;
         }
-        break;
+        hunk.lines.push({ kind, text: hunkLine.slice(1) });
+        if (addsOld) oldSeen += 1;
+        if (addsNew) newSeen += 1;
+        lastKind = kind;
+        index += 1;
+      }
+      while (index < lines.length && lines[index]!.startsWith("\\ No newline")) {
+        consumeMarker();
       }
       if (oldSeen !== hunk.oldCount || newSeen !== hunk.newCount) {
         throw new ToolInputError(
@@ -1514,7 +1627,6 @@ function applyPatchHunksToText(
   hunks: readonly PatchHunk[],
 ): string {
   const newline = original.includes("\r\n") ? "\r\n" : "\n";
-  const hadFinalNewline = original.length === 0 || original.endsWith("\n");
   const normalized = original.replace(/\r\n/gu, "\n");
   const resultLines = normalized.length === 0 ? [] : normalized.split("\n");
   if (resultLines.length > 0 && resultLines[resultLines.length - 1] === "") resultLines.pop();
@@ -1540,8 +1652,16 @@ function applyPatchHunksToText(
     resultLines.splice(startIndex, oldLines.length, ...newLines);
     offset += newLines.length - oldLines.length;
   }
+  const lastHunk = hunks[hunks.length - 1];
+  let hasFinalNewline = original.length === 0 || original.endsWith("\n");
+  if (
+    lastHunk !== undefined &&
+    (lastHunk.oldNoNewline || lastHunk.newNoNewline)
+  ) {
+    hasFinalNewline = !lastHunk.newNoNewline;
+  }
   const text = resultLines.join(newline);
-  if (resultLines.length > 0 && hadFinalNewline) return `${text}${newline}`;
+  if (resultLines.length > 0 && hasFinalNewline) return `${text}${newline}`;
   return text;
 }
 
@@ -1555,8 +1675,16 @@ interface PendingFileWrite {
 }
 
 async function readExistingTextFile(filePath: string, displayPath: string): Promise<string> {
+  let stat: fs.Stats;
   let buffer: Buffer;
   try {
+    stat = await fs.promises.stat(filePath);
+    if (!stat.isFile()) throw new Error(`${displayPath} is not a regular file.`);
+    if (stat.size > MAX_EDIT_FILE_BYTES) {
+      throw new Error(
+        `${displayPath} is too large to read for editing (${stat.size} bytes, limit ${MAX_EDIT_FILE_BYTES}).`,
+      );
+    }
     buffer = await fs.promises.readFile(filePath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
@@ -1593,17 +1721,108 @@ function buildBatchResult(
 }
 
 async function commitPendingWrites(pending: readonly PendingFileWrite[]): Promise<void> {
-  for (const file of pending) {
-    if (file.deleted) {
-      try {
-        await fs.promises.unlink(file.filePath);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-      continue;
+  interface StagedWrite {
+    file: PendingFileWrite;
+    tempPath?: string;
+    backupPath?: string;
+  }
+  const staged: StagedWrite[] = [];
+  let committedCount = 0;
+  const removeIfPresent = async (filePath: string | undefined): Promise<void> => {
+    if (filePath === undefined) return;
+    try {
+      await fs.promises.unlink(filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    await fs.promises.mkdir(path.dirname(file.filePath), { recursive: true });
-    await fs.promises.writeFile(file.filePath, file.text, "utf8");
+  };
+  try {
+    for (const file of pending) {
+      const entry: StagedWrite = { file };
+      staged.push(entry);
+      const directory = path.dirname(file.filePath);
+      const token = `${process.pid}.${NodeCrypto.randomUUID()}`;
+      if (!file.deleted) {
+        await fs.promises.mkdir(directory, { recursive: true });
+        entry.tempPath = path.join(
+          directory,
+          `.${path.basename(file.filePath)}.${token}.tmp`,
+        );
+        const existingMode = file.existed && process.platform !== "win32"
+          ? (await fs.promises.stat(file.filePath)).mode & 0o7777
+          : undefined;
+        await fs.promises.writeFile(entry.tempPath, file.text, {
+          encoding: "utf8",
+          ...(existingMode === undefined ? {} : { mode: existingMode }),
+        });
+        if (existingMode !== undefined) await fs.promises.chmod(entry.tempPath, existingMode);
+      }
+      if (file.existed) {
+        entry.backupPath = path.join(
+          directory,
+          `.${path.basename(file.filePath)}.${token}.bak`,
+        );
+        await fs.promises.copyFile(file.filePath, entry.backupPath);
+      }
+    }
+    for (const entry of staged) {
+      if (entry.file.deleted) {
+        try {
+          await fs.promises.unlink(entry.file.filePath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      } else {
+        await fs.promises.rename(entry.tempPath!, entry.file.filePath);
+        entry.tempPath = undefined;
+      }
+      committedCount += 1;
+    }
+    for (const entry of staged) {
+      try {
+        await removeIfPresent(entry.backupPath);
+        await removeIfPresent(entry.tempPath);
+      } catch {
+        // Best-effort cleanup after a successful commit.
+      }
+    }
+    return;
+  } catch (error) {
+    for (let index = committedCount - 1; index >= 0; index--) {
+      const entry = staged[index]!;
+      if (entry.file.existed) {
+        const backupPath = entry.backupPath;
+        if (backupPath !== undefined) {
+          try {
+            await fs.promises.rename(backupPath, entry.file.filePath);
+            entry.backupPath = undefined;
+          } catch {
+            try {
+              await fs.promises.copyFile(backupPath, entry.file.filePath);
+            } catch {
+              // Best-effort rollback; keep the original error below.
+            }
+          }
+        }
+      } else {
+        try {
+          await fs.promises.unlink(entry.file.filePath);
+        } catch (unlinkError) {
+          if ((unlinkError as NodeJS.ErrnoException).code !== "ENOENT") {
+            // Best-effort rollback; keep the original error below.
+          }
+        }
+      }
+    }
+    for (const entry of staged) {
+      try {
+        await removeIfPresent(entry.tempPath);
+        await removeIfPresent(entry.backupPath);
+      } catch {
+        // Best-effort cleanup; keep the original error below.
+      }
+    }
+    throw error;
   }
 }
 
@@ -1804,6 +2023,8 @@ export async function runHookCommand(
     let stdout = "";
     let stderr = "";
     let timer: NodeJS.Timeout | undefined;
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     const child = spawn(shell.executable, [...shell.argsPrefix, script], {
       cwd,
       env: process.env,
@@ -1819,6 +2040,8 @@ export async function runHookCommand(
       if (settled) return;
       settled = true;
       cleanup();
+      stdout += stdoutDecoder.end();
+      stderr += stderrDecoder.end();
       resolve({
         stdout: stdout.slice(-100_000),
         stderr: stderr.slice(-100_000),
@@ -1842,11 +2065,11 @@ export async function runHookCommand(
     }, timeoutMs);
     timer.unref?.();
     child.stdout?.on("data", (chunk: Buffer | string) => {
-      stdout += chunk.toString();
+      stdout += decodeChunk(stdoutDecoder, chunk);
       if (stdout.length > 200_000) stdout = stdout.slice(-200_000);
     });
     child.stderr?.on("data", (chunk: Buffer | string) => {
-      stderr += chunk.toString();
+      stderr += decodeChunk(stderrDecoder, chunk);
       if (stderr.length > 200_000) stderr = stderr.slice(-200_000);
     });
     child.stdin?.on("error", () => {
@@ -1950,8 +2173,9 @@ export class ShellJobManager {
       waiters: new Set(),
     };
     job.timer.unref?.();
-    const append = (stream: "stdout" | "stderr", chunk: Buffer | string): void => {
-      const text = chunk.toString();
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
+    const appendText = (stream: "stdout" | "stderr", text: string): void => {
       if (text.length === 0) return;
       if (stream === "stdout") {
         if (job.stdout.length >= MAX_JOB_STREAM_CHARS) {
@@ -1975,13 +2199,21 @@ export class ShellJobManager {
         }
       }
     };
+    const append = (stream: "stdout" | "stderr", chunk: Buffer | string): void => {
+      const decoder = stream === "stdout" ? stdoutDecoder : stderrDecoder;
+      appendText(stream, decodeChunk(decoder, chunk));
+    };
     child.stdout?.on("data", (chunk: Buffer | string) => append("stdout", chunk));
     child.stderr?.on("data", (chunk: Buffer | string) => append("stderr", chunk));
     child.on("error", (error) => {
-      append("stderr", `Could not start shell: ${error.message}\n`);
+      appendText("stderr", `Could not start shell: ${error.message}\n`);
       job.exitCode = null;
     });
     child.on("close", (code, signal) => {
+      const stdoutTail = stdoutDecoder.end();
+      if (stdoutTail.length > 0) appendText("stdout", stdoutTail);
+      const stderrTail = stderrDecoder.end();
+      if (stderrTail.length > 0) appendText("stderr", stderrTail);
       clearTimeout(job.timer);
       job.exitCode = code ?? (signal ? 128 : null);
       if (job.status === "running") {
@@ -2139,6 +2371,8 @@ async function runShellCommand(
     let stderrTruncated = false;
     let spawnError: Error | undefined;
     let abortFallback: NodeJS.Timeout | undefined;
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
 
     const child = spawn(shell.executable, [...shell.argsPrefix, script], {
       cwd: context.workspace.cwd,
@@ -2180,37 +2414,45 @@ async function runShellCommand(
     }
     context.signal.addEventListener("abort", onAbort, { once: true });
 
+    const appendOutput = (stream: "stdout" | "stderr", text: string): void => {
+      if (text.length === 0) return;
+      if (stream === "stdout") {
+        if (stdout.length >= maxStreamChars) {
+          stdoutTruncated = true;
+          return;
+        }
+        stdout += text;
+        if (stdout.length > maxStreamChars) {
+          stdout = stdout.slice(0, maxStreamChars);
+          stdoutTruncated = true;
+        }
+        context.onOutput?.("stdout", text.slice(0, 4000));
+      } else {
+        if (stderr.length >= maxStreamChars) {
+          stderrTruncated = true;
+          return;
+        }
+        stderr += text;
+        if (stderr.length > maxStreamChars) {
+          stderr = stderr.slice(0, maxStreamChars);
+          stderrTruncated = true;
+        }
+        context.onOutput?.("stderr", text.slice(0, 4000));
+      }
+    };
     child.stdout?.on("data", (chunk: Buffer | string) => {
-      if (stdout.length >= maxStreamChars) {
-        stdoutTruncated = true;
-        return;
-      }
-      const text = chunk.toString();
-      stdout += text;
-      if (stdout.length > maxStreamChars) {
-        stdout = stdout.slice(0, maxStreamChars);
-        stdoutTruncated = true;
-      }
-      if (text.length > 0) context.onOutput?.("stdout", text.slice(0, 4000));
+      appendOutput("stdout", decodeChunk(stdoutDecoder, chunk));
     });
     child.stderr?.on("data", (chunk: Buffer | string) => {
-      if (stderr.length >= maxStreamChars) {
-        stderrTruncated = true;
-        return;
-      }
-      const text = chunk.toString();
-      stderr += text;
-      if (stderr.length > maxStreamChars) {
-        stderr = stderr.slice(0, maxStreamChars);
-        stderrTruncated = true;
-      }
-      if (text.length > 0) context.onOutput?.("stderr", text.slice(0, 4000));
+      appendOutput("stderr", decodeChunk(stderrDecoder, chunk));
     });
     child.on("error", (error) => {
       spawnError = error;
     });
     child.on("close", (code, closeSignal) => {
       if (settled) return;
+      appendOutput("stdout", stdoutDecoder.end());
+      appendOutput("stderr", stderrDecoder.end());
       const exitCode = code ?? (closeSignal ? 128 : null);
       const stdoutText = truncateMiddle(stdout, 20_000);
       const stderrText = truncateMiddle(stderr, 20_000);
@@ -2501,23 +2743,69 @@ async function fetchWebResource(
     if (timeoutSignal.aborted) throw new Error(`Web request timed out after ${timeoutMs} ms.`);
     throw new Error(`Web request failed: ${errorMessage(error)}`);
   }
+  const contentType = response.headers.get("content-type") ?? "";
   let bodyText: string;
   try {
-    bodyText = await response.text();
+    if (response.body === null) {
+      bodyText = "";
+    } else {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      const parts: string[] = [];
+      let total = 0;
+      let truncated = false;
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const text = decoder.decode(value, { stream: true });
+          if (text.length === 0) continue;
+          const remaining = MAX_WEB_RESPONSE_CHARS - total;
+          if (text.length > remaining) {
+            if (remaining > 0) parts.push(text.slice(0, remaining));
+            total = MAX_WEB_RESPONSE_CHARS;
+            truncated = true;
+            break;
+          }
+          parts.push(text);
+          total += text.length;
+        }
+        if (!truncated) {
+          const tail = decoder.decode();
+          if (tail.length > 0) {
+            const remaining = MAX_WEB_RESPONSE_CHARS - total;
+            if (tail.length > remaining) {
+              if (remaining > 0) parts.push(tail.slice(0, remaining));
+              truncated = true;
+            } else {
+              parts.push(tail);
+            }
+          }
+        }
+      } finally {
+        if (truncated) {
+          try {
+            await reader.cancel();
+          } catch {
+            // The response may already be closed.
+          }
+        }
+      }
+      bodyText = parts.join("");
+      if (truncated) {
+        bodyText = `${bodyText}\n... (response truncated at ${MAX_WEB_RESPONSE_CHARS} chars)`;
+      }
+    }
   } catch (error) {
     if (signal.aborted) throw abortError();
     if (timeoutSignal.aborted) throw new Error(`Web request timed out after ${timeoutMs} ms.`);
     throw new Error(`Could not read web response: ${errorMessage(error)}`);
   }
-  const contentType = response.headers.get("content-type") ?? "";
   if (!response.ok) {
     const detail = bodyText.trim().slice(0, 500);
     throw new Error(
       `Web request failed with HTTP ${response.status} ${response.statusText}${detail.length > 0 ? `: ${detail}` : ""}`,
     );
-  }
-  if (bodyText.length > MAX_WEB_RESPONSE_CHARS) {
-    bodyText = `${bodyText.slice(0, MAX_WEB_RESPONSE_CHARS)}\n... (response truncated at ${MAX_WEB_RESPONSE_CHARS} chars)`;
   }
   return { status: response.status, contentType, finalUrl: response.url || url, text: bodyText };
 }

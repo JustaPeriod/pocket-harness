@@ -33,6 +33,26 @@ function contextFor(root) {
   };
 }
 
+test("batch edits and patches preserve existing POSIX file modes", { skip: process.platform === "win32" }, async () => {
+  const root = tempDir("edit-modes");
+  try {
+    writeFile(root, "run.sh", "before\n");
+    writeFile(root, "secret.txt", "before\n");
+    fs.chmodSync(path.join(root, "run.sh"), 0o751);
+    fs.chmodSync(path.join(root, "secret.txt"), 0o600);
+    const context = contextFor(root);
+    const batch = await executeTool("edit_batch", { edits: [{ path: "run.sh", old_string: "before", new_string: "after" }] }, context);
+    assert.equal(batch.isError, false, batch.output);
+    assert.equal(fs.statSync(path.join(root, "run.sh")).mode & 0o777, 0o751);
+    const patch = ["--- a/secret.txt", "+++ b/secret.txt", "@@ -1 +1 @@", "-before", "+after", ""].join("\n");
+    const applied = await executeTool("apply_patch", { patch }, context);
+    assert.equal(applied.isError, false, applied.output);
+    assert.equal(fs.statSync(path.join(root, "secret.txt")).mode & 0o777, 0o600);
+  } finally {
+    removeDir(root);
+  }
+});
+
 test("edit_batch applies multiple edits across files atomically", async () => {
   const root = tempDir("edit-batch");
   try {
@@ -89,6 +109,50 @@ test("edit_batch applies multiple edits across files atomically", async () => {
     assert.match(failed.output, /old_string was not found in b\.txt/);
     assert.equal(readFile(root, "a.txt"), "alpha\nBETA\nGAMMA\ndelta\n");
     assert.equal(readFile(root, "b.txt"), "1\nTWO\n1\n");
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("apply_patch handles removed -- lines and final-newline markers", async () => {
+  const root = tempDir("apply-patch-edges");
+  try {
+    writeFile(root, "sql.txt", "alpha\n-- note\nomega\n");
+    writeFile(root, "add-newline.txt", "plain");
+    writeFile(root, "remove-newline.txt", "plain\n");
+    const context = contextFor(root);
+    const patch = [
+      "--- a/sql.txt",
+      "+++ b/sql.txt",
+      "@@ -1,3 +1,2 @@",
+      " alpha",
+      "--- note",
+      " omega",
+      "--- /dev/null",
+      "+++ b/no-newline.txt",
+      "@@ -0,0 +1 @@",
+      "+created",
+      "\\ No newline at end of file",
+      "--- a/add-newline.txt",
+      "+++ b/add-newline.txt",
+      "@@ -1 +1 @@",
+      "-plain",
+      "\\ No newline at end of file",
+      "+plain",
+      "--- a/remove-newline.txt",
+      "+++ b/remove-newline.txt",
+      "@@ -1 +1 @@",
+      "-plain",
+      "+plain",
+      "\\ No newline at end of file",
+      "",
+    ].join("\n");
+    const result = await executeTool("apply_patch", { patch }, context);
+    assert.equal(result.isError, false, result.output);
+    assert.equal(readFile(root, "sql.txt"), "alpha\nomega\n");
+    assert.equal(readFile(root, "no-newline.txt"), "created");
+    assert.equal(readFile(root, "add-newline.txt"), "plain\n");
+    assert.equal(readFile(root, "remove-newline.txt"), "plain");
   } finally {
     removeDir(root);
   }

@@ -70,6 +70,20 @@ test("workspace confines paths and follows extra roots and symlinks", () => {
       assert.throws(() => new Workspace(root).resolve("escape/secret.txt", "read"), WorkspaceError);
       assert.throws(() => new Workspace(root).resolve("escape/new.txt", "write"), WorkspaceError);
     }
+    const dangling = path.join(root, "dangling.txt");
+    try {
+      fs.symlinkSync(path.join(outside, "new.txt"), dangling, "file");
+    } catch (error) {
+      if (!["EPERM", "EACCES", "ENOTSUP"].includes(error.code)) throw error;
+    }
+    try {
+      const stat = fs.lstatSync(dangling);
+      if (stat.isSymbolicLink()) {
+        assert.throws(() => new Workspace(root).resolve("dangling.txt", "write"), WorkspaceError);
+      }
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
   } finally {
     removeDir(root);
     removeDir(outside);
@@ -167,6 +181,16 @@ test("read, write, edit, list, and search tools handle normal and error paths", 
     const dirRead = await executeTool("read_file", { path: "." }, context);
     assert.equal(dirRead.isError, true);
     assert.match(dirRead.output, /is a directory/);
+
+    fs.writeFileSync(path.join(root, "long-line.txt"), `${"x".repeat(60_000)}\nshort\n`);
+    const longLine = await executeTool("read_file", { path: "long-line.txt", limit: 1 }, context);
+    assert.equal(longLine.isError, false);
+    assert.match(longLine.output, /lines 1-1 of 2/);
+    assert.match(longLine.output, /line truncated/);
+    const secondLine = await executeTool("read_file", { path: "long-line.txt", offset: 2, limit: 1 }, context);
+    assert.equal(secondLine.isError, false);
+    assert.match(secondLine.output, /lines 2-2 of 2/);
+    assert.match(secondLine.output, /\n2 \| short$/);
 
     const editResult = await executeTool(
       "edit_file",

@@ -29,8 +29,18 @@ function canonicalizeForContainment(input: string): string {
     const candidate = path.join(current, component);
     try {
       const stat = fs.lstatSync(candidate);
-      current = stat.isSymbolicLink() ? fs.realpathSync.native(candidate) : candidate;
+      if (stat.isSymbolicLink()) {
+        try {
+          current = fs.realpathSync.native(candidate);
+        } catch (error) {
+          if (!isMissing(error)) throw error;
+          throw new WorkspaceError(`Path traverses a dangling symbolic link: ${candidate}`);
+        }
+      } else {
+        current = candidate;
+      }
     } catch (error) {
+      if (error instanceof WorkspaceError) throw error;
       if (!isMissing(error)) throw error;
       missing.push(component);
     }
