@@ -13,7 +13,7 @@ export interface WorkspaceFileEntry {
   relativePath: string;
 }
 
-interface IgnoreRule {
+export interface IgnoreRule {
   base: string;
   regex: RegExp;
   dirOnly: boolean;
@@ -172,7 +172,21 @@ async function readRulesForDirectory(directory: string, base: string): Promise<I
   return await readIgnoreFile(path.join(directory, ".gitignore"), base);
 }
 
-function isIgnored(rules: readonly IgnoreRule[], relativePath: string, isDirectory: boolean): boolean {
+export function readIgnoreFileSync(filePath: string, base: string): IgnoreRule[] {
+  try {
+    const text = fs.readFileSync(filePath, "utf8");
+    return parseIgnoreFile(text, base);
+  } catch {
+    return [];
+  }
+}
+
+export function readRulesForDirectorySync(directory: string, base: string): IgnoreRule[] {
+  // .gitignore in the directory has precedence over .git/info/exclude.
+  return readIgnoreFileSync(path.join(directory, ".gitignore"), base);
+}
+
+export function isIgnored(rules: readonly IgnoreRule[], relativePath: string, isDirectory: boolean): boolean {
   let ignored = false;
   for (const rule of rules) {
     let scopedPath = relativePath;

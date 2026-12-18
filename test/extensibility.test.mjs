@@ -280,6 +280,7 @@ test("manual-only skills are labeled and loaded through the skill tool", async (
     assert.match(prompt, /Only load or delegate a skill marked \[manual-only\] when the user explicitly asks/);
     assert.doesNotMatch(prompt, /Manual fixture description|Manual fixture instructions/);
     const override = buildSystemPrompt(ws, { mode: "override", text: "Client instructions" });
+    assert.ok(override.includes(`Platform: ${process.platform} (${process.arch})`));
     assert.match(override, /^- fixture-manual \[manual-only\]$/m);
     assert.match(override, /Only load or delegate a skill marked \[manual-only\] when the user explicitly asks/);
 
@@ -1278,5 +1279,146 @@ test("cancelling one subagent in a large parallel batch stops queued subagents",
     await model.close();
     removeDir(workspace);
     removeDir(dataDir);
+  }
+});
+
+test("prompt omits disabled subagent and unavailable skill guidance, including for subagents", async () => {
+  const workspace = tempDir("prompt-tools-workspace");
+  const dataDir = tempDir("prompt-tools-data");
+  const emptyHome = tempDir("prompt-tools-home");
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  process.env.HOME = emptyHome;
+  process.env.USERPROFILE = emptyHome;
+
+  const seenChildSystems = [];
+  const seenChildTools = [];
+  const model = await startScriptedModel((body) => {
+    const user = lastUserText(body);
+    if ((user === "Delegate once" || user === "Delegate without skill") && lastToolResult(body) === undefined) {
+      return {
+        toolCalls: [
+          {
+            id: user === "Delegate once" ? "sub-1" : "sub-2",
+            name: "subagent",
+            arguments: JSON.stringify({
+              description: "Quick check",
+              prompt: user === "Delegate once" ? "Subtask prompt" : "Restricted subtask",
+            }),
+          },
+        ],
+      };
+    }
+    if (user === "Subtask prompt" || user === "Restricted subtask") {
+      seenChildSystems.push(body.messages[0].content);
+      seenChildTools.push((body.tools ?? []).map((tool) => tool.function.name));
+      return { content: "subtask done" };
+    }
+    return { content: "parent done" };
+  });
+
+  try {
+    const ws = new Workspace(workspace);
+    const noSkillsPrompt = buildSystemPrompt(ws);
+    assert.match(noSkillsPrompt, /^- Use subagent /m);
+    assert.doesNotMatch(noSkillsPrompt, /^- Use skill /m);
+    assert.doesNotMatch(noSkillsPrompt, /^Available skills /m);
+
+    writeFile(
+      workspace,
+      ".pocket-harness/skills/helper/SKILL.md",
+      "---\nname: helper\ndescription: Helper skill\n---\nHelp.\n",
+    );
+    const withSkillPrompt = buildSystemPrompt(ws);
+    assert.match(withSkillPrompt, /^- Use skill /m);
+    assert.match(withSkillPrompt, /^Available skills /m);
+    const disabledBoth = buildSystemPrompt(ws, undefined, {
+      disabledTools: ["subagent", "skill"],
+    });
+    assert.doesNotMatch(disabledBoth, /^- Use subagent /m);
+    assert.doesNotMatch(disabledBoth, /^- Use skill /m);
+    assert.doesNotMatch(disabledBoth, /^Available skills /m);
+    assert.doesNotMatch(disabledBoth, /^- helper:/m);
+
+    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    const host = {
+      emit: async () => {},
+      requestPermission: async () => "allow",
+    };
+    const stop = await core.prompt(session, { text: "Delegate once" }, host, new AbortController().signal);
+    assert.equal(stop, "end_turn");
+    assert.equal(seenChildSystems.length, 1);
+    assert.doesNotMatch(seenChildSystems[0], /^- Use subagent /m);
+    assert.match(seenChildSystems[0], /^- Use skill /m);
+    assert.match(seenChildSystems[0], /^Available skills /m);
+    assert.equal(seenChildTools[0].includes("subagent"), false);
+    assert.equal(seenChildTools[0].includes("skill"), true);
+
+    const restrictedSession = core.newSession(workspace, [], undefined, {
+      disabledTools: ["skill"],
+    });
+    const restrictedStop = await core.prompt(
+      restrictedSession,
+      { text: "Delegate without skill" },
+      host,
+      new AbortController().signal,
+    );
+    assert.equal(restrictedStop, "end_turn");
+    assert.equal(seenChildSystems.length, 2);
+    assert.doesNotMatch(seenChildSystems[1], /^- Use subagent /m);
+    assert.doesNotMatch(seenChildSystems[1], /^- Use skill /m);
+    assert.doesNotMatch(seenChildSystems[1], /^Available skills /m);
+    assert.equal(seenChildTools[1].includes("subagent"), false);
+    assert.equal(seenChildTools[1].includes("skill"), false);
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+    await model.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+    removeDir(emptyHome);
+  }
+});
+
+test("AGENTS.md discovery uses BFS across workspace roots and skips gitignored directories", () => {
+  const cwd = tempDir("agents-cwd");
+  const extra = tempDir("agents-extra");
+  try {
+    writeFile(cwd, ".gitignore", "generated/\nAGENTS.md\n");
+    writeFile(cwd, "AGENTS.md", "Personal root AGENTS rule.");
+    writeFile(cwd, "generated/AGENTS.md", "Should be skipped because directory is gitignored.");
+    writeFile(cwd, "src/AGENTS.md", "Cwd src AGENTS rule.");
+    for (let index = 0; index < 42; index += 1) {
+      writeFile(cwd, `a/sub_${String(index).padStart(2, "0")}/AGENTS.md`, `Deep rule ${index}.`);
+    }
+    writeFile(cwd, "z/AGENTS.md", "Shallow z AGENTS rule.");
+    writeFile(extra, "AGENTS.md", "Extra root AGENTS rule.");
+    writeFile(extra, "src/AGENTS.md", "Extra src AGENTS rule.");
+
+    const ws = new Workspace(cwd, [extra, path.join(cwd, "src")]);
+    const prompt = buildSystemPrompt(ws);
+
+    assert.match(prompt, /Personal root AGENTS rule\./);
+    assert.match(prompt, /Extra root AGENTS rule\./);
+    assert.match(prompt, /Shallow z AGENTS rule\./);
+    assert.match(prompt, /Cwd src AGENTS rule\./);
+    assert.match(prompt, /Extra src AGENTS rule\./);
+    assert.doesNotMatch(prompt, /Should be skipped because directory is gitignored\./);
+    assert.equal(prompt.split("Cwd src AGENTS rule.").length - 1, 1);
+
+    const extraRootPos = prompt.indexOf("Extra root AGENTS rule.");
+    const shallowZPos = prompt.indexOf("Shallow z AGENTS rule.");
+    const deepZeroPos = prompt.indexOf("Deep rule 0.");
+    assert.ok(extraRootPos > 0 && shallowZPos > extraRootPos);
+    assert.ok(deepZeroPos > shallowZPos);
+
+    const extraSrcLabel = path.join(extra, "src", "AGENTS.md").split(path.sep).join("/");
+    assert.ok(prompt.includes(`### ${extraSrcLabel}`));
+  } finally {
+    removeDir(cwd);
+    removeDir(extra);
   }
 });

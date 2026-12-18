@@ -369,18 +369,28 @@ export class HarnessCore {
     cwd: string,
     additionalDirectories: readonly string[] = [],
     clientSystemPrompt?: ClientSystemPrompt,
+    options?: { disabledTools?: readonly string[] },
   ): AgentSession {
     const workspace = new Workspace(cwd, additionalDirectories);
     const now = new Date().toISOString();
+    const disabledTools =
+      options?.disabledTools !== undefined && options.disabledTools.length > 0
+        ? [...options.disabledTools]
+        : undefined;
     const session: AgentSession = {
       id: newId("ph"),
       cwd: workspace.cwd,
       additionalDirectories: [...workspace.roots.slice(1)],
       workspace,
-      systemPrompt: buildSystemPrompt(workspace, clientSystemPrompt),
+      systemPrompt: buildSystemPrompt(
+        workspace,
+        clientSystemPrompt,
+        disabledTools === undefined ? undefined : { disabledTools },
+      ),
       createdAt: now,
       updatedAt: now,
       ...(clientSystemPrompt === undefined ? {} : { clientSystemPrompt }),
+      ...(disabledTools === undefined ? {} : { disabledTools }),
       model: this.config.model,
       reasoningEffort: this.config.reasoningEffort ?? "off",
       ...(this.config.contextWindow === undefined
@@ -2330,10 +2340,14 @@ export class HarnessCore {
     });
     let activeChild: AgentSession | undefined;
     try {
+      const childDisabledTools = [
+        ...new Set([...(session.disabledTools ?? []), "subagent"]),
+      ];
       const child = this.newSession(
         session.cwd,
         session.additionalDirectories,
         session.clientSystemPrompt,
+        { disabledTools: childDisabledTools },
       );
       activeChild = child;
       child.model = session.model;
@@ -2342,8 +2356,6 @@ export class HarnessCore {
       if (session.maxOutputTokens !== undefined) child.maxOutputTokens = session.maxOutputTokens;
       child.title =
         description.length > 100 ? `${description.slice(0, 97)}...` : description || "Subagent";
-      child.systemPrompt = buildSystemPrompt(child.workspace, session.clientSystemPrompt);
-      child.disabledTools = ["subagent"];
       child.mcpTools = [...session.mcpTools];
       child.extensionsLoaded = session.extensionsLoaded;
       if (session.hooks !== undefined) child.hooks = [...session.hooks];
