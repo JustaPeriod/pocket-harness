@@ -1,5 +1,6 @@
 import type { ApiStyle, HarnessConfig, ReasoningEffort } from "./config.js";
 import { REASONING_EFFORTS, parseModelReasoningEffort } from "./config.js";
+import { providerRequestHeaders, providerUrl } from "./llm.js";
 
 export interface CatalogModel {
   id: string;
@@ -193,11 +194,11 @@ export class ModelCatalog implements CatalogLookup {
   }
 
   private async fetchModels(): Promise<CatalogModel[]> {
-    const endpoint = `${this.config.baseUrl.replace(/\/+$/u, "")}/models`;
-    const headers: Record<string, string> = { Accept: "application/json" };
-    if (this.config.apiKey.length > 0) {
-      headers.Authorization = `Bearer ${this.config.apiKey}`;
-    }
+    const endpoint = providerUrl(
+      this.config,
+      `${this.config.baseUrl.replace(/\/+$/u, "")}/models`,
+    );
+    const headers = providerRequestHeaders(this.config, "application/json");
     const response = await fetch(endpoint, {
       method: "GET",
       headers,

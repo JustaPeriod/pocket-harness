@@ -247,6 +247,48 @@ async function startHighCompletionModel() {
   };
 }
 
+test("session load trims archived messages to the configured retention limit", () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-archive-ws-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-archive-limit-"));
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const id = "ph_retention1";
+    const now = new Date().toISOString();
+    store.save({
+      id,
+      cwd: workspace,
+      additionalDirectories: [],
+      createdAt: now,
+      updatedAt: now,
+      messages: [],
+      archivedMessages: [
+        { role: "user", content: "one" },
+        { role: "assistant", content: "two" },
+        { role: "user", content: "three" },
+        { role: "assistant", content: "four" },
+        { role: "user", content: "five" },
+      ],
+      transcript: [],
+    });
+    const config = makeConfig("http://127.0.0.1:9/v1", dataDir, { archivedMessageLimit: 2 });
+    const readerStore = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore(config, readerStore);
+    const loaded = core.loadSession(id);
+    assert.deepEqual(
+      loaded.archivedMessages.map((message) => message.content),
+      ["four", "five"],
+    );
+    const persisted = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+    assert.deepEqual(
+      persisted.archivedMessages.map((message) => message.content),
+      ["four", "five"],
+    );
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
 test("large completion and reasoning totals do not inflate context usage or trigger early compaction", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-usage-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-usage-data-"));

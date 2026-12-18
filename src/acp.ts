@@ -2,6 +2,7 @@ import * as acp from "@agentclientprotocol/sdk";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { Readable, Writable } from "node:stream";
+import { pathToFileURL } from "node:url";
 
 import { HarnessCore, HarnessError, type AgentSession } from "./agent.js";
 import { ModelCatalog, type CatalogModel } from "./catalog.js";
@@ -12,8 +13,9 @@ import {
   type ReasoningEffort,
 } from "./config.js";
 import { effectiveContextWindow } from "./context.js";
+import { discoverCommands } from "./extensibility.js";
 import { LlmError } from "./llm.js";
-import { McpManager, type McpStdioServerSpec } from "./mcp.js";
+import { McpManager, type McpRoot, type McpServerSpec } from "./mcp.js";
 import { SessionNotFoundError, SessionStore } from "./sessionStore.js";
 import type {
   AgentEvent,
@@ -250,11 +252,36 @@ function makeAcpHost(
             });
           }
           return;
-        case "usage_update":
+        case "usage_update": {
+          const cacheMeta: Record<string, unknown> = {};
+          if (event.cachedPromptTokens !== undefined) {
+            cacheMeta.cachedPromptTokens = event.cachedPromptTokens;
+          }
+          if (event.cacheCreationTokens !== undefined) {
+            cacheMeta.cacheCreationTokens = event.cacheCreationTokens;
+          }
+          if (event.promptCacheHitTokens !== undefined) {
+            cacheMeta.promptCacheHitTokens = event.promptCacheHitTokens;
+          }
+          if (event.promptCacheMissTokens !== undefined) {
+            cacheMeta.promptCacheMissTokens = event.promptCacheMissTokens;
+          }
           await notifyUpdate({
             sessionUpdate: "usage_update",
             used: Math.max(0, Math.round(event.used)),
             size: Math.max(1, Math.round(event.size)),
+            ...(Object.keys(cacheMeta).length > 0 ? { _meta: { cacheUsage: cacheMeta } } : {}),
+          } as acp.SessionUpdate);
+          return;
+        }
+        case "plan_update":
+          await notifyUpdate({
+            sessionUpdate: "plan",
+            entries: event.todos.map((todo) => ({
+              content: todo.content,
+              status: todo.status,
+              priority: todo.priority,
+            })) as acp.PlanEntry[],
           });
           return;
       }
@@ -416,38 +443,77 @@ async function configOptionsForSession(
   return configOptions;
 }
 
-function stdioMcpServers(
+function mcpHeaderEntries(raw: unknown): Array<{ name: string; value: string }> {
+  const entries: Array<{ name: string; value: string }> = [];
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (
+        entry !== null &&
+        typeof entry === "object" &&
+        typeof (entry as { name?: unknown }).name === "string" &&
+        typeof (entry as { value?: unknown }).value === "string"
+      ) {
+        const named = entry as { name: string; value: string };
+        entries.push({ name: named.name, value: named.value });
+      }
+    }
+  } else if (isRecord(raw)) {
+    for (const [name, value] of Object.entries(raw)) {
+      if (typeof value === "string") entries.push({ name, value });
+    }
+  }
+  return entries;
+}
+
+function mcpServerSpecs(
   rawServers: readonly acp.McpServer[] | null | undefined,
   log: (message: string) => void,
-): McpStdioServerSpec[] {
-  const servers: McpStdioServerSpec[] = [];
+): McpServerSpec[] {
+  const servers: McpServerSpec[] = [];
   for (const server of rawServers ?? []) {
-    if ("command" in server && typeof server.command === "string") {
+    const raw = server as unknown as Record<string, unknown>;
+    const name = typeof raw.name === "string" && raw.name.trim().length > 0 ? raw.name.trim() : "mcp";
+    const type = raw.type;
+    if (type === "http" || type === "sse") {
+      if (typeof raw.url !== "string" || raw.url.trim().length === 0) {
+        log(`Skipping MCP server "${name}" with an invalid ${type} URL.`);
+        continue;
+      }
+      servers.push({
+        transport: type,
+        name,
+        url: raw.url.trim(),
+        headers: mcpHeaderEntries(raw.headers),
+      });
+      continue;
+    }
+    if (typeof raw.command === "string" && raw.command.trim().length > 0) {
       const env: Array<{ name: string; value: string }> = [];
-      if (Array.isArray(server.env)) {
-        for (const entry of server.env) {
+      if (Array.isArray(raw.env)) {
+        for (const entry of raw.env) {
           if (
             entry !== null &&
             typeof entry === "object" &&
-            typeof entry.name === "string" &&
-            typeof entry.value === "string"
+            typeof (entry as { name?: unknown }).name === "string" &&
+            typeof (entry as { value?: unknown }).value === "string"
           ) {
-            env.push({ name: entry.name, value: entry.value });
+            const named = entry as { name: string; value: string };
+            env.push({ name: named.name, value: named.value });
           }
         }
       }
       servers.push({
-        name: typeof server.name === "string" ? server.name : "mcp",
-        command: server.command,
-        args: Array.isArray(server.args)
-          ? server.args.filter((argument): argument is string => typeof argument === "string")
+        transport: "stdio",
+        name,
+        command: raw.command,
+        args: Array.isArray(raw.args)
+          ? raw.args.filter((argument): argument is string => typeof argument === "string")
           : [],
         env,
       });
-    } else {
-      const serverName = typeof server.name === "string" ? server.name : "unknown";
-      log(`Skipping non-stdio MCP server "${serverName}".`);
+      continue;
     }
+    log(`Skipping unsupported MCP server "${name}".`);
   }
   return servers;
 }
@@ -457,17 +523,43 @@ const AVAILABLE_COMMANDS: acp.AvailableCommand[] = [
     name: "compact",
     description: "Compact the conversation context into a summary",
   },
+  {
+    name: "undo",
+    description: "Undo the previous conversation turn",
+  },
+  {
+    name: "redo",
+    description: "Redo the last undone conversation turn",
+  },
+  {
+    name: "branch",
+    description: "Create a branched session copy from this conversation",
+  },
 ];
+
+function availableCommandsForSession(session: AgentSession): acp.AvailableCommand[] {
+  const commands = [...AVAILABLE_COMMANDS];
+  const reserved = new Set(commands.map((command) => command.name));
+  for (const command of discoverCommands(session.workspace.roots)) {
+    if (reserved.has(command.name)) continue;
+    reserved.add(command.name);
+    commands.push({
+      name: command.name,
+      description: command.description ?? `Run custom command ${command.name}`,
+    });
+  }
+  return commands;
+}
 
 async function publishAvailableCommands(
   client: acp.AgentContext,
-  sessionId: string,
+  session: AgentSession,
 ): Promise<void> {
   await client.notify("session/update", {
-    sessionId,
+    sessionId: session.id,
     update: {
       sessionUpdate: "available_commands_update",
-      availableCommands: AVAILABLE_COMMANDS,
+      availableCommands: availableCommandsForSession(session),
     },
   });
 }
@@ -524,12 +616,23 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     session: AgentSession,
     rawServers: readonly acp.McpServer[] | null | undefined,
   ): Promise<void> => {
-    const servers = stdioMcpServers(rawServers, (message) => debugLog(config, message));
+    const servers = mcpServerSpecs(rawServers, (message) => debugLog(config, message));
+    const roots: McpRoot[] = session.workspace.roots.map((root) => ({
+      uri: pathToFileURL(root).href,
+      name: NodePath.basename(root),
+    }));
     session.mcpTools = await mcpManager.connectSession(
       session.id,
       servers,
       session.workspace.cwd,
-      { elicitation: clientSupportsElicitationForm },
+      {
+        elicitation: clientSupportsElicitationForm,
+        roots,
+        sampling: (request, signal) => core.sampleMcp(session, request, signal),
+        onToolsChanged: (bindings) => {
+          session.mcpTools = bindings;
+        },
+      },
     );
   };
 
@@ -650,7 +753,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       const configOptions = await configOptionsForSession(catalog, session);
       applyContextWindow(session, config, await catalog.ensureLoaded());
       core.persistSession(session);
-      await publishAvailableCommands(context.client, session.id);
+      await publishAvailableCommands(context.client, session);
       return {
         sessionId: session.id,
         configOptions,
@@ -695,7 +798,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           });
         }
       }
-      await publishAvailableCommands(context.client, session.id);
+      await publishAvailableCommands(context.client, session);
       await publishSessionUsage(context.client, session);
       return { configOptions };
     })
@@ -710,7 +813,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       const configOptions = await configOptionsForSession(catalog, session);
       applyContextWindow(session, config, await catalog.ensureLoaded());
       core.persistSession(session);
-      await publishAvailableCommands(context.client, session.id);
+      await publishAvailableCommands(context.client, session);
       await publishSessionUsage(context.client, session);
       return { configOptions };
     })
@@ -961,7 +1064,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       const configOptions = await configOptionsForSession(catalog, forked);
       applyContextWindow(forked, config, await catalog.ensureLoaded());
       core.persistSession(forked);
-      await publishAvailableCommands(context.client, forked.id);
+      await publishAvailableCommands(context.client, forked);
       return { sessionId: forked.id, configOptions };
     });
 

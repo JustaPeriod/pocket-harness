@@ -645,7 +645,7 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
     assert.ok(commandsNotification, "expected advertised ACP commands");
     assert.deepEqual(
       commandsNotification.params.update.availableCommands.map((command) => command.name),
-      ["compact"],
+      ["compact", "undo", "redo", "branch"],
     );
     const modelOption = newSession.configOptions.find((option) => option.id === "model");
     assert.ok(modelOption, "expected a model config option");

@@ -1,0 +1,807 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as http from "node:http";
+import * as os from "node:os";
+import * as path from "node:path";
+
+import { HarnessCore } from "../dist/agent.js";
+import { ModelCatalog } from "../dist/catalog.js";
+import { LlmError, isPreviousResponseIdError, streamChatCompletion } from "../dist/llm.js";
+import { SessionStore } from "../dist/sessionStore.js";
+
+function tempDir(name) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `pocket-harness-${name}-`));
+}
+
+function removeDir(dir) {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}
+
+function sse(payload) {
+  return `data: ${JSON.stringify(payload)}\n\n`;
+}
+
+async function readRequestBody(request) {
+  let text = "";
+  for await (const chunk of request) text += chunk.toString();
+  return text.length === 0 ? undefined : JSON.parse(text);
+}
+
+function makeConfig(baseUrl, dataDir, overrides = {}) {
+  return {
+    baseUrl,
+    apiKey: "sk-test",
+    model: "fake-model",
+    apiStyle: "chat",
+    reasoningEffort: "off",
+    requestRetries: 0,
+    requestRetryDelayMs: 1,
+    compactionModel: [],
+    compactionModels: {},
+    modelRoles: {},
+    compactionEffort: "inherit",
+    modelEfforts: {},
+    autoCompact: false,
+    precomputeCompaction: false,
+    maxSteps: 8,
+    maxTokens: undefined,
+    temperature: undefined,
+    requestTimeoutMs: 5000,
+    shellTimeoutMs: 5000,
+    webSearchUrl: "",
+    dataDir,
+    debug: false,
+    ...overrides,
+  };
+}
+
+function makeHost(events) {
+  return {
+    async emit(event) {
+      events.push(event);
+    },
+    async requestPermission() {
+      return "allow";
+    },
+    async elicit() {
+      return { action: "decline" };
+    },
+    debug() {},
+  };
+}
+
+async function startRecordingServer(handler) {
+  const sockets = new Set();
+  const requests = [];
+  const server = http.createServer(async (request, response) => {
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    if (request.method === "GET" && url.pathname === "/v1/models") {
+      requests.push({ method: "GET", url: request.url, headers: request.headers });
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          data: [
+            {
+              id: "fake-model",
+              name: "Fake Model",
+              context_length: 65536,
+              supported_endpoints: ["/chat/completions", "/responses"],
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    const body = await readRequestBody(request);
+    const record = { method: request.method, url: request.url, headers: request.headers, body };
+    requests.push(record);
+    await handler(record, response);
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    requests,
+    async close() {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+function sendChatOk(response, text = "ok") {
+  response.writeHead(200, { "Content-Type": "text/event-stream" });
+  response.write(sse({ choices: [{ index: 0, delta: { content: text } }] }));
+  response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+  response.write(
+    sse({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } }),
+  );
+  response.end("data: [DONE]\n\n");
+}
+
+function sendResponsesJson(response, payload) {
+  response.writeHead(200, { "Content-Type": "application/json" });
+  response.end(JSON.stringify(payload));
+}
+
+test("provider headers, auth, query keys, body fields, max token field, and stream usage are configurable", async () => {
+  const server = await startRecordingServer(async (record, response) => {
+    if (record.url.startsWith("/v1/responses")) {
+      sendResponsesJson(response, {
+        id: "resp_direct",
+        status: "completed",
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "responses ok" }],
+          },
+        ],
+        usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+      });
+      return;
+    }
+    sendChatOk(response, "chat ok");
+  });
+  try {
+    const config = makeConfig(server.baseUrl, ".", {
+      apiStyle: "chat",
+      sessionId: "ph_provider123",
+      apiKeyHeader: "x-api-key",
+      apiKeyPrefix: "",
+      apiKeyQueryParam: "key",
+      sessionIdHeaders: ["x-session-id", "x-opencode-session", "x-affinity"],
+      extraHeaders: {
+        "X-Account": "acct-42",
+        "X-Session": "{sessionId}",
+        "X-Model": "{model}",
+      },
+      user: "user-99",
+      metadata: { trace: "abc", session: "{sessionId}" },
+      promptCacheKey: "cache-key-1",
+      safetyIdentifier: "safe-1",
+      serviceTier: "flex",
+      providerRouting: { order: ["provider-a"], allow_fallbacks: false },
+      extraBody: { global_extra: "yes", nested: { session: "{sessionId}" } },
+      chatExtraBody: { chat_only: "yes" },
+      responsesExtraBody: { responses_only: "yes" },
+      maxTokensField: "max_completion_tokens",
+      maxTokens: 777,
+      includeStreamUsage: true,
+    });
+    const result = await streamChatCompletion(
+      config,
+      [{ role: "user", content: "hello" }],
+      [],
+      new AbortController().signal,
+      () => {},
+    );
+    assert.equal(result.content, "chat ok");
+
+    const chatRequest = server.requests.find((request) => request.url.includes("/chat/completions"));
+    const chatUrl = new URL(chatRequest.url, server.baseUrl);
+    assert.equal(chatUrl.searchParams.get("key"), "sk-test");
+    assert.equal(chatRequest.headers["x-api-key"], "sk-test");
+    assert.equal(chatRequest.headers.authorization, undefined);
+    assert.equal(chatRequest.headers["x-session-id"], "ph_provider123");
+    assert.equal(chatRequest.headers["x-opencode-session"], "ph_provider123");
+    assert.equal(chatRequest.headers["x-affinity"], "ph_provider123");
+    assert.equal(chatRequest.headers["x-account"], "acct-42");
+    assert.equal(chatRequest.headers["x-session"], "ph_provider123");
+    assert.equal(chatRequest.headers["x-model"], "fake-model");
+    assert.equal(chatRequest.body.user, "user-99");
+    assert.deepEqual(chatRequest.body.metadata, { trace: "abc", session: "ph_provider123" });
+    assert.equal(chatRequest.body.prompt_cache_key, "cache-key-1");
+    assert.equal(chatRequest.body.safety_identifier, "safe-1");
+    assert.equal(chatRequest.body.service_tier, "flex");
+    assert.deepEqual(chatRequest.body.provider, {
+      order: ["provider-a"],
+      allow_fallbacks: false,
+    });
+    assert.equal(chatRequest.body.global_extra, "yes");
+    assert.deepEqual(chatRequest.body.nested, { session: "ph_provider123" });
+    assert.equal(chatRequest.body.chat_only, "yes");
+    assert.equal(chatRequest.body.responses_only, undefined);
+    assert.equal(chatRequest.body.max_completion_tokens, 777);
+    assert.equal(chatRequest.body.max_tokens, undefined);
+    assert.deepEqual(chatRequest.body.stream_options, { include_usage: true });
+
+    const responsesConfig = {
+      ...config,
+      apiStyle: "responses",
+      responseStore: true,
+      previousResponseId: "resp_previous",
+      extraHeaders: { "X-Session": "{sessionId}" },
+    };
+    const responsesResult = await streamChatCompletion(
+      responsesConfig,
+      [
+        { role: "user", content: "prior" },
+        {
+          role: "assistant",
+          content: "old answer",
+          reasoning_items: [
+            { type: "reasoning", id: "rs_replay", encrypted_content: "enc-replay" },
+          ],
+        },
+        { role: "user", content: "next" },
+      ],
+      [],
+      new AbortController().signal,
+      () => {},
+    );
+    assert.equal(responsesResult.content, "responses ok");
+    assert.equal(responsesResult.responseId, "resp_direct");
+    assert.equal(responsesResult.outputItems.length, 1);
+    const responsesRequest = server.requests.find((request) => request.url.includes("/responses"));
+    assert.equal(responsesRequest.body.store, true);
+    assert.equal(responsesRequest.body.previous_response_id, "resp_previous");
+    assert.equal(responsesRequest.body.max_output_tokens, 777);
+    assert.equal(responsesRequest.body.chat_only, undefined);
+    assert.equal(responsesRequest.body.responses_only, "yes");
+    assert.equal(responsesRequest.body.global_extra, "yes");
+    assert.equal(responsesRequest.body.user, "user-99");
+    assert.equal(responsesRequest.body.prompt_cache_key, "cache-key-1");
+    assert.equal(responsesRequest.body.safety_identifier, "safe-1");
+    assert.equal(responsesRequest.body.service_tier, "flex");
+    assert.ok(
+      responsesRequest.body.input.some(
+        (item) => item.type === "reasoning" && item.encrypted_content === "enc-replay",
+      ),
+    );
+
+    const noReplayConfig = { ...responsesConfig, replayReasoningItems: false };
+    await streamChatCompletion(
+      noReplayConfig,
+      [
+        { role: "user", content: "prior" },
+        {
+          role: "assistant",
+          content: "old answer",
+          reasoning_items: [
+            { type: "reasoning", id: "rs_replay", encrypted_content: "enc-replay" },
+          ],
+        },
+        { role: "user", content: "next" },
+      ],
+      [],
+      new AbortController().signal,
+      () => {},
+    );
+    const noReplayRequest = server.requests
+      .filter((request) => request.url.includes("/responses"))
+      .at(-1);
+    assert.equal(
+      noReplayRequest.body.input.some((item) => item.type === "reasoning"),
+      false,
+    );
+
+    const catalog = new ModelCatalog({
+      ...config,
+      apiStyle: "chat",
+    });
+    const models = await catalog.ensureLoaded();
+    assert.equal(models.some((model) => model.id === "fake-model"), true);
+    const modelsRequest = server.requests.find((request) => request.method === "GET");
+    assert.ok(modelsRequest);
+    assert.equal(modelsRequest.headers["x-api-key"], "sk-test");
+    assert.equal(new URL(modelsRequest.url, server.baseUrl).searchParams.get("key"), "sk-test");
+    assert.equal(modelsRequest.headers["x-account"], "acct-42");
+  } finally {
+    await server.close();
+  }
+});
+
+test("agent sends session affinity headers and chains previous_response_id with delta input", async () => {
+  const workspace = tempDir("provider-chain-ws");
+  const dataDir = tempDir("provider-chain-data");
+  let responseCounter = 0;
+  const handler = async (record, response) => {
+    if (record.body.previous_response_id === undefined) {
+      responseCounter += 1;
+      sendResponsesJson(response, {
+        id: `resp_${responseCounter}`,
+        status: "completed",
+        output: [
+          {
+            type: "reasoning",
+            id: "rs_first",
+            encrypted_content: "enc-first",
+            summary: [],
+          },
+          {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "First reply" }],
+          },
+        ],
+        usage: { input_tokens: 100, output_tokens: 5, total_tokens: 105 },
+      });
+      return;
+    }
+    sendResponsesJson(response, {
+      id: `resp_${responseCounter + 1}`,
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Second reply" }],
+        },
+      ],
+      usage: { input_tokens: 100, output_tokens: 5, total_tokens: 105 },
+    });
+  };
+  const server = await startRecordingServer(handler);
+  try {
+    const config = makeConfig(server.baseUrl, dataDir, {
+      apiStyle: "responses",
+      sessionIdHeaders: undefined,
+      extraHeaders: undefined,
+      responsesPreviousResponseId: true,
+      replayReasoningItems: true,
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    const events = [];
+    const signal = new AbortController().signal;
+    assert.equal(
+      await core.prompt(session, { text: "First" }, makeHost(events), signal),
+      "end_turn",
+    );
+    const firstRequest = server.requests.at(-1);
+    assert.equal(firstRequest.headers["commandcode-session-id"], session.id);
+    assert.equal(firstRequest.headers["x-session-id"], session.id);
+    assert.equal(firstRequest.headers["x-opencode-session"], session.id);
+    assert.equal(firstRequest.body.previous_response_id, undefined);
+    assert.equal(firstRequest.body.store, true);
+    const persistedAfterFirst = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    assert.equal(persistedAfterFirst.providerResponseId, "resp_1");
+    assert.equal(persistedAfterFirst.providerResponseNextInputIndex, 2);
+
+    assert.equal(
+      await core.prompt(session, { text: "Second" }, makeHost(events), signal),
+      "end_turn",
+    );
+    const secondRequest = server.requests.at(-1);
+    assert.equal(secondRequest.body.previous_response_id, "resp_1");
+    assert.equal(secondRequest.body.store, true);
+    assert.deepEqual(secondRequest.body.input, [
+      { role: "user", content: "Second" },
+    ]);
+    assert.equal(secondRequest.headers["x-session-id"], session.id);
+    const persistedAfterSecond = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    assert.equal(persistedAfterSecond.providerResponseId, "resp_2");
+  } finally {
+    await server.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("agent replays encrypted reasoning items with stateless Responses requests", async () => {
+  const workspace = tempDir("provider-replay-ws");
+  const dataDir = tempDir("provider-replay-data");
+  const handler = async (record, response) => {
+    sendResponsesJson(response, {
+      id: `resp_${server.requests.length}`,
+      status: "completed",
+      output: [
+        {
+          type: "reasoning",
+          id: "rs_stateless",
+          encrypted_content: "enc-stateless",
+          summary: [],
+        },
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Stateless reply" }],
+        },
+      ],
+      usage: { input_tokens: 50, output_tokens: 5, total_tokens: 55 },
+    });
+  };
+  const server = await startRecordingServer(handler);
+  try {
+    const config = makeConfig(server.baseUrl, dataDir, {
+      apiStyle: "responses",
+      responsesPreviousResponseId: false,
+      replayReasoningItems: true,
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    const events = [];
+    const signal = new AbortController().signal;
+    await core.prompt(session, { text: "First" }, makeHost(events), signal);
+    assert.equal(session.messages[1].reasoning_items[0].encrypted_content, "enc-stateless");
+    await core.prompt(session, { text: "Follow up" }, makeHost(events), signal);
+    const secondRequest = server.requests.at(-1);
+    assert.equal(secondRequest.body.store, false);
+    assert.equal(secondRequest.body.previous_response_id, undefined);
+    const reasoningIndex = secondRequest.body.input.findIndex(
+      (item) => item.type === "reasoning" && item.encrypted_content === "enc-stateless",
+    );
+    assert.ok(reasoningIndex >= 0);
+    const assistantIndex = secondRequest.body.input.findIndex(
+      (item) => item.role === "assistant" && item.content === "Stateless reply",
+    );
+    assert.ok(reasoningIndex < assistantIndex);
+  } finally {
+    await server.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("agent omits replayed reasoning items when replayReasoningItems is false", async () => {
+  const workspace = tempDir("provider-noreplay-ws");
+  const dataDir = tempDir("provider-noreplay-data");
+  let calls = 0;
+  const handler = async (_record, response) => {
+    calls += 1;
+    sendResponsesJson(response, {
+      id: `resp_${calls}`,
+      status: "completed",
+      output: [
+        { type: "reasoning", id: "rs_x", encrypted_content: "enc-x", summary: [] },
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Reply" }],
+        },
+      ],
+      usage: { input_tokens: 50, output_tokens: 5, total_tokens: 55 },
+    });
+  };
+  const server = await startRecordingServer(handler);
+  try {
+    const config = makeConfig(server.baseUrl, dataDir, {
+      apiStyle: "responses",
+      responsesPreviousResponseId: false,
+      replayReasoningItems: false,
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    const host = makeHost([]);
+    const signal = new AbortController().signal;
+    await core.prompt(session, { text: "First" }, host, signal);
+    assert.equal(session.messages[1].reasoning_items, undefined);
+    await core.prompt(session, { text: "Second" }, host, signal);
+    const secondRequest = server.requests.at(-1);
+    assert.equal(
+      secondRequest.body.input.some((item) => item.type === "reasoning"),
+      false,
+    );
+  } finally {
+    await server.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("previous response id errors are classified narrowly", () => {
+  assert.equal(
+    isPreviousResponseIdError(
+      new LlmError(
+        'Model request failed with HTTP 400: {"error":{"code":"previous_response_not_found","message":"Previous response not found."}}',
+        { status: 400, code: "previous_response_not_found" },
+      ),
+    ),
+    true,
+  );
+  assert.equal(
+    isPreviousResponseIdError(
+      new LlmError("Previous response with id 'resp_1' was not stored or has expired.", {
+        status: 404,
+        code: "invalid_request_error",
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    isPreviousResponseIdError(
+      new LlmError("The previous_response.id does not exist for this project.", {
+        status: 400,
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    isPreviousResponseIdError(
+      new LlmError(
+        'Model request failed with HTTP 400: {"error":{"message":"The provider rejected this request (type: invalid_request_error).","type":"invalid_request_error"}}',
+        { status: 400, code: "invalid_request_error" },
+      ),
+    ),
+    true,
+  );
+  assert.equal(
+    isPreviousResponseIdError(
+      new LlmError("Invalid model parameter", { status: 400, code: "invalid_request_error" }),
+    ),
+    false,
+  );
+  assert.equal(
+    isPreviousResponseIdError(new LlmError("Rate limited", { status: 429 })),
+    false,
+  );
+});
+
+test("agent falls back to full history when previous_response_id is rejected", async () => {
+  const workspace = tempDir("provider-fallback-ws");
+  const dataDir = tempDir("provider-fallback-data");
+  const state = { rejectNextChain: true };
+  const handler = async (record, response) => {
+    if (record.body.previous_response_id !== undefined) {
+      if (state.rejectNextChain) {
+        state.rejectNextChain = false;
+        response.writeHead(400, { "Content-Type": "application/json" });
+        response.end(
+          JSON.stringify({
+            error: {
+              code: "previous_response_not_found",
+              message: "Previous response not found or expired.",
+            },
+          }),
+        );
+        return;
+      }
+      sendResponsesJson(response, {
+        id: "resp_unexpected_chain",
+        status: "completed",
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "Unexpected chain." }],
+          },
+        ],
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+      });
+      return;
+    }
+    const userText = Array.isArray(record.body.input)
+      ? record.body.input
+          .filter((item) => item.role === "user")
+          .map((item) => (typeof item.content === "string" ? item.content : ""))
+          .at(-1)
+      : "";
+    sendResponsesJson(response, {
+      id: `resp_${server.requests.length}`,
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: `${userText || "First"} reply` }],
+        },
+      ],
+      usage: { input_tokens: 30, output_tokens: 5, total_tokens: 35 },
+    });
+  };
+  const server = await startRecordingServer(handler);
+  try {
+    const config = makeConfig(server.baseUrl, dataDir, {
+      apiStyle: "responses",
+      responsesPreviousResponseId: true,
+      replayReasoningItems: true,
+    });
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore(config, store);
+    const session = core.newSession(workspace);
+    const events = [];
+    const debug = [];
+    const host = {
+      async emit(event) {
+        events.push(event);
+      },
+      async requestPermission() {
+        return "allow";
+      },
+      debug(message) {
+        debug.push(message);
+      },
+    };
+    const signal = new AbortController().signal;
+    assert.equal(
+      await core.prompt(session, { text: "First" }, host, signal),
+      "end_turn",
+    );
+    assert.equal(session.providerResponseState.responseId.startsWith("resp_"), true);
+
+    assert.equal(
+      await core.prompt(session, { text: "Second" }, host, signal),
+      "end_turn",
+    );
+    assert.equal(server.requests.length, 3);
+    const chainAttempt = server.requests[1];
+    assert.equal(chainAttempt.body.previous_response_id, "resp_1");
+    const fallbackRequest = server.requests[2];
+    assert.equal(fallbackRequest.body.previous_response_id, undefined);
+    assert.ok(
+      fallbackRequest.body.input.some(
+        (item) => item.role === "assistant" && item.content === "First reply",
+      ),
+    );
+    assert.ok(
+      fallbackRequest.body.input.some(
+        (item) => item.role === "user" && item.content === "Second",
+      ),
+    );
+    assert.equal(session.responsesChainingDisabled, true);
+    assert.equal(session.providerResponseState, undefined);
+    assert.ok(debug.some((message) => message.includes("previous_response_id was rejected")));
+    const persisted = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    assert.equal(persisted.providerResponseId, undefined);
+
+    assert.equal(
+      await core.prompt(session, { text: "Third" }, host, signal),
+      "end_turn",
+    );
+    assert.equal(server.requests.length, 4);
+    assert.equal(server.requests[3].body.previous_response_id, undefined);
+    assert.ok(
+      server.requests[3].body.input.some(
+        (item) => item.role === "assistant" && item.content === "Second reply",
+      ),
+    );
+  } finally {
+    await server.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("provider cache usage fields are parsed and exposed in usage events", async () => {
+  let call = 0;
+  const handler = async (record, response) => {
+    call += 1;
+    if (record.url.includes("/responses")) {
+      sendResponsesJson(response, {
+        id: `resp_cache_${call}`,
+        status: "completed",
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "responses cache" }],
+          },
+        ],
+        usage: {
+          input_tokens: 100,
+          output_tokens: 5,
+          total_tokens: 105,
+          input_tokens_details: { cached_tokens: 55 },
+          cache_creation_input_tokens: 11,
+        },
+      });
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (call === 1) {
+      response.write(sse({ choices: [{ index: 0, delta: { content: "openai cache" } }] }));
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+      response.write(
+        sse({
+          choices: [],
+          usage: {
+            prompt_tokens: 100,
+            completion_tokens: 5,
+            total_tokens: 105,
+            prompt_tokens_details: { cached_tokens: 60 },
+          },
+        }),
+      );
+    } else {
+      response.write(sse({ choices: [{ index: 0, delta: { content: "deepseek cache" } }] }));
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+      response.write(
+        sse({
+          choices: [],
+          usage: {
+            prompt_tokens: 100,
+            completion_tokens: 5,
+            total_tokens: 105,
+            prompt_cache_hit_tokens: 70,
+            prompt_cache_miss_tokens: 30,
+            cache_creation_input_tokens: 12,
+          },
+        }),
+      );
+    }
+    response.end("data: [DONE]\n\n");
+  };
+  const server = await startRecordingServer(handler);
+  try {
+    const baseConfig = makeConfig(server.baseUrl, ".");
+    const openAi = await streamChatCompletion(
+      { ...baseConfig, apiStyle: "chat" },
+      [{ role: "user", content: "hi" }],
+      [],
+      new AbortController().signal,
+      () => {},
+    );
+    assert.equal(openAi.usage.cachedPromptTokens, 60);
+    assert.equal(openAi.usage.cacheCreationTokens, undefined);
+
+    const deepSeek = await streamChatCompletion(
+      { ...baseConfig, apiStyle: "chat" },
+      [{ role: "user", content: "hi" }],
+      [],
+      new AbortController().signal,
+      () => {},
+    );
+    assert.equal(deepSeek.usage.cachedPromptTokens, 70);
+    assert.equal(deepSeek.usage.promptCacheHitTokens, 70);
+    assert.equal(deepSeek.usage.promptCacheMissTokens, 30);
+    assert.equal(deepSeek.usage.cacheCreationTokens, 12);
+
+    const responses = await streamChatCompletion(
+      { ...baseConfig, apiStyle: "responses" },
+      [{ role: "user", content: "hi" }],
+      [],
+      new AbortController().signal,
+      () => {},
+    );
+    assert.equal(responses.usage.cachedPromptTokens, 55);
+    assert.equal(responses.usage.cacheCreationTokens, 11);
+  } finally {
+    await server.close();
+  }
+});
+
+test("agent usage events and debug output include cache hit fields", async () => {
+  const workspace = tempDir("provider-cache-ws");
+  const dataDir = tempDir("provider-cache-data");
+  const handler = async (_record, response) => {
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ index: 0, delta: { content: "cached reply" } }] }));
+    response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+    response.write(
+      sse({
+        choices: [],
+        usage: {
+          prompt_tokens: 100,
+          completion_tokens: 5,
+          total_tokens: 105,
+          prompt_tokens_details: { cached_tokens: 64 },
+        },
+      }),
+    );
+    response.end("data: [DONE]\n\n");
+  };
+  const server = await startRecordingServer(handler);
+  try {
+    const config = makeConfig(server.baseUrl, dataDir, { apiStyle: "chat" });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    const events = [];
+    const debug = [];
+    const host = {
+      async emit(event) {
+        events.push(event);
+      },
+      async requestPermission() {
+        return "allow";
+      },
+      debug(message) {
+        debug.push(message);
+      },
+    };
+    await core.prompt(session, { text: "Hi" }, host, new AbortController().signal);
+    const usageEvent = events.filter((event) => event.type === "usage_update").at(-1);
+    assert.equal(usageEvent.cachedPromptTokens, 64);
+    assert.equal(session.lastCacheUsage.cachedPromptTokens, 64);
+    assert.ok(debug.some((message) => message.includes("Model cache usage")));
+    assert.ok(debug.some((message) => message.includes("\"cachedPromptTokens\":64")));
+  } finally {
+    await server.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});

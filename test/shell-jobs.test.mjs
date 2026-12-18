@@ -1,0 +1,259 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as http from "node:http";
+import * as os from "node:os";
+import * as path from "node:path";
+
+import { HarnessCore } from "../dist/agent.js";
+import { SessionStore } from "../dist/sessionStore.js";
+import { ShellJobManager, detectShell, executeTool } from "../dist/tools.js";
+import { Workspace } from "../dist/workspace.js";
+
+function tempDir(name) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `pocket-harness-${name}-`));
+}
+
+function removeDir(dir) {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}
+
+function makeConfig(dataDir, overrides = {}) {
+  return {
+    baseUrl: "http://127.0.0.1:9/v1",
+    apiKey: "test-key",
+    model: "fake-model",
+    reasoningEffort: "off",
+    compactionModel: [],
+    compactionModels: {},
+    modelRoles: {},
+    compactionEffort: "inherit",
+    modelEfforts: {},
+    autoCompact: false,
+    precomputeCompaction: false,
+    maxSteps: 8,
+    maxTokens: undefined,
+    temperature: undefined,
+    requestTimeoutMs: 5000,
+    shellTimeoutMs: 10_000,
+    dataDir,
+    debug: false,
+    ...overrides,
+  };
+}
+
+function shellCommand(shell, powershell, posix) {
+  return shell.kind === "powershell" ? powershell : posix;
+}
+
+test("foreground shell streams output chunks and background jobs can be listed, waited, read, and killed", async () => {
+  const root = tempDir("jobs-ws");
+  const dataDir = tempDir("jobs-data");
+  const jobs = new ShellJobManager();
+  const shell = detectShell();
+  try {
+    const workspace = new Workspace(root);
+    const config = makeConfig(dataDir);
+    const signal = new AbortController().signal;
+    const streamed = [];
+    const context = {
+      workspace,
+      config,
+      signal,
+      jobs,
+      onOutput: (stream, text) => streamed.push({ stream, text }),
+    };
+
+    const foreground = await executeTool(
+      "shell",
+      {
+        command: shellCommand(
+          shell,
+          "Write-Output 'one'; Start-Sleep -Milliseconds 80; Write-Output 'two'",
+          "printf 'one\\n'; sleep 0.1; printf 'two\\n'",
+        ),
+      },
+      context,
+    );
+    assert.equal(foreground.isError, false);
+    assert.match(foreground.output, /one/);
+    assert.match(foreground.output, /two/);
+    assert.ok(streamed.some((entry) => entry.stream === "stdout"));
+    assert.match(streamed.map((entry) => entry.text).join(""), /one/);
+    assert.match(streamed.map((entry) => entry.text).join(""), /two/);
+
+    const started = await executeTool(
+      "shell",
+      {
+        command: shellCommand(
+          shell,
+          "Write-Output 'job one'; Start-Sleep -Milliseconds 120; Write-Output 'job two'",
+          "printf 'job one\\n'; sleep 0.15; printf 'job two\\n'",
+        ),
+        background: true,
+      },
+      context,
+    );
+    assert.equal(started.isError, false);
+    assert.match(started.output, /Started background job job_1/);
+    assert.equal(started.rawOutput.job_id, "job_1");
+
+    const listed = await executeTool("job_list", {}, context);
+    assert.equal(listed.isError, false);
+    assert.match(listed.output, /job_1\trunning\t-\t/);
+
+    const waited = await executeTool("job_wait", { job_id: "job_1", timeout_ms: 5000 }, context);
+    assert.equal(waited.isError, false);
+    assert.match(waited.output, /status: completed/);
+    assert.match(waited.output, /exit code: 0/);
+    assert.match(waited.output, /job one/);
+    assert.match(waited.output, /job two/);
+
+    const output = await executeTool("job_output", { job_id: "job_1" }, context);
+    assert.equal(output.isError, false);
+    assert.match(output.output, /status: completed/);
+
+    const sleeper = await executeTool(
+      "shell",
+      { command: shellCommand(shell, "Start-Sleep -Seconds 10", "sleep 10"), background: true },
+      context,
+    );
+    const sleeperId = sleeper.rawOutput.job_id;
+    assert.match(sleeperId, /^job_2$/u);
+    const killed = await executeTool("job_kill", { job_id: sleeperId }, context);
+    assert.equal(killed.isError, false);
+    assert.match(killed.output, /Killed background job job_2/);
+    const killedStatus = await executeTool("job_wait", { job_id: sleeperId, timeout_ms: 5000 }, context);
+    assert.match(killedStatus.output, /status: killed/);
+
+    const unknown = await executeTool("job_output", { job_id: "missing" }, context);
+    assert.equal(unknown.isError, true);
+    assert.match(unknown.output, /Unknown background job/);
+  } finally {
+    jobs.closeAll();
+    removeDir(root);
+    removeDir(dataDir);
+  }
+});
+
+async function startStreamingModel() {
+  const sockets = new Set();
+  const server = http.createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk.toString();
+    const parsed = JSON.parse(body);
+    const hasToolResult = parsed.messages.some((message) => message.role === "tool");
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (!hasToolResult) {
+      response.write(
+        `data: ${JSON.stringify({
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_shell_stream",
+                    type: "function",
+                    function: {
+                      name: "shell",
+                      arguments: JSON.stringify({
+                        command:
+                          process.platform === "win32"
+                            ? "Write-Output 'streamed output'"
+                            : "printf 'streamed output\\n'",
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        })}\n\n`,
+      );
+      response.write(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`,
+      );
+    } else {
+      response.write(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "Shell done." } }] })}\n\n`,
+      );
+      response.write(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`,
+      );
+    }
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    async close() {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+test("agent emits in-progress streaming tool updates before a shell completes", async () => {
+  const workspace = tempDir("jobs-agent-ws");
+  const dataDir = tempDir("jobs-agent-data");
+  const model = await startStreamingModel();
+  try {
+    const config = makeConfig(dataDir, { baseUrl: model.baseUrl });
+    const core = new HarnessCore(config, new SessionStore(dataDir));
+    const session = core.newSession(workspace);
+    const events = [];
+    const host = {
+      async emit(event) {
+        events.push(event);
+      },
+      async requestPermission() {
+        return "allow";
+      },
+      debug() {},
+    };
+    const stop = await core.prompt(
+      session,
+      { text: "Run shell" },
+      host,
+      new AbortController().signal,
+    );
+    assert.equal(stop, "end_turn");
+    const streamingUpdates = events.filter(
+      (event) =>
+        event.type === "tool_call_update" &&
+        event.status === "in_progress" &&
+        event.rawOutput !== null &&
+        typeof event.rawOutput === "object" &&
+        typeof event.rawOutput.delta === "string",
+    );
+    assert.ok(streamingUpdates.length > 0, "expected streamed shell output updates");
+    assert.match(
+      streamingUpdates.map((event) => event.rawOutput.delta).join(""),
+      /streamed output/,
+    );
+    const completed = events.find(
+      (event) =>
+        event.type === "tool_call_update" &&
+        event.toolCallId === "call_shell_stream" &&
+        event.status === "completed",
+    );
+    assert.ok(completed);
+    assert.match(completed.content[0].content.text, /streamed output/);
+    assert.equal(
+      events.some(
+        (event) => event.type === "tool_call" && event.kind === "execute" && event.name === "shell",
+      ),
+      true,
+    );
+  } finally {
+    await model.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});

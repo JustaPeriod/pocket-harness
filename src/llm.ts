@@ -66,6 +66,43 @@ export function isOutputLimitError(error: unknown): boolean {
   return mentionsOutput && mentionsBound;
 }
 
+export function isPreviousResponseIdError(error: unknown): boolean {
+  if (!(error instanceof LlmError)) return false;
+  if (
+    error.status !== undefined &&
+    ![400, 404, 409, 410, 422].includes(error.status)
+  ) {
+    return false;
+  }
+  const code = error.code ?? "";
+  if (
+    /previous[_ ]?response[_ ]?(?:id[_ ]?)?(?:not[_ ]?found|expired|invalid|unknown|missing)|invalid[_ ]?previous[_ ]?response|response[_ ]?not[_ ]?found|response[_ ]?expired/iu.test(
+      code,
+    )
+  ) {
+    return true;
+  }
+  const text = `${code} ${error.message}`;
+  if (
+    /previous[_ ]?response(?:[_ ]?id)?/iu.test(text) &&
+    /(?:not[_ ]?found|does not exist|doesn't exist|not exist|no such|expired|invalid|unknown|missing|stale|deleted|not stored|was not stored|cannot be found|could not be found|belongs to another|mismatch)/iu.test(
+      text,
+    )
+  ) {
+    return true;
+  }
+  if (/provider rejected this request/iu.test(error.message)) {
+    return true;
+  }
+  if (
+    /\bprevious_response\./iu.test(error.message) &&
+    /\b(?:not found|expired|invalid|does not exist)\b/iu.test(error.message)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function isModelUnavailableError(error: unknown): boolean {
   if (!(error instanceof LlmError)) return false;
   if (error.status !== undefined && ![400, 403, 404, 422].includes(error.status)) {
@@ -115,6 +152,10 @@ export interface LlmUsage {
   completionTokens?: number;
   totalTokens?: number;
   reasoningTokens?: number;
+  cachedPromptTokens?: number;
+  cacheCreationTokens?: number;
+  promptCacheHitTokens?: number;
+  promptCacheMissTokens?: number;
 }
 
 export interface LlmResult {
@@ -122,6 +163,8 @@ export interface LlmResult {
   toolCalls: LlmToolCall[];
   finishReason: string | null;
   usage?: LlmUsage;
+  responseId?: string;
+  outputItems?: unknown[];
 }
 
 export interface LlmDelta {
@@ -140,6 +183,8 @@ interface StreamAccumulator {
   calls: Map<number, PartialToolCall>;
   finishReason: string | null;
   usage?: LlmUsage;
+  responseId?: string;
+  outputItems?: unknown[];
 }
 
 function errorMessage(error: unknown): string {
@@ -190,6 +235,13 @@ function readNumber(record: Record<string, unknown>, ...keys: string[]): number 
   return undefined;
 }
 
+function readDetails(record: Record<string, unknown>, key: string): Record<string, unknown> | undefined {
+  const value = record[key];
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
 function parseUsage(raw: unknown): LlmUsage | undefined {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const record = raw as Record<string, unknown>;
@@ -200,24 +252,38 @@ function parseUsage(raw: unknown): LlmUsage | undefined {
     (promptTokens !== undefined && completionTokens !== undefined
       ? promptTokens + completionTokens
       : undefined);
-  const completionDetails =
-    record.completion_tokens_details !== null &&
-    typeof record.completion_tokens_details === "object"
-      ? (record.completion_tokens_details as Record<string, unknown>)
-      : undefined;
-  const outputDetails =
-    record.output_tokens_details !== null && typeof record.output_tokens_details === "object"
-      ? (record.output_tokens_details as Record<string, unknown>)
-      : undefined;
+  const promptDetails = readDetails(record, "prompt_tokens_details");
+  const inputDetails = readDetails(record, "input_tokens_details");
+  const completionDetails = readDetails(record, "completion_tokens_details");
+  const outputDetails = readDetails(record, "output_tokens_details");
   const reasoningTokens =
     readNumber(record, "reasoning_tokens") ??
     (completionDetails === undefined ? undefined : readNumber(completionDetails, "reasoning_tokens")) ??
     (outputDetails === undefined ? undefined : readNumber(outputDetails, "reasoning_tokens"));
+  const deepSeekHit = readNumber(record, "prompt_cache_hit_tokens");
+  const promptCacheMissTokens = readNumber(record, "prompt_cache_miss_tokens");
+  const cachedFromDetails =
+    (promptDetails === undefined ? undefined : readNumber(promptDetails, "cached_tokens", "cached_input_tokens")) ??
+    (inputDetails === undefined ? undefined : readNumber(inputDetails, "cached_tokens", "cached_input_tokens"));
+  const cacheReadTokens = readNumber(record, "cache_read_input_tokens", "cached_input_tokens");
+  const cachedPromptTokens = cachedFromDetails ?? deepSeekHit ?? cacheReadTokens;
+  const cacheCreationTokens =
+    readNumber(record, "cache_creation_input_tokens", "cache_creation_tokens", "cache_write_tokens") ??
+    (promptDetails === undefined
+      ? undefined
+      : readNumber(promptDetails, "cache_creation_tokens", "cache_creation_input_tokens")) ??
+    (inputDetails === undefined
+      ? undefined
+      : readNumber(inputDetails, "cache_creation_tokens", "cache_creation_input_tokens"));
   if (
     promptTokens === undefined &&
     completionTokens === undefined &&
     totalTokens === undefined &&
-    reasoningTokens === undefined
+    reasoningTokens === undefined &&
+    cachedPromptTokens === undefined &&
+    cacheCreationTokens === undefined &&
+    deepSeekHit === undefined &&
+    promptCacheMissTokens === undefined
   ) {
     return undefined;
   }
@@ -226,6 +292,10 @@ function parseUsage(raw: unknown): LlmUsage | undefined {
     ...(completionTokens === undefined ? {} : { completionTokens }),
     ...(totalTokens === undefined ? {} : { totalTokens }),
     ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
+    ...(cachedPromptTokens === undefined ? {} : { cachedPromptTokens }),
+    ...(cacheCreationTokens === undefined ? {} : { cacheCreationTokens }),
+    ...(deepSeekHit === undefined ? {} : { promptCacheHitTokens: deepSeekHit }),
+    ...(promptCacheMissTokens === undefined ? {} : { promptCacheMissTokens }),
   };
 }
 
@@ -355,6 +425,8 @@ function finalizeResult(accumulator: StreamAccumulator): LlmResult {
     toolCalls,
     finishReason: accumulator.finishReason,
     ...(accumulator.usage === undefined ? {} : { usage: accumulator.usage }),
+    ...(accumulator.responseId === undefined ? {} : { responseId: accumulator.responseId }),
+    ...(accumulator.outputItems === undefined ? {} : { outputItems: accumulator.outputItems }),
   };
 }
 
@@ -409,13 +481,112 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function modelHeaders(config: HarnessConfig): Record<string, string> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    Accept: "text/event-stream, application/json",
-  };
-  if (config.apiKey.length > 0) headers.Authorization = `Bearer ${config.apiKey}`;
+const DEFAULT_SESSION_ID_HEADERS = [
+  "CommandCode-Session-Id",
+  "x-session-id",
+  "x-opencode-session",
+];
+
+function templateValue(
+  value: unknown,
+  context: { sessionId?: string; model?: string },
+): unknown {
+  if (typeof value === "string") {
+    return value
+      .replace(/\{sessionId\}/gu, context.sessionId ?? "")
+      .replace(/\{model\}/gu, context.model ?? "");
+  }
+  if (Array.isArray(value)) return value.map((entry) => templateValue(entry, context));
+  if (isRecord(value)) {
+    const mapped: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      mapped[key] = templateValue(entry, context);
+    }
+    return mapped;
+  }
+  return value;
+}
+
+function mergeExtraBody(
+  body: Record<string, unknown>,
+  extra: Record<string, unknown> | undefined,
+  config: HarnessConfig,
+): void {
+  if (extra === undefined) return;
+  const context = { sessionId: config.sessionId, model: config.model };
+  for (const [key, value] of Object.entries(extra)) {
+    body[key] = templateValue(value, context);
+  }
+}
+
+function applyProviderFields(
+  body: Record<string, unknown>,
+  config: HarnessConfig,
+): void {
+  const context = { sessionId: config.sessionId, model: config.model };
+  if (config.user !== undefined) body.user = config.user;
+  if (config.metadata !== undefined) body.metadata = templateValue(config.metadata, context);
+  if (config.promptCacheKey !== undefined) body.prompt_cache_key = config.promptCacheKey;
+  if (config.safetyIdentifier !== undefined) body.safety_identifier = config.safetyIdentifier;
+  if (config.serviceTier !== undefined) body.service_tier = config.serviceTier;
+  if (config.providerRouting !== undefined) {
+    body.provider = templateValue(config.providerRouting, context);
+  }
+}
+
+export function providerUrl(config: HarnessConfig, pathOrUrl: string): string {
+  const base = config.baseUrl.replace(/\/+$/u, "");
+  let url = /^https?:\/\//iu.test(pathOrUrl) ? pathOrUrl : `${base}${pathOrUrl}`;
+  if (
+    config.apiKeyQueryParam !== undefined &&
+    config.apiKeyQueryParam.trim().length > 0 &&
+    config.apiKey.length > 0
+  ) {
+    try {
+      const parsed = new URL(url);
+      parsed.searchParams.set(config.apiKeyQueryParam.trim(), config.apiKey);
+      url = parsed.toString();
+    } catch {
+      // Leave the URL as-is when it cannot be parsed.
+    }
+  }
+  return url;
+}
+
+export function providerRequestHeaders(
+  config: HarnessConfig,
+  accept: string,
+  contentType?: string,
+): Record<string, string> {
+  const headers: Record<string, string> = { Accept: accept };
+  if (contentType !== undefined) headers["Content-Type"] = contentType;
+  const apiKeyHeader = config.apiKeyHeader?.trim() || "Authorization";
+  const apiKeyPrefix =
+    config.apiKeyPrefix ??
+    (apiKeyHeader.toLowerCase() === "authorization" ? "Bearer " : "");
+  if (config.apiKey.length > 0) {
+    headers[apiKeyHeader] = `${apiKeyPrefix}${config.apiKey}`;
+  }
+  const sessionId = config.sessionId;
+  if (sessionId !== undefined && sessionId.length > 0) {
+    for (const headerName of config.sessionIdHeaders ?? DEFAULT_SESSION_ID_HEADERS) {
+      if (headerName.trim().length > 0) headers[headerName] = sessionId;
+    }
+  }
+  const context = { sessionId: config.sessionId, model: config.model };
+  for (const [name, value] of Object.entries(config.extraHeaders ?? {})) {
+    if (name.trim().length === 0) continue;
+    headers[name] = String(templateValue(value, context));
+  }
   return headers;
+}
+
+function modelHeaders(config: HarnessConfig): Record<string, string> {
+  return providerRequestHeaders(
+    config,
+    "text/event-stream, application/json",
+    "application/json",
+  );
 }
 
 async function openModelResponse(
@@ -426,7 +597,7 @@ async function openModelResponse(
   timeoutSignal: AbortSignal,
 ): Promise<Response> {
   const requestSignal = AbortSignal.any([signal, timeoutSignal]);
-  const url = `${config.baseUrl.replace(/\/+$/u, "")}${path}`;
+  const url = providerUrl(config, path);
   let response: Response;
   try {
     response = await fetch(url, {
@@ -591,8 +762,15 @@ function buildChatBody(
   if (config.reasoningEffort !== undefined && config.reasoningEffort !== "off") {
     body.reasoning_effort = config.reasoningEffort;
   }
-  if (config.maxTokens !== undefined) body.max_tokens = config.maxTokens;
+  if (config.maxTokens !== undefined) {
+    const field = config.maxTokensField ?? "max_tokens";
+    body[field] = config.maxTokens;
+  }
   if (config.temperature !== undefined) body.temperature = config.temperature;
+  if (config.includeStreamUsage !== false) body.stream_options = { include_usage: true };
+  applyProviderFields(body, config);
+  mergeExtraBody(body, config.extraBody, config);
+  mergeExtraBody(body, config.chatExtraBody, config);
   return body;
 }
 
@@ -674,6 +852,11 @@ function buildResponsesBody(
       continue;
     }
     if (message.role === "assistant") {
+      if (config.replayReasoningItems !== false && Array.isArray(message.reasoning_items)) {
+        for (const item of message.reasoning_items) {
+          if (isRecord(item)) input.push({ ...item });
+        }
+      }
       const text =
         typeof message.content === "string"
           ? message.content
@@ -716,8 +899,14 @@ function buildResponsesBody(
     model: config.model,
     input,
     stream: true,
-    store: false,
+    store: config.responseStore ?? config.responsesPreviousResponseId === true,
   };
+  if (
+    typeof config.previousResponseId === "string" &&
+    config.previousResponseId.length > 0
+  ) {
+    body.previous_response_id = config.previousResponseId;
+  }
   if (systemTexts.length > 0) body.instructions = systemTexts.join("\n\n");
   if (tools.length > 0) {
     body.tools = tools.map((tool) => ({
@@ -734,6 +923,9 @@ function buildResponsesBody(
   }
   if (config.maxTokens !== undefined) body.max_output_tokens = config.maxTokens;
   if (config.temperature !== undefined) body.temperature = config.temperature;
+  applyProviderFields(body, config);
+  mergeExtraBody(body, config.extraBody, config);
+  mergeExtraBody(body, config.responsesExtraBody, config);
   return body;
 }
 
@@ -771,6 +963,12 @@ function applyCompletedResponsesOutput(
     if (isRecord(response.usage)) {
       const usage = parseUsage(response.usage);
       if (usage !== undefined) accumulator.usage = usage;
+    }
+    if (typeof response.id === "string" && response.id.length > 0) {
+      accumulator.responseId = response.id;
+    }
+    if (Array.isArray(response.output)) {
+      accumulator.outputItems = response.output;
     }
     if (isRecord(response.error) && typeof response.error.message === "string") {
       throw new LlmError(`Model response error: ${response.error.message}`, {

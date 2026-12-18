@@ -1,10 +1,12 @@
 #!/usr/bin/env node
+import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline/promises";
 
 import { runAcpServer } from "./acp.js";
 import { HarnessCore, HarnessError, type AgentSession } from "./agent.js";
 import { ModelCatalog } from "./catalog.js";
+import { CliHost } from "./cliHost.js";
 import {
   configIssues,
   formatConfigForDoctor,
@@ -12,22 +14,31 @@ import {
   type HarnessConfig,
   type LoadedConfig,
 } from "./config.js";
-import { SessionStore } from "./sessionStore.js";
+import { discoverCommands } from "./extensibility.js";
+import { SessionStore, type StoredSession } from "./sessionStore.js";
 import { detectShell } from "./tools.js";
-import type {
-  AgentEvent,
-  AgentHost,
-  PermissionOutcome,
-  PermissionRequest,
-} from "./types.js";
+import type { PromptContent, WireImage } from "./types.js";
 import { APP_TITLE, VERSION } from "./version.js";
 
 interface CliOptions {
-  command: "acp" | "doctor" | "run" | "interactive" | "help" | "version";
+  command: "acp" | "doctor" | "run" | "interactive" | "sessions" | "help" | "version";
   cwd: string;
+  cwdExplicit: boolean;
   autoApprove: boolean;
   prompt?: string;
+  images: string[];
+  resume?: string;
 }
+
+const IMAGE_MIME_TYPES: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".bmp": "image/bmp",
+};
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 
 const USAGE = `${APP_TITLE} ${VERSION}
 
@@ -36,14 +47,21 @@ Usage:
       Run the ACP stdio server. Point T3 Code's Local ACP command at:
       node <this folder>/dist/cli.js acp
 
-  pocket-harness run [--cwd DIR] [--yes] <prompt...>
+  pocket-harness run [--cwd DIR] [--yes] [--resume ID] [--image FILE]... <prompt...>
       Run one prompt and exit. --yes approves edits and shell commands.
+      --resume continues a saved session. --image attaches local image files.
 
-  pocket-harness [--cwd DIR] [--yes]
+  pocket-harness [--cwd DIR] [--yes] [--resume ID] [--image FILE]...
       Start a small interactive terminal session.
+
+  pocket-harness sessions
+      List saved sessions with id, title, cwd, and update time.
 
   pocket-harness doctor
       Show model configuration, paths, issues, and shell details.
+
+Interactive commands:
+  /help, /clear, /model, /image FILE, /images, /clear-images, /resume ID, /sessions, /exit
 
 Config:
   POCKET_HARNESS_BASE_URL, POCKET_HARNESS_API_KEY, POCKET_HARNESS_MODEL
@@ -53,20 +71,55 @@ Config:
 
 function parseArgs(argv: string[]): CliOptions {
   let cwd = process.cwd();
+  let cwdExplicit = false;
   let autoApprove = false;
   let command: CliOptions["command"] | undefined;
+  let resume: string | undefined;
   const promptParts: string[] = [];
+  const images: string[] = [];
 
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index]!;
     if (arg === "--help" || arg === "-h" || arg === "help") {
-      return { command: "help", cwd, autoApprove };
+      return { command: "help", cwd, cwdExplicit, autoApprove, images, ...(resume ? { resume } : {}) };
     }
     if (arg === "--version" || arg === "-v" || arg === "version") {
-      return { command: "version", cwd, autoApprove };
+      return { command: "version", cwd, cwdExplicit, autoApprove, images, ...(resume ? { resume } : {}) };
     }
     if (arg === "--yes" || arg === "-y" || arg === "--auto-approve") {
       autoApprove = true;
+      continue;
+    }
+    if (arg === "--resume" || arg === "-r") {
+      const value = argv[++index];
+      if (value === undefined || value.trim().length === 0) {
+        throw new HarnessError("--resume needs a session id.");
+      }
+      resume = value.trim();
+      continue;
+    }
+    if (arg.startsWith("--resume=")) {
+      const value = arg.slice("--resume=".length).trim();
+      if (value.length === 0) {
+        throw new HarnessError("--resume needs a session id.");
+      }
+      resume = value;
+      continue;
+    }
+    if (arg === "--image" || arg === "-i") {
+      const value = argv[++index];
+      if (value === undefined || value.trim().length === 0) {
+        throw new HarnessError("--image needs a file path.");
+      }
+      images.push(value.trim());
+      continue;
+    }
+    if (arg.startsWith("--image=")) {
+      const value = arg.slice("--image=".length).trim();
+      if (value.length === 0) {
+        throw new HarnessError("--image needs a file path.");
+      }
+      images.push(value);
       continue;
     }
     if (arg === "--cwd" || arg === "-C") {
@@ -75,17 +128,19 @@ function parseArgs(argv: string[]): CliOptions {
         throw new HarnessError("--cwd needs a directory.");
       }
       cwd = path.resolve(process.cwd(), value);
+      cwdExplicit = true;
       continue;
     }
     if (arg.startsWith("--cwd=")) {
       cwd = path.resolve(process.cwd(), arg.slice("--cwd=".length));
+      cwdExplicit = true;
       continue;
     }
     if (arg.startsWith("-")) {
       throw new HarnessError(`Unknown option: ${arg}`);
     }
     if (command === undefined) {
-      if (arg === "acp" || arg === "doctor" || arg === "run") {
+      if (arg === "acp" || arg === "doctor" || arg === "run" || arg === "sessions") {
         command = arg;
         continue;
       }
@@ -100,128 +155,53 @@ function parseArgs(argv: string[]): CliOptions {
     }
   }
 
+  const base = {
+    cwd,
+    cwdExplicit,
+    autoApprove,
+    images,
+    ...(resume === undefined ? {} : { resume }),
+  };
   if (command === undefined) {
-    return { command: "interactive", cwd, autoApprove };
+    return { command: "interactive", ...base };
   }
   if (command === "run") {
-    return { command, cwd, autoApprove, prompt: promptParts.join(" ") };
+    return { ...base, command, prompt: promptParts.join(" ") };
   }
-  return { command, cwd, autoApprove };
+  return { ...base, command };
 }
 
-class CliHost implements AgentHost {
-  private lastOutputEndedWithNewline = true;
-  private readonly toolTitles = new Map<string, string>();
-  private rl: readline.Interface | undefined;
-
-  constructor(
-    private readonly model: string,
-    private readonly autoApprove: boolean,
-  ) {}
-
-  setReadline(rl: readline.Interface | undefined): void {
-    this.rl = rl;
+function readImageAttachment(
+  imagePath: string,
+  baseDir = process.cwd(),
+): { name: string; image: WireImage } {
+  const resolved = path.resolve(baseDir, imagePath);
+  let buffer: Buffer;
+  try {
+    buffer = fs.readFileSync(resolved);
+  } catch (error) {
+    throw new HarnessError(
+      `Could not read image ${imagePath}: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
-
-  startTurn(): void {
-    this.lastOutputEndedWithNewline = true;
-    this.toolTitles.clear();
+  if (buffer.length === 0) {
+    throw new HarnessError(`Image file is empty: ${imagePath}`);
   }
-
-  endTurn(): void {
-    if (!this.lastOutputEndedWithNewline) {
-      process.stdout.write("\n");
-      this.lastOutputEndedWithNewline = true;
-    }
+  if (buffer.length > MAX_IMAGE_BYTES) {
+    throw new HarnessError(
+      `Image file ${imagePath} is too large (${buffer.length} bytes, limit ${MAX_IMAGE_BYTES}).`,
+    );
   }
-
-  private ensureOutputLineClosed(): void {
-    if (!this.lastOutputEndedWithNewline) {
-      process.stdout.write("\n");
-      this.lastOutputEndedWithNewline = true;
-    }
+  const mimeType = IMAGE_MIME_TYPES[path.extname(resolved).toLowerCase()];
+  if (mimeType === undefined) {
+    throw new HarnessError(
+      `Unsupported image type for ${imagePath}. Supported extensions: .png, .jpg, .jpeg, .gif, .webp, .bmp`,
+    );
   }
-
-  emit(event: AgentEvent): void {
-    switch (event.type) {
-      case "message_delta":
-        process.stdout.write(event.text);
-        if (event.text.length > 0) {
-          this.lastOutputEndedWithNewline = event.text.endsWith("\n");
-        }
-        return;
-      case "thought_delta":
-        return;
-      case "tool_call":
-        this.ensureOutputLineClosed();
-        this.toolTitles.set(event.toolCallId, event.title);
-        process.stderr.write(`  [${event.kind}] ${event.title}\n`);
-        return;
-      case "tool_call_update":
-        if (event.status === "failed") {
-          const title = this.toolTitles.get(event.toolCallId) ?? "tool";
-          process.stderr.write(`  [failed] ${title}\n`);
-        }
-        return;
-      case "compaction_started":
-        this.ensureOutputLineClosed();
-        process.stderr.write("  [compact] Compacting context...\n");
-        return;
-      case "compaction_summary_delta":
-        return;
-      case "compaction_completed":
-        process.stderr.write("  [compact] Context compacted.\n");
-        return;
-      case "compaction_failed":
-        process.stderr.write(`  [compact] Failed: ${event.error}\n`);
-        return;
-      case "usage_update":
-        return;
-    }
-  }
-
-  async requestPermission(
-    request: PermissionRequest,
-    signal: AbortSignal,
-  ): Promise<PermissionOutcome> {
-    this.ensureOutputLineClosed();
-    if (this.autoApprove) {
-      process.stderr.write(`  [auto-approved] ${request.title}\n`);
-      return "allow";
-    }
-    if (!process.stdin.isTTY || this.rl === undefined) {
-      process.stderr.write(`  [denied: non-interactive] ${request.title}\n`);
-      return "deny";
-    }
-    if (signal.aborted) return "cancelled";
-
-    const answer = await new Promise<string>((resolve) => {
-      let settled = false;
-      const finish = (value: string) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      };
-      const onAbort = () => {
-        process.stderr.write("\n");
-        finish("__ABORT__");
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-      this.rl!.question(`Allow ${request.title}? [y/N] `).then(
-        (value) => finish(value),
-        () => finish("__ABORT__"),
-      );
-    });
-
-    if (answer === "__ABORT__" || signal.aborted) return "cancelled";
-    const normalized = answer.trim().toLowerCase();
-    return normalized === "y" || normalized === "yes" ? "allow" : "deny";
-  }
-
-  debug(message: string): void {
-    process.stderr.write(`[debug] ${message}\n`);
-  }
+  return {
+    name: imagePath,
+    image: { mimeType, data: buffer.toString("base64") },
+  };
 }
 
 function assertConfigured(config: HarnessConfig, issues: string[]): void {
@@ -232,26 +212,65 @@ function assertConfigured(config: HarnessConfig, issues: string[]): void {
   );
 }
 
-async function runOneShot(
-  loaded: LoadedConfig,
-  cwd: string,
-  autoApprove: boolean,
-  prompt: string,
-): Promise<void> {
-  assertConfigured(loaded.config, loaded.issues);
-  if (prompt.trim().length === 0) {
-    throw new HarnessError("No prompt given. Try: pocket-harness run \"list the files\"");
-  }
+function createCore(loaded: LoadedConfig): HarnessCore {
   const catalog = new ModelCatalog(loaded.config, (message) => {
     if (loaded.config.debug) process.stderr.write(`[debug] ${message}\n`);
   });
-  const core = new HarnessCore(
+  return new HarnessCore(
     loaded.config,
     new SessionStore(loaded.config.dataDir),
     catalog,
   );
-  const session = core.newSession(cwd);
-  const host = new CliHost(loaded.config.model, autoApprove);
+}
+
+function formatSessionLine(session: StoredSession): string {
+  const title = session.title?.trim() || "(untitled)";
+  return `${session.id}\t${session.updatedAt}\t${title}\t${session.cwd}\n`;
+}
+
+function runSessions(loaded: LoadedConfig): void {
+  const store = new SessionStore(loaded.config.dataDir);
+  const sessions = store.list();
+  if (sessions.length === 0) {
+    process.stdout.write("No saved sessions.\n");
+    return;
+  }
+  process.stdout.write(sessions.map(formatSessionLine).join(""));
+}
+
+function loadSessionForCli(
+  core: HarnessCore,
+  sessionId: string,
+  cwd: string,
+  cwdExplicit: boolean,
+): AgentSession {
+  try {
+    return core.loadSession(sessionId, cwdExplicit ? cwd : undefined);
+  } catch (error) {
+    throw new HarnessError(
+      `Could not resume session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+async function runOneShot(
+  loaded: LoadedConfig,
+  options: CliOptions,
+): Promise<void> {
+  assertConfigured(loaded.config, loaded.issues);
+  const attachments = options.images.map((imagePath) => readImageAttachment(imagePath));
+  const prompt = options.prompt ?? "";
+  if (prompt.trim().length === 0 && attachments.length === 0) {
+    throw new HarnessError("No prompt given. Try: pocket-harness run \"list the files\"");
+  }
+  const core = createCore(loaded);
+  const session =
+    options.resume === undefined
+      ? core.newSession(options.cwd)
+      : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit);
+  const host = new CliHost(session.model, options.autoApprove, {
+    ...(process.stdin.isTTY === undefined ? {} : { isTTY: process.stdin.isTTY }),
+  });
   const controller = new AbortController();
   const onSigint = () => controller.abort();
   process.once("SIGINT", onSigint);
@@ -260,8 +279,14 @@ async function runOneShot(
     : undefined;
   host.setReadline(rl);
   host.startTurn();
+  const content: PromptContent = {
+    text: prompt,
+    ...(attachments.length === 0
+      ? {}
+      : { images: attachments.map((attachment) => attachment.image) }),
+  };
   try {
-    const stopReason = await core.prompt(session, { text: prompt }, host, controller.signal);
+    const stopReason = await core.prompt(session, content, host, controller.signal);
     host.endTurn();
     if (stopReason !== "end_turn") {
       process.stderr.write(`[stopped: ${stopReason}]\n`);
@@ -271,27 +296,25 @@ async function runOneShot(
     host.endTurn();
     throw error;
   } finally {
+    session.shellJobs.closeAll();
     process.removeListener("SIGINT", onSigint);
     rl?.close();
   }
 }
 
-async function runInteractive(
-  loaded: LoadedConfig,
-  cwd: string,
-  autoApprove: boolean,
-): Promise<void> {
+async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promise<void> {
   assertConfigured(loaded.config, loaded.issues);
-  const catalog = new ModelCatalog(loaded.config, (message) => {
-    if (loaded.config.debug) process.stderr.write(`[debug] ${message}\n`);
-  });
-  const core = new HarnessCore(
-    loaded.config,
-    new SessionStore(loaded.config.dataDir),
-    catalog,
+  const core = createCore(loaded);
+  let session: AgentSession =
+    options.resume === undefined
+      ? core.newSession(options.cwd)
+      : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit);
+  let pendingImages: Array<{ name: string; image: WireImage }> = options.images.map((imagePath) =>
+    readImageAttachment(imagePath),
   );
-  let session: AgentSession = core.newSession(cwd);
-  const host = new CliHost(loaded.config.model, autoApprove);
+  const host = new CliHost(session.model, options.autoApprove, {
+    ...(process.stdin.isTTY === undefined ? {} : { isTTY: process.stdin.isTTY }),
+  });
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stderr,
@@ -309,9 +332,19 @@ async function runInteractive(
     rl.close();
   });
 
+  const printSessions = () => {
+    const sessions = core.store.list();
+    if (sessions.length === 0) {
+      process.stderr.write("No saved sessions.\n");
+      return;
+    }
+    process.stderr.write(sessions.map(formatSessionLine).join(""));
+  };
+
   process.stderr.write(
-    `${APP_TITLE} ${VERSION} | model: ${loaded.config.model} | cwd: ${session.cwd}\n` +
-      `Type a prompt, or /help, /clear, /exit.\n`,
+    `${APP_TITLE} ${VERSION} | model: ${session.model} | cwd: ${session.cwd}\n` +
+      `${options.resume === undefined ? "Session" : "Resumed session"}: ${session.id}\n` +
+      `Type a prompt, or /help. Commands: /help, /clear, /model, /image FILE, /images, /clear-images, /resume ID, /sessions, /undo, /redo, /branch, /tree, /exit.\n`,
   );
 
   try {
@@ -323,30 +356,122 @@ async function runInteractive(
         break;
       }
       const trimmed = line.trim();
-      if (trimmed.length === 0) continue;
+      if (trimmed.length === 0 && pendingImages.length === 0) continue;
       if (trimmed === "/exit" || trimmed === "/quit") break;
       if (trimmed === "/help") {
+        const customCommands = discoverCommands(session.workspace.roots);
         process.stderr.write(
-          "Commands: /help, /clear (fresh session), /model (show model), /exit\n" +
-            "Permission prompts accept y/yes. Press Ctrl+C during a turn to cancel it.\n",
+          "Commands: /help, /clear (fresh session), /model (show model and session), /image FILE (queue an image for the next prompt), /images, /clear-images, /resume ID, /sessions, /undo, /redo, /branch [title], /tree, /exit\n" +
+            (customCommands.length > 0
+              ? `Custom commands: ${customCommands.map((command) => `/${command.name}`).join(", ")}\n`
+              : "") +
+            "Permission prompts accept y/yes. Press Ctrl+C during a turn to cancel it. Question prompts accept a choice or text; leave blank to cancel.\n",
+        );
+        continue;
+      }
+      if (trimmed === "/undo") {
+        process.stderr.write(`${core.undoSession(session)}\n`);
+        continue;
+      }
+      if (trimmed === "/redo") {
+        process.stderr.write(`${core.redoSession(session)}\n`);
+        continue;
+      }
+      if (trimmed === "/branch" || trimmed.startsWith("/branch ")) {
+        const title = trimmed.slice("/branch".length).trim();
+        const branch = core.branchSession(session, title);
+        session.shellJobs.closeAll();
+        session = branch;
+        pendingImages = [];
+        process.stderr.write(
+          `Created branch session ${branch.id}${branch.title === undefined ? "" : ` (${branch.title})`}. Switched to the branch.\n`,
+        );
+        continue;
+      }
+      if (trimmed === "/tree") {
+        const children = session.childSessionIds ?? [];
+        process.stderr.write(
+          `current: ${session.id}\nparent: ${session.parentSessionId ?? "(none)"}\nchildren: ${children.length === 0 ? "(none)" : children.join(", ")}\n`,
         );
         continue;
       }
       if (trimmed === "/model") {
-        process.stderr.write(`model: ${loaded.config.model}\nbaseUrl: ${loaded.config.baseUrl}\n`);
+        process.stderr.write(
+          `model: ${session.model}\nreasoning_effort: ${session.reasoningEffort}\nsession: ${session.id}\nbaseUrl: ${loaded.config.baseUrl}\n`,
+        );
+        continue;
+      }
+      if (trimmed === "/sessions") {
+        printSessions();
+        continue;
+      }
+      if (trimmed === "/images") {
+        if (pendingImages.length === 0) {
+          process.stderr.write("No queued images.\n");
+        } else {
+          process.stderr.write(
+            pendingImages
+              .map((entry, index) => `${index + 1}. ${entry.name} (${entry.image.mimeType})`)
+              .join("\n") + "\n",
+          );
+        }
+        continue;
+      }
+      if (trimmed === "/clear-images") {
+        pendingImages = [];
+        process.stderr.write("Cleared queued images.\n");
+        continue;
+      }
+      if (trimmed.startsWith("/image ")) {
+        const imagePath = trimmed.slice("/image ".length).trim();
+        if (imagePath.length === 0) {
+          process.stderr.write("Usage: /image FILE\n");
+          continue;
+        }
+        try {
+          const attachment = readImageAttachment(imagePath);
+          pendingImages.push(attachment);
+          process.stderr.write(`Queued ${attachment.name} (${attachment.image.mimeType}) for the next prompt.\n`);
+        } catch (error) {
+          process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
+        }
+        continue;
+      }
+      if (trimmed.startsWith("/resume ")) {
+        const sessionId = trimmed.slice("/resume ".length).trim();
+        if (sessionId.length === 0) {
+          process.stderr.write("Usage: /resume ID\n");
+          continue;
+        }
+        try {
+          session.shellJobs.closeAll();
+          session = core.loadSession(sessionId);
+          process.stderr.write(`Resumed session ${session.id} | model: ${session.model} | cwd: ${session.cwd}\n`);
+        } catch (error) {
+          process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
+        }
         continue;
       }
       if (trimmed === "/clear") {
+        session.shellJobs.closeAll();
         session = core.newSession(session.cwd);
-        process.stderr.write("Started a fresh session.\n");
+        pendingImages = [];
+        process.stderr.write(`Started a fresh session: ${session.id}\n`);
         continue;
       }
 
       const controller = new AbortController();
       activeController = controller;
       host.startTurn();
+      const content: PromptContent = {
+        text: trimmed,
+        ...(pendingImages.length === 0
+          ? {}
+          : { images: pendingImages.map((entry) => entry.image) }),
+      };
+      pendingImages = [];
       try {
-        const stopReason = await core.prompt(session, { text: trimmed }, host, controller.signal);
+        const stopReason = await core.prompt(session, content, host, controller.signal);
         host.endTurn();
         if (stopReason !== "end_turn") {
           process.stderr.write(`[stopped: ${stopReason}]\n`);
@@ -359,6 +484,7 @@ async function runInteractive(
       }
     }
   } finally {
+    session.shellJobs.closeAll();
     rl.close();
   }
 }
@@ -387,15 +513,19 @@ async function main(): Promise<void> {
     if (loaded.issues.length > 0) process.exitCode = 1;
     return;
   }
+  if (options.command === "sessions") {
+    runSessions(loaded);
+    return;
+  }
   if (options.command === "acp") {
     await runAcpServer(loaded.config);
     return;
   }
   if (options.command === "run") {
-    await runOneShot(loaded, options.cwd, options.autoApprove, options.prompt ?? "");
+    await runOneShot(loaded, options);
     return;
   }
-  await runInteractive(loaded, options.cwd, options.autoApprove);
+  await runInteractive(loaded, options);
 }
 
 main().catch((error: unknown) => {

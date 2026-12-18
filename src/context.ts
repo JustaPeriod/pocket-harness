@@ -38,6 +38,7 @@ export const PRECOMPUTE_MARGIN_SHARE = 0.05;
 export const PRECOMPUTE_MARGIN_MIN_TOKENS = 1_000;
 export const MAX_ARCHIVED_IMAGE_CHARS = 64 * 1024;
 export const MAX_ARCHIVED_IMAGE_TOTAL_CHARS = 512 * 1024;
+export const DEFAULT_ARCHIVED_MESSAGE_LIMIT = 200;
 
 export const COMPACTION_SYSTEM_PROMPT = [
   "You maintain a concise but complete working summary of a coding-agent conversation.",
@@ -251,6 +252,13 @@ export function compactArchivedImagePayloads(
     return result.message;
   });
   return { messages: compacted, changed };
+}
+
+export function trimArchivedMessages(messages: WireMessage[], limit: number): boolean {
+  const maximum = Math.max(1, Math.floor(limit));
+  if (messages.length <= maximum) return false;
+  messages.splice(0, messages.length - maximum);
+  return true;
 }
 
 export function splitCompletedHistory(

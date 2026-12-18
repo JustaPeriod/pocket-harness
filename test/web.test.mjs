@@ -1,0 +1,176 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as http from "node:http";
+import * as os from "node:os";
+import * as path from "node:path";
+
+import { describeToolCall, executeTool } from "../dist/tools.js";
+import { Workspace } from "../dist/workspace.js";
+
+function tempDir(name) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `pocket-harness-${name}-`));
+}
+
+function removeDir(dir) {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}
+
+async function startWebServer() {
+  const sockets = new Set();
+  const queries = [];
+  const server = http.createServer((request, response) => {
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    if (url.pathname === "/page") {
+      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      response.end(
+        "<!doctype html><html><head><title>Test Page</title><style>.hidden{color:red}</style></head><body><h1>Hello Page</h1><p>First paragraph with <strong>bold</strong> text.</p><a href=\"/target\">Example Link</a><script>evil()</script><ul><li>One</li><li>Two</li></ul></body></html>",
+      );
+      return;
+    }
+    if (url.pathname === "/plain") {
+      response.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+      response.end("plain text body\nsecond line");
+      return;
+    }
+    if (url.pathname === "/search") {
+      queries.push(url.searchParams.get("q"));
+      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      if (url.searchParams.get("q") === "nothing") {
+        response.end("<html><body>No results here</body></html>");
+        return;
+      }
+      response.end(
+        "<html><body>" +
+          '<div class="result"><a class="result__a" href="https://example.com/one">First Result</a><a class="result__snippet" href="https://example.com/one">First <b>snippet</b> text</a></div>' +
+          '<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Ftwo">Second Result</a><a class="result__snippet">Second snippet</a></div>' +
+          "</body></html>",
+      );
+      return;
+    }
+    if (url.pathname === "/missing") {
+      response.writeHead(404, { "Content-Type": "text/plain" });
+      response.end("not found here");
+      return;
+    }
+    response.writeHead(500, { "Content-Type": "text/plain" });
+    response.end("server error");
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
+    queries,
+    async close() {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+function makeContext(workspace, webSearchUrl) {
+  return {
+    workspace,
+    config: {
+      webSearchUrl,
+      shellTimeoutMs: 5000,
+    },
+    signal: new AbortController().signal,
+  };
+}
+
+test("web_fetch returns markdown, text, and raw HTML and handles URL failures", async () => {
+  const root = tempDir("webfetch");
+  const server = await startWebServer();
+  try {
+    const workspace = new Workspace(root);
+    const context = makeContext(workspace, `${server.baseUrl}/search?q={query}`);
+
+    const markdown = await executeTool("web_fetch", { url: `${server.baseUrl}/page` }, context);
+    assert.equal(markdown.isError, false);
+    assert.match(markdown.output, /# Hello Page/);
+    assert.match(markdown.output, /First paragraph with \*\*bold\*\* text\./);
+    assert.match(markdown.output, /\[Example Link\]\(\/target\)/);
+    assert.match(markdown.output, /- One/);
+    assert.doesNotMatch(markdown.output, /evil\(\)/);
+    assert.doesNotMatch(markdown.output, /\.hidden\{color:red\}/);
+
+    const plain = await executeTool(
+      "web_fetch",
+      { url: `${server.baseUrl}/page`, format: "text" },
+      context,
+    );
+    assert.equal(plain.isError, false);
+    assert.match(plain.output, /Hello Page/);
+    assert.doesNotMatch(plain.output, /<h1>/);
+    assert.doesNotMatch(plain.output, /evil\(\)/);
+
+    const raw = await executeTool(
+      "web_fetch",
+      { url: `${server.baseUrl}/page`, format: "html" },
+      context,
+    );
+    assert.equal(raw.isError, false);
+    assert.match(raw.output, /<h1>Hello Page<\/h1>/);
+
+    const textFile = await executeTool("web_fetch", { url: `${server.baseUrl}/plain` }, context);
+    assert.equal(textFile.isError, false);
+    assert.match(textFile.output, /plain text body/);
+    assert.match(textFile.output, /second line/);
+
+    const missing = await executeTool("web_fetch", { url: `${server.baseUrl}/missing` }, context);
+    assert.equal(missing.isError, true);
+    assert.match(missing.output, /HTTP 404/);
+    assert.match(missing.output, /not found here/);
+
+    const badScheme = await executeTool("web_fetch", { url: "file:///C:/secret.txt" }, context);
+    assert.equal(badScheme.isError, true);
+    assert.match(badScheme.output, /http:\/\/ or https:\/\//);
+
+    const descriptor = describeToolCall("web_fetch", { url: `${server.baseUrl}/page` }, workspace);
+    assert.equal(descriptor.kind, "read");
+    assert.equal(descriptor.requiresPermission, false);
+    assert.match(descriptor.title, /^Fetch http/);
+  } finally {
+    await server.close();
+    removeDir(root);
+  }
+});
+
+test("web_search parses ranked results, honors limit, and encodes the query", async () => {
+  const root = tempDir("websearch");
+  const server = await startWebServer();
+  try {
+    const workspace = new Workspace(root);
+    const context = makeContext(workspace, `${server.baseUrl}/search?q={query}`);
+
+    const results = await executeTool("web_search", { query: "rust lang" }, context);
+    assert.equal(results.isError, false);
+    assert.match(results.output, /1\. First Result/);
+    assert.match(results.output, /https:\/\/example\.com\/one/);
+    assert.match(results.output, /First snippet text/);
+    assert.match(results.output, /2\. Second Result/);
+    assert.match(results.output, /https:\/\/example\.org\/two/);
+    assert.match(results.output, /Second snippet/);
+    assert.equal(server.queries.at(-1), "rust lang");
+
+    const limited = await executeTool("web_search", { query: "rust lang", limit: 1 }, context);
+    assert.equal(limited.isError, false);
+    assert.match(limited.output, /1\. First Result/);
+    assert.doesNotMatch(limited.output, /Second Result/);
+
+    const none = await executeTool("web_search", { query: "nothing" }, context);
+    assert.equal(none.isError, false);
+    assert.match(none.output, /No web results for "nothing"/);
+
+    const descriptor = describeToolCall("web_search", { query: "rust lang" }, workspace);
+    assert.equal(descriptor.kind, "search");
+    assert.equal(descriptor.requiresPermission, false);
+  } finally {
+    await server.close();
+    removeDir(root);
+  }
+});

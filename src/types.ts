@@ -1,4 +1,5 @@
 import type { HarnessConfig } from "./config.js";
+import type { ShellJobManager } from "./tools.js";
 import type { Workspace } from "./workspace.js";
 
 export interface WireToolCall {
@@ -26,11 +27,18 @@ export interface WireMessage {
   content: WireContent;
   tool_calls?: WireToolCall[];
   tool_call_id?: string;
+  reasoning_items?: unknown[];
 }
 
 export interface ClientSystemPrompt {
   mode: "append" | "override";
   text: string;
+}
+
+export interface PlanItem {
+  content: string;
+  status: "pending" | "in_progress" | "completed";
+  priority: "high" | "medium" | "low";
 }
 
 export type ToolKind = "read" | "edit" | "execute" | "search" | "other";
@@ -74,6 +82,8 @@ export interface ToolContext {
   workspace: Workspace;
   config: HarnessConfig;
   signal: AbortSignal;
+  jobs?: ShellJobManager;
+  onOutput?: (stream: "stdout" | "stderr", text: string) => void;
 }
 
 export type AgentEvent =
@@ -105,7 +115,16 @@ export type AgentEvent =
       error: string;
       cancelled?: boolean;
     }
-  | { type: "usage_update"; used: number; size: number };
+  | {
+      type: "usage_update";
+      used: number;
+      size: number;
+      cachedPromptTokens?: number;
+      cacheCreationTokens?: number;
+      promptCacheHitTokens?: number;
+      promptCacheMissTokens?: number;
+    }
+  | { type: "plan_update"; todos: PlanItem[] };
 
 export interface PermissionRequest {
   toolCallId: string;

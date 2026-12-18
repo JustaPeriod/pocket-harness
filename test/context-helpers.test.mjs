@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { HarnessCore } from "../dist/agent.js";
 import {
   COMPACTION_SYSTEM_PROMPT,
+  DEFAULT_ARCHIVED_MESSAGE_LIMIT,
   MAX_ARCHIVED_IMAGE_CHARS,
   MAX_ARCHIVED_IMAGE_TOTAL_CHARS,
   archiveMessagesForStorage,
@@ -19,6 +20,7 @@ import {
   selectCompactionTranscript,
   serializeTranscriptLevel,
   splitCompletedHistory,
+  trimArchivedMessages,
 } from "../dist/context.js";
 
 test("compaction defaults scale from a 1,048,576 token window", () => {
@@ -260,4 +262,21 @@ test("archived image payloads are bounded per image and per session", () => {
   const appended = archiveMessagesForStorage(compacted.messages.slice(0, 8), [many[8]]);
   assert.equal(appended[0].content[0].type, "text");
   assert.match(appended[0].content[0].text, /Archived image omitted/);
+
+  const retentionCases = [
+    { role: "user", content: "one" },
+    { role: "assistant", content: "two" },
+    { role: "user", content: "three" },
+  ];
+  assert.equal(trimArchivedMessages(retentionCases, 4), false);
+  assert.equal(retentionCases.length, 3);
+  assert.equal(trimArchivedMessages(retentionCases, 2), true);
+  assert.deepEqual(
+    retentionCases.map((message) => message.content),
+    ["two", "three"],
+  );
+  const defaults = [1, 2, 3];
+  assert.equal(DEFAULT_ARCHIVED_MESSAGE_LIMIT, 200);
+  assert.equal(trimArchivedMessages(defaults, 2), true);
+  assert.deepEqual(defaults, [2, 3]);
 });

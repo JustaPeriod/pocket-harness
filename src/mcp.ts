@@ -21,12 +21,45 @@ const HANDSHAKE_TIMEOUT_MS = 30_000;
 const MAX_MCP_PAGES = 20;
 const MAX_MODEL_TOOL_TEXT = 48_000;
 const MAX_ACP_TEXT = 24_000;
+const MAX_SSE_BUFFER_CHARS = 4_000_000;
+
+export interface McpRoot {
+  uri: string;
+  name?: string;
+}
 
 export interface McpStdioServerSpec {
+  transport?: "stdio";
   name: string;
   command: string;
   args: string[];
   env: Array<{ name: string; value: string }>;
+}
+
+export interface McpHttpServerSpec {
+  transport: "http";
+  name: string;
+  url: string;
+  headers: Array<{ name: string; value: string }>;
+}
+
+export interface McpSseServerSpec {
+  transport: "sse";
+  name: string;
+  url: string;
+  headers: Array<{ name: string; value: string }>;
+}
+
+export type McpServerSpec = McpStdioServerSpec | McpHttpServerSpec | McpSseServerSpec;
+
+export interface McpConnectionOptions {
+  elicitation?: boolean;
+  roots?: readonly McpRoot[];
+  sampling?: (request: unknown, signal: AbortSignal) => Promise<unknown>;
+}
+
+export interface McpConnectOptions extends McpConnectionOptions {
+  onToolsChanged?: (bindings: McpToolBinding[]) => void;
 }
 
 interface McpRemoteTool {
@@ -35,6 +68,27 @@ interface McpRemoteTool {
   description?: string;
   inputSchema?: unknown;
   annotations?: Record<string, unknown>;
+}
+
+interface McpRemoteResource {
+  uri: string;
+  name?: string;
+  title?: string;
+  description?: string;
+  mimeType?: string;
+}
+
+interface McpRemotePromptArgument {
+  name: string;
+  description?: string;
+  required?: boolean;
+}
+
+interface McpRemotePrompt {
+  name: string;
+  title?: string;
+  description?: string;
+  arguments?: McpRemotePromptArgument[];
 }
 
 interface PendingMcpRequest {
@@ -48,6 +102,64 @@ function errorMessage(error: unknown): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function requestMessageId(message: unknown): number | undefined {
+  if (!isRecord(message) || typeof message.method !== "string") return undefined;
+  return typeof message.id === "number" ? message.id : undefined;
+}
+
+function parseRemoteTool(value: unknown): McpRemoteTool | undefined {
+  if (!isRecord(value)) return undefined;
+  const name = typeof value.name === "string" ? value.name.trim() : "";
+  if (name.length === 0) return undefined;
+  return {
+    name,
+    ...(typeof value.title === "string" && value.title.trim().length > 0
+      ? { title: value.title.trim() }
+      : {}),
+    ...(typeof value.description === "string" ? { description: value.description } : {}),
+    ...(value.inputSchema !== undefined ? { inputSchema: value.inputSchema } : {}),
+    ...(isRecord(value.annotations) ? { annotations: value.annotations } : {}),
+  };
+}
+
+function parseRemoteResource(value: unknown): McpRemoteResource | undefined {
+  if (!isRecord(value)) return undefined;
+  const uri = typeof value.uri === "string" ? value.uri.trim() : "";
+  if (uri.length === 0) return undefined;
+  return {
+    uri,
+    ...(typeof value.name === "string" ? { name: value.name } : {}),
+    ...(typeof value.title === "string" ? { title: value.title } : {}),
+    ...(typeof value.description === "string" ? { description: value.description } : {}),
+    ...(typeof value.mimeType === "string" ? { mimeType: value.mimeType } : {}),
+  };
+}
+
+function parseRemotePrompt(value: unknown): McpRemotePrompt | undefined {
+  if (!isRecord(value)) return undefined;
+  const name = typeof value.name === "string" ? value.name.trim() : "";
+  if (name.length === 0) return undefined;
+  const promptArguments: McpRemotePromptArgument[] = [];
+  if (Array.isArray(value.arguments)) {
+    for (const rawArgument of value.arguments) {
+      if (!isRecord(rawArgument) || typeof rawArgument.name !== "string") continue;
+      promptArguments.push({
+        name: rawArgument.name,
+        ...(typeof rawArgument.description === "string"
+          ? { description: rawArgument.description }
+          : {}),
+        ...(typeof rawArgument.required === "boolean" ? { required: rawArgument.required } : {}),
+      });
+    }
+  }
+  return {
+    name,
+    ...(typeof value.title === "string" ? { title: value.title } : {}),
+    ...(typeof value.description === "string" ? { description: value.description } : {}),
+    ...(promptArguments.length > 0 ? { arguments: promptArguments } : {}),
+  };
 }
 
 function resolveWindowsExecutable(command: string): string {
@@ -125,31 +237,92 @@ function spawnMcpProcess(
   return spawn(spec.command, spec.args, options);
 }
 
-function parseRemoteTool(value: unknown): McpRemoteTool | undefined {
-  if (!isRecord(value)) return undefined;
-  const name = typeof value.name === "string" ? value.name.trim() : "";
-  if (name.length === 0) return undefined;
-  return {
-    name,
-    ...(typeof value.title === "string" && value.title.trim().length > 0
-      ? { title: value.title.trim() }
-      : {}),
-    ...(typeof value.description === "string" ? { description: value.description } : {}),
-    ...(value.inputSchema !== undefined ? { inputSchema: value.inputSchema } : {}),
-    ...(isRecord(value.annotations) ? { annotations: value.annotations } : {}),
+async function readSseEvents(
+  response: Response,
+  onEvent: (event: string, data: string) => void | Promise<void>,
+): Promise<void> {
+  if (response.body === null) throw new Error("MCP SSE response had no body.");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let eventName = "";
+  let dataLines: string[] = [];
+
+  const dispatch = async (): Promise<void> => {
+    if (dataLines.length === 0) {
+      eventName = "";
+      return;
+    }
+    const data = dataLines.join("\n");
+    const name = eventName.length > 0 ? eventName : "message";
+    eventName = "";
+    dataLines = [];
+    if (data.trim().length === 0) return;
+    await onEvent(name, data);
   };
+
+  const handleLine = async (rawLine: string): Promise<void> => {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line.length === 0) {
+      await dispatch();
+      return;
+    }
+    if (line.startsWith(":")) return;
+    if (line.startsWith("event:")) {
+      eventName = line.slice(6).trim();
+      return;
+    }
+    if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).trimStart());
+      return;
+    }
+    // Other SSE fields are ignored.
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+        throw new Error("MCP SSE stream exceeded the maximum buffer size.");
+      }
+      let newlineAt = buffer.indexOf("\n");
+      while (newlineAt >= 0) {
+        const line = buffer.slice(0, newlineAt);
+        buffer = buffer.slice(newlineAt + 1);
+        await handleLine(line);
+        newlineAt = buffer.indexOf("\n");
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.length > 0) {
+      for (const line of buffer.split(/\r?\n/u)) await handleLine(line);
+    }
+    await dispatch();
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // The stream may already be closed.
+    }
+  }
 }
 
-class McpStdioConnection {
+abstract class McpConnectionBase {
   readonly name: string;
-  private readonly child: ChildProcessWithoutNullStreams;
-  private readonly log?: (message: string) => void;
+  protected readonly log?: (message: string) => void;
   private readonly pending = new Map<number, PendingMcpRequest>();
   private nextId = 1;
-  private buffer = "";
-  private stderrTail = "";
-  private exited = false;
-  private readonly serverCapabilities: Record<string, unknown>;
+  protected exited = false;
+  protected readonly closeController = new AbortController();
+  private readonly clientCapabilities: Record<string, unknown>;
+  private serverCapabilities: Record<string, unknown> = {};
+  private roots: McpRoot[];
+  private readonly samplingHandler:
+    | ((request: unknown, signal: AbortSignal) => Promise<unknown>)
+    | undefined;
+  private toolsChangedListener: (() => void) | undefined;
   private activeElicitor:
     | {
         handler: (request: ElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>;
@@ -158,116 +331,66 @@ class McpStdioConnection {
     | undefined;
 
   constructor(
-    spec: McpStdioServerSpec,
-    cwd: string,
+    name: string,
     log?: (message: string) => void,
-    options: { elicitation?: boolean } = {},
+    options: McpConnectionOptions = {},
   ) {
-    this.name = spec.name;
+    this.name = name;
     this.log = log;
-    this.serverCapabilities = options.elicitation === true ? { elicitation: { form: {} } } : {};
-    this.child = spawnMcpProcess(spec, cwd);
-    this.child.stdout.on("data", (chunk: Buffer | string) => {
-      this.buffer += chunk.toString();
-      let newlineAt = this.buffer.indexOf("\n");
-      while (newlineAt >= 0) {
-        const line = this.buffer.slice(0, newlineAt);
-        this.buffer = this.buffer.slice(newlineAt + 1);
-        this.handleLine(line.endsWith("\r") ? line.slice(0, -1) : line);
-        newlineAt = this.buffer.indexOf("\n");
-      }
-    });
-    this.child.stderr.on("data", (chunk: Buffer | string) => {
-      this.stderrTail = `${this.stderrTail}${chunk.toString()}`.slice(-4000);
-    });
-    this.child.stdin.on("error", () => {
-      // The close or error handler reports the failure through pending requests.
-    });
-    this.child.stdout.on("error", () => {
-      // The close or error handler reports the failure through pending requests.
-    });
-    this.child.stderr.on("error", () => {
-      // The close or error handler reports the failure through pending requests.
-    });
-    this.child.on("error", (error) => {
-      this.markClosed(new Error(`MCP server "${this.name}" failed to start: ${errorMessage(error)}`));
-    });
-    this.child.on("close", (code, signal) => {
-      if (this.stderrTail.trim().length > 0) {
-        this.log?.(`MCP server "${this.name}" stderr: ${truncateMiddle(this.stderrTail.trim(), 1200)}`);
-      }
-      this.markClosed(
-        new Error(
-          `MCP server "${this.name}" exited${code === null ? "" : ` with code ${code}`}${signal === null ? "" : ` (${signal})`}.`,
-        ),
-      );
-    });
+    this.roots = [...(options.roots ?? [])];
+    this.samplingHandler = options.sampling;
+    const capabilities: Record<string, unknown> = {
+      roots: { listChanged: true },
+    };
+    if (options.elicitation === true) {
+      capabilities.elicitation = { form: {} };
+    }
+    if (options.sampling !== undefined) {
+      capabilities.sampling = {};
+    }
+    this.clientCapabilities = capabilities;
   }
 
-  private markClosed(reason: Error): void {
+  protected abstract sendJson(message: unknown): void;
+  protected abstract closeTransport(): void;
+
+  protected afterInitialized(): void {
+    // Subclasses can open persistent transport streams here.
+  }
+
+  protected markClosed(reason: Error): void {
     if (this.exited) return;
     this.exited = true;
+    this.closeController.abort();
     for (const pending of this.pending.values()) pending.reject(reason);
     this.pending.clear();
   }
 
-  private writeMessage(message: unknown): void {
-    if (this.exited) throw new Error(`MCP server "${this.name}" is closed.`);
-    this.child.stdin.write(`${JSON.stringify(message)}\n`, "utf8", (error) => {
-      if (error !== null && error !== undefined) {
-        this.log?.(`MCP server "${this.name}" write failed: ${errorMessage(error)}`);
-      }
-    });
+  protected rejectPending(id: number, reason: Error): void {
+    const pending = this.pending.get(id);
+    if (pending === undefined) return;
+    this.pending.delete(id);
+    pending.reject(reason);
   }
 
-  private notify(method: string, params: unknown): void {
-    if (this.exited) return;
-    try {
-      this.writeMessage({ jsonrpc: "2.0", method, params });
-    } catch {
-      // The connection is closing.
-    }
-  }
-
-  private respond(id: unknown, result: Record<string, unknown>): void {
-    if (this.exited) return;
-    try {
-      this.writeMessage({ jsonrpc: "2.0", id, result });
-    } catch {
-      // The connection is closing.
-    }
-  }
-
-  private respondError(id: unknown, code: number, message: string): void {
-    if (this.exited) return;
-    try {
-      this.writeMessage({ jsonrpc: "2.0", id, error: { code, message } });
-    } catch {
-      // The connection is closing.
-    }
-  }
-
-  private handleLine(line: string): void {
-    if (line.trim().length === 0) return;
-    let message: unknown;
-    try {
-      message = JSON.parse(line);
-    } catch {
-      this.log?.(`MCP server "${this.name}" sent invalid JSON.`);
-      return;
-    }
+  protected handleMessage(message: unknown): void {
     if (!isRecord(message)) return;
     if (typeof message.method === "string") {
-      if (message.id !== undefined && message.id !== null) {
+      const hasId = message.id !== undefined && message.id !== null;
+      if (hasId) {
         if (message.method === "ping") {
           this.respond(message.id, {});
         } else if (message.method === "roots/list") {
-          this.respond(message.id, { roots: [] });
+          this.respond(message.id, { roots: this.roots });
         } else if (message.method === "elicitation/create") {
           void this.handleElicitationRequest(message.id, message.params);
+        } else if (message.method === "sampling/createMessage") {
+          void this.handleSamplingRequest(message.id, message.params);
         } else {
           this.respondError(message.id, -32601, `Method not found: ${message.method}`);
         }
+      } else if (message.method === "notifications/tools/list_changed") {
+        this.toolsChangedListener?.();
       }
       return;
     }
@@ -303,6 +426,29 @@ class McpStdioConnection {
     }
   }
 
+  private async handleSamplingRequest(id: unknown, rawParams: unknown): Promise<void> {
+    const handler = this.samplingHandler;
+    if (handler === undefined) {
+      this.respondError(id, -32601, "Sampling is not supported by this client.");
+      return;
+    }
+    const signal = this.activeElicitor?.signal ?? this.closeController.signal;
+    try {
+      const result = await handler(rawParams, signal);
+      if (!isRecord(result)) {
+        this.respondError(id, -32603, "Sampling returned an invalid result.");
+        return;
+      }
+      this.respond(id, result);
+    } catch (error) {
+      if (signal.aborted) {
+        this.respondError(id, -32800, "Sampling cancelled.");
+        return;
+      }
+      this.respondError(id, -32603, `Sampling failed: ${errorMessage(error)}`);
+    }
+  }
+
   private handleClientResponse(message: Record<string, unknown>): void {
     if (typeof message.id !== "number") return;
     const pending = this.pending.get(message.id);
@@ -320,7 +466,34 @@ class McpStdioConnection {
     pending.resolve(message.result);
   }
 
-  private request(
+  private notify(method: string, params: unknown): void {
+    if (this.exited) return;
+    try {
+      this.sendJson({ jsonrpc: "2.0", method, params });
+    } catch {
+      // The connection is closing.
+    }
+  }
+
+  protected respond(id: unknown, result: Record<string, unknown>): void {
+    if (this.exited) return;
+    try {
+      this.sendJson({ jsonrpc: "2.0", id, result });
+    } catch {
+      // The connection is closing.
+    }
+  }
+
+  protected respondError(id: unknown, code: number, message: string): void {
+    if (this.exited) return;
+    try {
+      this.sendJson({ jsonrpc: "2.0", id, error: { code, message } });
+    } catch {
+      // The connection is closing.
+    }
+  }
+
+  protected request(
     method: string,
     params: unknown,
     options: { timeoutMs?: number; signal?: AbortSignal } = {},
@@ -335,7 +508,6 @@ class McpStdioConnection {
         reject(abortError());
         return;
       }
-
       let timer: NodeJS.Timeout | undefined;
       let abortListener: (() => void) | undefined;
       const cleanup = (): void => {
@@ -355,7 +527,6 @@ class McpStdioConnection {
         },
       };
       this.pending.set(id, pending);
-
       if (options.timeoutMs !== undefined) {
         timer = setTimeout(() => {
           if (!this.pending.delete(id)) return;
@@ -376,9 +547,8 @@ class McpStdioConnection {
         };
         options.signal.addEventListener("abort", abortListener, { once: true });
       }
-
       try {
-        this.writeMessage({ jsonrpc: "2.0", id, method, params });
+        this.sendJson({ jsonrpc: "2.0", id, method, params });
       } catch (error) {
         if (this.pending.delete(id)) {
           pending.reject(error instanceof Error ? error : new Error(String(error)));
@@ -387,24 +557,47 @@ class McpStdioConnection {
     });
   }
 
-  async initializeAndListTools(): Promise<McpRemoteTool[]> {
-    await this.request(
+  setToolsChangedListener(listener: () => void): void {
+    this.toolsChangedListener = listener;
+  }
+
+  updateRoots(roots: readonly McpRoot[]): void {
+    this.roots = [...roots];
+    this.notify("notifications/roots/list_changed", {});
+  }
+
+  supportsResources(): boolean {
+    return Object.hasOwn(this.serverCapabilities, "resources");
+  }
+
+  supportsPrompts(): boolean {
+    return Object.hasOwn(this.serverCapabilities, "prompts");
+  }
+
+  async initialize(): Promise<void> {
+    const result = await this.request(
       "initialize",
       {
         protocolVersion: MCP_PROTOCOL_VERSION,
-        capabilities: this.serverCapabilities,
+        capabilities: this.clientCapabilities,
         clientInfo: { name: APP_NAME, version: VERSION },
       },
       { timeoutMs: HANDSHAKE_TIMEOUT_MS },
     );
+    this.serverCapabilities =
+      isRecord(result) && isRecord(result.capabilities) ? result.capabilities : {};
     this.notify("notifications/initialized", {});
+    this.afterInitialized();
+  }
+
+  async listTools(signal?: AbortSignal): Promise<McpRemoteTool[]> {
     const tools: McpRemoteTool[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < MAX_MCP_PAGES; page++) {
       const result = await this.request(
         "tools/list",
         cursor === undefined ? {} : { cursor },
-        { timeoutMs: HANDSHAKE_TIMEOUT_MS },
+        { timeoutMs: HANDSHAKE_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }) },
       );
       if (!isRecord(result) || !Array.isArray(result.tools)) {
         throw new Error(`MCP server "${this.name}" returned an invalid tools/list response.`);
@@ -419,6 +612,74 @@ class McpStdioConnection {
       cursor = result.nextCursor;
     }
     return tools;
+  }
+
+  async listResources(signal?: AbortSignal): Promise<McpRemoteResource[]> {
+    const resources: McpRemoteResource[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < MAX_MCP_PAGES; page++) {
+      const result = await this.request(
+        "resources/list",
+        cursor === undefined ? {} : { cursor },
+        { timeoutMs: HANDSHAKE_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }) },
+      );
+      if (!isRecord(result) || !Array.isArray(result.resources)) {
+        throw new Error(`MCP server "${this.name}" returned an invalid resources/list response.`);
+      }
+      for (const rawResource of result.resources) {
+        const parsed = parseRemoteResource(rawResource);
+        if (parsed !== undefined) resources.push(parsed);
+      }
+      if (typeof result.nextCursor !== "string" || result.nextCursor.length === 0) {
+        return resources;
+      }
+      cursor = result.nextCursor;
+    }
+    return resources;
+  }
+
+  async readResource(uri: string, signal?: AbortSignal): Promise<unknown> {
+    return await this.request(
+      "resources/read",
+      { uri },
+      { timeoutMs: HANDSHAKE_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }) },
+    );
+  }
+
+  async listPrompts(signal?: AbortSignal): Promise<McpRemotePrompt[]> {
+    const prompts: McpRemotePrompt[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < MAX_MCP_PAGES; page++) {
+      const result = await this.request(
+        "prompts/list",
+        cursor === undefined ? {} : { cursor },
+        { timeoutMs: HANDSHAKE_TIMEOUT_MS, ...(signal === undefined ? {} : { signal }) },
+      );
+      if (!isRecord(result) || !Array.isArray(result.prompts)) {
+        throw new Error(`MCP server "${this.name}" returned an invalid prompts/list response.`);
+      }
+      for (const rawPrompt of result.prompts) {
+        const parsed = parseRemotePrompt(rawPrompt);
+        if (parsed !== undefined) prompts.push(parsed);
+      }
+      if (typeof result.nextCursor !== "string" || result.nextCursor.length === 0) {
+        return prompts;
+      }
+      cursor = result.nextCursor;
+    }
+    return prompts;
+  }
+
+  async getPrompt(
+    name: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    return await this.request(
+      "prompts/get",
+      { name, arguments: args },
+      { ...(signal === undefined ? {} : { signal }) },
+    );
   }
 
   async callTool(
@@ -445,6 +706,83 @@ class McpStdioConnection {
   close(): void {
     if (this.exited) return;
     this.markClosed(new Error(`MCP server "${this.name}" closed.`));
+    this.closeTransport();
+  }
+}
+
+class McpStdioConnection extends McpConnectionBase {
+  private readonly child: ChildProcessWithoutNullStreams;
+  private buffer = "";
+  private stderrTail = "";
+
+  constructor(
+    spec: McpStdioServerSpec,
+    cwd: string,
+    log?: (message: string) => void,
+    options: McpConnectionOptions = {},
+  ) {
+    super(spec.name, log, options);
+    this.child = spawnMcpProcess(spec, cwd);
+    this.child.stdout.on("data", (chunk: Buffer | string) => {
+      this.buffer += chunk.toString();
+      let newlineAt = this.buffer.indexOf("\n");
+      while (newlineAt >= 0) {
+        const line = this.buffer.slice(0, newlineAt);
+        this.buffer = this.buffer.slice(newlineAt + 1);
+        const trimmed = line.endsWith("\r") ? line.slice(0, -1) : line;
+        if (trimmed.trim().length === 0) {
+          newlineAt = this.buffer.indexOf("\n");
+          continue;
+        }
+        let message: unknown;
+        try {
+          message = JSON.parse(trimmed);
+        } catch {
+          this.log?.(`MCP server "${this.name}" sent invalid JSON.`);
+          newlineAt = this.buffer.indexOf("\n");
+          continue;
+        }
+        this.handleMessage(message);
+        newlineAt = this.buffer.indexOf("\n");
+      }
+    });
+    this.child.stderr.on("data", (chunk: Buffer | string) => {
+      this.stderrTail = `${this.stderrTail}${chunk.toString()}`.slice(-4000);
+    });
+    this.child.stdin.on("error", () => {
+      // The close or error handler reports the failure through pending requests.
+    });
+    this.child.stdout.on("error", () => {
+      // The close or error handler reports the failure through pending requests.
+    });
+    this.child.stderr.on("error", () => {
+      // The close or error handler reports the failure through pending requests.
+    });
+    this.child.on("error", (error) => {
+      this.markClosed(new Error(`MCP server "${this.name}" failed to start: ${errorMessage(error)}`));
+    });
+    this.child.on("close", (code, signal) => {
+      if (this.stderrTail.trim().length > 0) {
+        this.log?.(`MCP server "${this.name}" stderr: ${truncateMiddle(this.stderrTail.trim(), 1200)}`);
+      }
+      this.markClosed(
+        new Error(
+          `MCP server "${this.name}" exited${code === null ? "" : ` with code ${code}`}${signal === null ? "" : ` (${signal})`}.`,
+        ),
+      );
+    });
+  }
+
+  protected sendJson(message: unknown): void {
+    if (this.exited) throw new Error(`MCP server "${this.name}" is closed.`);
+    this.child.stdin.write(`${JSON.stringify(message)}\n`, "utf8", (error) => {
+      if (error !== null && error !== undefined) {
+        this.log?.(`MCP server "${this.name}" write failed: ${errorMessage(error)}`);
+      }
+    });
+  }
+
+  protected closeTransport(): void {
     try {
       this.child.stdin.end();
     } catch {
@@ -452,6 +790,275 @@ class McpStdioConnection {
     }
     terminateProcessTree(this.child.pid);
   }
+}
+
+function headersToRecord(headers: readonly { name: string; value: string }[]): Record<string, string> {
+  const record: Record<string, string> = {};
+  for (const header of headers) {
+    if (header.name.trim().length > 0) record[header.name] = header.value;
+  }
+  return record;
+}
+
+class McpHttpConnection extends McpConnectionBase {
+  private readonly url: string;
+  private readonly configuredHeaders: Record<string, string>;
+  private sessionId: string | undefined;
+
+  constructor(
+    spec: McpHttpServerSpec,
+    log?: (message: string) => void,
+    options: McpConnectionOptions = {},
+  ) {
+    super(spec.name, log, options);
+    this.url = spec.url;
+    this.configuredHeaders = headersToRecord(spec.headers);
+  }
+
+  private buildHeaders(accept: string, includeJson: boolean): Record<string, string> {
+    const headers: Record<string, string> = { ...this.configuredHeaders };
+    const hasAccept = Object.keys(headers).some((key) => key.toLowerCase() === "accept");
+    if (!hasAccept) headers.Accept = accept;
+    if (includeJson) headers["Content-Type"] = "application/json";
+    if (this.sessionId !== undefined) headers["Mcp-Session-Id"] = this.sessionId;
+    return headers;
+  }
+
+  private handlePayloadText(text: string): void {
+    const trimmed = text.trim();
+    if (trimmed.length === 0 || trimmed === "[DONE]") return;
+    let payload: unknown;
+    try {
+      payload = JSON.parse(trimmed);
+    } catch {
+      this.log?.(`MCP server "${this.name}" sent invalid JSON.`);
+      return;
+    }
+    if (Array.isArray(payload)) {
+      for (const entry of payload) this.handleMessage(entry);
+    } else {
+      this.handleMessage(payload);
+    }
+  }
+
+  protected sendJson(message: unknown): void {
+    if (this.exited) throw new Error(`MCP server "${this.name}" is closed.`);
+    const requestId = requestMessageId(message);
+    void this.postMessage(message).catch((error: unknown) => {
+      if (this.closeController.signal.aborted) return;
+      const reason = error instanceof Error ? error : new Error(String(error));
+      this.log?.(`MCP server "${this.name}" HTTP write failed: ${errorMessage(reason)}`);
+      if (requestId !== undefined) this.rejectPending(requestId, reason);
+    });
+  }
+
+  private async postMessage(message: unknown): Promise<void> {
+    const response = await fetch(this.url, {
+      method: "POST",
+      headers: this.buildHeaders("application/json, text/event-stream", true),
+      body: JSON.stringify(message),
+      signal: this.closeController.signal,
+    });
+    if (!response.ok) {
+      const detail = (await response.text().catch(() => "")).slice(0, 500);
+      throw new Error(
+        `MCP server "${this.name}" returned HTTP ${response.status}${detail.trim().length > 0 ? `: ${detail.trim()}` : ""}`,
+      );
+    }
+    const sessionHeader = response.headers.get("mcp-session-id");
+    if (sessionHeader !== null && sessionHeader.length > 0) {
+      this.sessionId = sessionHeader;
+    }
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (contentType.includes("text/event-stream")) {
+      await readSseEvents(response, (_event, data) => {
+        this.handlePayloadText(data);
+      });
+      return;
+    }
+    if (response.status === 202 || response.status === 204) {
+      await response.text().catch(() => "");
+      return;
+    }
+    const text = await response.text();
+    if (contentType.includes("json") || text.trim().startsWith("{") || text.trim().startsWith("[")) {
+      this.handlePayloadText(text);
+    }
+  }
+
+  protected override afterInitialized(): void {
+    void this.openGetStream().catch((error: unknown) => {
+      if (this.closeController.signal.aborted) return;
+      this.log?.(`MCP server "${this.name}" GET stream failed: ${errorMessage(error)}`);
+    });
+  }
+
+  private async openGetStream(): Promise<void> {
+    const response = await fetch(this.url, {
+      method: "GET",
+      headers: this.buildHeaders("text/event-stream", false),
+      signal: this.closeController.signal,
+    });
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (!response.ok || !contentType.includes("text/event-stream")) {
+      await response.text().catch(() => "");
+      return;
+    }
+    await readSseEvents(response, (_event, data) => {
+      this.handlePayloadText(data);
+    });
+  }
+
+  protected closeTransport(): void {
+    // Aborting closeController stops active fetches.
+  }
+}
+
+class McpSseConnection extends McpConnectionBase {
+  private readonly streamUrl: string;
+  private readonly configuredHeaders: Record<string, string>;
+  private endpointUrl: string | undefined;
+  private readonly endpointReady: Promise<void>;
+  private resolveEndpoint: () => void = () => {};
+  private rejectEndpoint: (error: Error) => void = () => {};
+
+  constructor(
+    spec: McpSseServerSpec,
+    log?: (message: string) => void,
+    options: McpConnectionOptions = {},
+  ) {
+    super(spec.name, log, options);
+    this.streamUrl = spec.url;
+    this.configuredHeaders = headersToRecord(spec.headers);
+    this.endpointReady = new Promise<void>((resolve, reject) => {
+      this.resolveEndpoint = resolve;
+      this.rejectEndpoint = reject;
+    });
+    this.endpointReady.catch(() => {
+      // Errors are reported through pending requests and the connection state.
+    });
+    void this.openSseStream();
+  }
+
+  private buildHeaders(includeJson: boolean): Record<string, string> {
+    const headers: Record<string, string> = { ...this.configuredHeaders };
+    const hasAccept = Object.keys(headers).some((key) => key.toLowerCase() === "accept");
+    if (!hasAccept) headers.Accept = "text/event-stream";
+    if (includeJson) headers["Content-Type"] = "application/json";
+    return headers;
+  }
+
+  private handlePayloadText(text: string): void {
+    const trimmed = text.trim();
+    if (trimmed.length === 0 || trimmed === "[DONE]") return;
+    let payload: unknown;
+    try {
+      payload = JSON.parse(trimmed);
+    } catch {
+      this.log?.(`MCP server "${this.name}" sent invalid JSON.`);
+      return;
+    }
+    if (Array.isArray(payload)) {
+      for (const entry of payload) this.handleMessage(entry);
+    } else {
+      this.handleMessage(payload);
+    }
+  }
+
+  private async openSseStream(): Promise<void> {
+    try {
+      const response = await fetch(this.streamUrl, {
+        method: "GET",
+        headers: this.buildHeaders(false),
+        signal: this.closeController.signal,
+      });
+      if (!response.ok) {
+        const detail = (await response.text().catch(() => "")).slice(0, 500);
+        throw new Error(
+          `MCP server "${this.name}" SSE endpoint returned HTTP ${response.status}${detail.trim().length > 0 ? `: ${detail.trim()}` : ""}`,
+        );
+      }
+      const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+      if (!contentType.includes("text/event-stream")) {
+        throw new Error(`MCP server "${this.name}" SSE endpoint did not return text/event-stream.`);
+      }
+      await readSseEvents(response, (event, data) => {
+        if (event === "endpoint") {
+          const trimmed = data.trim();
+          if (trimmed.length > 0) {
+            try {
+              this.endpointUrl = new URL(trimmed, this.streamUrl).toString();
+              this.resolveEndpoint();
+            } catch (error) {
+              this.log?.(`MCP server "${this.name}" sent an invalid endpoint: ${errorMessage(error)}`);
+            }
+          }
+          return;
+        }
+        this.handlePayloadText(data);
+      });
+      if (!this.exited && !this.closeController.signal.aborted) {
+        const error = new Error(`MCP server "${this.name}" SSE stream closed.`);
+        this.rejectEndpoint(error);
+        this.markClosed(error);
+      }
+    } catch (error) {
+      if (this.closeController.signal.aborted) return;
+      const reason = error instanceof Error ? error : new Error(String(error));
+      this.rejectEndpoint(reason);
+      this.markClosed(reason);
+    }
+  }
+
+  protected sendJson(message: unknown): void {
+    if (this.exited) throw new Error(`MCP server "${this.name}" is closed.`);
+    const requestId = requestMessageId(message);
+    void (async () => {
+      try {
+        await this.endpointReady;
+        if (this.exited || this.endpointUrl === undefined) {
+          throw new Error(`MCP server "${this.name}" is closed.`);
+        }
+        const response = await fetch(this.endpointUrl, {
+          method: "POST",
+          headers: this.buildHeaders(true),
+          body: JSON.stringify(message),
+          signal: this.closeController.signal,
+        });
+        if (!response.ok) {
+          const detail = (await response.text().catch(() => "")).slice(0, 500);
+          throw new Error(
+            `MCP server "${this.name}" message endpoint returned HTTP ${response.status}${detail.trim().length > 0 ? `: ${detail.trim()}` : ""}`,
+          );
+        }
+        const text = await response.text().catch(() => "");
+        const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+        if (contentType.includes("json") || text.trim().startsWith("{") || text.trim().startsWith("[")) {
+          this.handlePayloadText(text);
+        }
+      } catch (error) {
+        if (this.closeController.signal.aborted) return;
+        const reason = error instanceof Error ? error : new Error(String(error));
+        this.log?.(`MCP server "${this.name}" SSE write failed: ${errorMessage(reason)}`);
+        if (requestId !== undefined) this.rejectPending(requestId, reason);
+      }
+    })();
+  }
+
+  protected closeTransport(): void {
+    // Aborting closeController stops the SSE fetch.
+  }
+}
+
+function createConnection(
+  spec: McpServerSpec,
+  cwd: string,
+  log: ((message: string) => void) | undefined,
+  options: McpConnectionOptions,
+): McpConnectionBase {
+  if (spec.transport === "http") return new McpHttpConnection(spec, log, options);
+  if (spec.transport === "sse") return new McpSseConnection(spec, log, options);
+  return new McpStdioConnection(spec as McpStdioServerSpec, cwd, log, options);
 }
 
 function convertMcpCallResult(rawResult: unknown, toolName: string): McpCallOutcome {
@@ -534,6 +1141,113 @@ function convertMcpCallResult(rawResult: unknown, toolName: string): McpCallOutc
   };
 }
 
+function textOutcome(text: string, rawOutput?: unknown, isError = false): McpCallOutcome {
+  const bounded = truncateMiddle(text, MAX_MODEL_TOOL_TEXT);
+  return {
+    text: bounded,
+    isError,
+    rawOutput: rawOutput ?? { text: truncateMiddle(bounded, 10_000) },
+    acpContent: [
+      {
+        type: "content",
+        content: { type: "text", text: truncateMiddle(bounded, MAX_ACP_TEXT) },
+      },
+    ],
+  };
+}
+
+function convertResourceReadResult(rawResult: unknown, uri: string): McpCallOutcome {
+  const result = isRecord(rawResult) ? rawResult : {};
+  const contents = Array.isArray(result.contents) ? result.contents : [];
+  const textParts: string[] = [];
+  const acpContent: ToolContent[] = [];
+  const images: WireImage[] = [];
+  for (const block of contents) {
+    if (!isRecord(block)) continue;
+    const blockUri = typeof block.uri === "string" ? block.uri : uri;
+    const mimeType = typeof block.mimeType === "string" ? block.mimeType : undefined;
+    if (typeof block.text === "string") {
+      const text = `[Resource: ${blockUri}${mimeType === undefined ? "" : ` (${mimeType})`}]\n${block.text}`;
+      textParts.push(text);
+      acpContent.push({
+        type: "content",
+        content: { type: "text", text: truncateMiddle(text, MAX_ACP_TEXT) },
+      });
+    } else if (typeof block.blob === "string") {
+      if (mimeType !== undefined && mimeType.startsWith("image/")) {
+        images.push({ mimeType, data: block.blob });
+        const note = `[Image resource: ${blockUri} (${mimeType})]`;
+        textParts.push(note);
+        acpContent.push({
+          type: "content",
+          content: { type: "image", mimeType, data: block.blob },
+        });
+      } else {
+        const label = mimeType ?? "binary";
+        textParts.push(`[Binary resource: ${blockUri} (${label}, ${block.blob.length} base64 chars)]`);
+      }
+    }
+  }
+  if (textParts.length === 0) textParts.push(`Resource ${uri} returned no content.`);
+  const text = textParts.join("\n\n");
+  return {
+    text: truncateMiddle(text, MAX_MODEL_TOOL_TEXT),
+    isError: false,
+    rawOutput: result,
+    acpContent:
+      acpContent.length > 0
+        ? acpContent
+        : [
+            {
+              type: "content",
+              content: { type: "text", text: truncateMiddle(text, MAX_ACP_TEXT) },
+            },
+          ],
+    ...(images.length > 0 ? { images } : {}),
+  };
+}
+
+function convertPromptResult(rawResult: unknown, name: string): McpCallOutcome {
+  const result = isRecord(rawResult) ? rawResult : {};
+  const messages = Array.isArray(result.messages) ? result.messages : [];
+  const parts: string[] = [`Prompt ${name}:`];
+  const images: WireImage[] = [];
+  for (const message of messages) {
+    if (!isRecord(message)) continue;
+    const role = typeof message.role === "string" ? message.role : "user";
+    const content = message.content;
+    if (typeof content === "string") {
+      parts.push(`${role}:\n${content}`);
+      continue;
+    }
+    if (!isRecord(content)) continue;
+    if (content.type === "text" && typeof content.text === "string") {
+      parts.push(`${role}:\n${content.text}`);
+    } else if (content.type === "image" && typeof content.data === "string") {
+      const mimeType = typeof content.mimeType === "string" ? content.mimeType : "image/png";
+      images.push({ mimeType, data: content.data });
+      parts.push(`${role}:\n[image: ${mimeType}]`);
+    } else if (content.type === "resource" && isRecord(content.resource)) {
+      const resource = content.resource;
+      const uri = typeof resource.uri === "string" ? resource.uri : "resource";
+      if (typeof resource.text === "string") parts.push(`${role}:\n[Resource: ${uri}]\n${resource.text}`);
+    }
+  }
+  const text = parts.join("\n\n");
+  return {
+    text: truncateMiddle(text, MAX_MODEL_TOOL_TEXT),
+    isError: false,
+    rawOutput: result,
+    acpContent: [
+      {
+        type: "content",
+        content: { type: "text", text: truncateMiddle(text, MAX_ACP_TEXT) },
+      },
+    ],
+    ...(images.length > 0 ? { images } : {}),
+  };
+}
+
 function sanitizeToolName(name: string): string {
   const cleaned = name.replace(/[^A-Za-z0-9_-]/gu, "_");
   return cleaned.length > 0 ? cleaned : "tool";
@@ -583,13 +1297,30 @@ function inferMcpToolKind(tool: McpRemoteTool): ToolKind {
   return "other";
 }
 
-interface ConnectedToolSet {
-  connection: McpStdioConnection;
+interface ConnectionToolSet {
+  connection: McpConnectionBase;
   tools: McpRemoteTool[];
 }
 
-function buildBindings(sets: readonly ConnectedToolSet[]): McpToolBinding[] {
-  const reserved = new Set(TOOL_DEFINITIONS.map((tool) => tool.function.name));
+interface SessionConnectionEntry {
+  connection: McpConnectionBase;
+  tools: McpRemoteTool[];
+}
+
+interface SessionMcpState {
+  connections: SessionConnectionEntry[];
+  roots: McpRoot[];
+  onToolsChanged?: (bindings: McpToolBinding[]) => void;
+  rebuildChain: Promise<void>;
+}
+
+function buildBindings(
+  sets: readonly ConnectionToolSet[],
+  initialReserved?: ReadonlySet<string>,
+): McpToolBinding[] {
+  const reserved = new Set(
+    initialReserved ?? TOOL_DEFINITIONS.map((tool) => tool.function.name),
+  );
   const bindings: McpToolBinding[] = [];
   for (const { connection, tools } of sets) {
     for (const tool of tools) {
@@ -625,49 +1356,340 @@ function buildBindings(sets: readonly ConnectedToolSet[]): McpToolBinding[] {
   return bindings;
 }
 
+function requiredStringArg(args: Record<string, unknown>, name: string): string {
+  const value = args[name];
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`Argument "${name}" must be a non-empty string.`);
+  }
+  return value.trim();
+}
+
+function optionalStringArg(args: Record<string, unknown>, name: string): string | undefined {
+  const value = args[name];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`Argument "${name}" must be a non-empty string.`);
+  }
+  return value.trim();
+}
+
 export class McpManager {
-  private readonly sessions = new Map<string, McpStdioConnection[]>();
+  private readonly sessions = new Map<string, SessionMcpState>();
 
   constructor(private readonly log?: (message: string) => void) {}
 
+  private selectConnection(
+    state: SessionMcpState,
+    serverName: string | undefined,
+    predicate: (connection: McpConnectionBase) => boolean,
+    label: string,
+  ): McpConnectionBase {
+    if (serverName !== undefined) {
+      const entry = state.connections.find((candidate) => candidate.connection.name === serverName);
+      if (entry === undefined) throw new Error(`Unknown MCP server: ${serverName}.`);
+      if (!predicate(entry.connection)) {
+        throw new Error(`MCP server "${serverName}" does not expose ${label}.`);
+      }
+      return entry.connection;
+    }
+    const matching = state.connections.filter((entry) => predicate(entry.connection));
+    if (matching.length === 0) throw new Error(`No connected MCP server exposes ${label}.`);
+    if (matching.length > 1) {
+      throw new Error(
+        `Multiple MCP servers expose ${label}: ${matching.map((entry) => entry.connection.name).join(", ")}. Pass "server" to choose one.`,
+      );
+    }
+    return matching[0]!.connection;
+  }
+
+  private buildSessionBindings(state: SessionMcpState): McpToolBinding[] {
+    const resourceServers = state.connections.filter((entry) =>
+      entry.connection.supportsResources(),
+    );
+    const promptServers = state.connections.filter((entry) => entry.connection.supportsPrompts());
+    const reserved = new Set(TOOL_DEFINITIONS.map((tool) => tool.function.name));
+    if (resourceServers.length > 0) {
+      reserved.add("mcp_list_resources");
+      reserved.add("mcp_read_resource");
+    }
+    if (promptServers.length > 0) {
+      reserved.add("mcp_list_prompts");
+      reserved.add("mcp_get_prompt");
+    }
+    const serverBindings = buildBindings(state.connections, reserved);
+    const synthetic: McpToolBinding[] = [];
+    if (resourceServers.length > 0) {
+      synthetic.push({
+        modelName: "mcp_list_resources",
+        serverName: "mcp",
+        mcpName: "mcp_list_resources",
+        title: "List MCP resources",
+        kind: "read",
+        definition: {
+          type: "function",
+          function: {
+            name: "mcp_list_resources",
+            description:
+              "List resources exposed by connected MCP servers. Optionally filter by server name.",
+            parameters: {
+              type: "object",
+              properties: {
+                server: {
+                  type: "string",
+                  description: "Optional MCP server name.",
+                },
+              },
+              additionalProperties: false,
+            },
+          },
+        },
+        call: async (args, signal) => {
+          const serverName = optionalStringArg(args, "server");
+          const chosen =
+            serverName === undefined
+              ? resourceServers.map((entry) => entry.connection)
+              : [this.selectConnection(state, serverName, (c) => c.supportsResources(), "resources")];
+          const resources: Array<Record<string, unknown>> = [];
+          const lines: string[] = [];
+          for (const connection of chosen) {
+            const listed = await connection.listResources(signal);
+            for (const resource of listed) {
+              resources.push({ server: connection.name, ...resource });
+              const label = resource.title ?? resource.name ?? resource.uri;
+              lines.push(
+                `[${connection.name}] ${label} (${resource.uri})${resource.mimeType === undefined ? "" : ` ${resource.mimeType}`}${resource.description === undefined ? "" : `\n  ${resource.description}`}`,
+              );
+            }
+          }
+          return textOutcome(
+            lines.length === 0 ? "No MCP resources available." : lines.join("\n"),
+            { resources },
+          );
+        },
+      });
+      synthetic.push({
+        modelName: "mcp_read_resource",
+        serverName: "mcp",
+        mcpName: "mcp_read_resource",
+        title: "Read MCP resource",
+        kind: "read",
+        definition: {
+          type: "function",
+          function: {
+            name: "mcp_read_resource",
+            description: "Read a resource by URI from a connected MCP server.",
+            parameters: {
+              type: "object",
+              properties: {
+                server: { type: "string", description: "Optional MCP server name." },
+                uri: { type: "string", description: "Resource URI." },
+              },
+              required: ["uri"],
+              additionalProperties: false,
+            },
+          },
+        },
+        call: async (args, signal) => {
+          const uri = requiredStringArg(args, "uri");
+          const serverName = optionalStringArg(args, "server");
+          const connection = this.selectConnection(
+            state,
+            serverName,
+            (candidate) => candidate.supportsResources(),
+            "resources",
+          );
+          const rawResult = await connection.readResource(uri, signal);
+          return convertResourceReadResult(rawResult, uri);
+        },
+      });
+    }
+    if (promptServers.length > 0) {
+      synthetic.push({
+        modelName: "mcp_list_prompts",
+        serverName: "mcp",
+        mcpName: "mcp_list_prompts",
+        title: "List MCP prompts",
+        kind: "read",
+        definition: {
+          type: "function",
+          function: {
+            name: "mcp_list_prompts",
+            description:
+              "List prompt templates exposed by connected MCP servers. Optionally filter by server name.",
+            parameters: {
+              type: "object",
+              properties: {
+                server: { type: "string", description: "Optional MCP server name." },
+              },
+              additionalProperties: false,
+            },
+          },
+        },
+        call: async (args, signal) => {
+          const serverName = optionalStringArg(args, "server");
+          const chosen =
+            serverName === undefined
+              ? promptServers.map((entry) => entry.connection)
+              : [this.selectConnection(state, serverName, (c) => c.supportsPrompts(), "prompts")];
+          const prompts: Array<Record<string, unknown>> = [];
+          const lines: string[] = [];
+          for (const connection of chosen) {
+            const listed = await connection.listPrompts(signal);
+            for (const prompt of listed) {
+              prompts.push({ server: connection.name, ...prompt });
+              const argsLabel =
+                prompt.arguments === undefined || prompt.arguments.length === 0
+                  ? ""
+                  : ` (${prompt.arguments.map((arg) => `${arg.name}${arg.required === true ? "!" : "?"}`).join(", ")})`;
+              lines.push(
+                `[${connection.name}] ${prompt.title ?? prompt.name}${argsLabel}${prompt.description === undefined ? "" : `\n  ${prompt.description}`}`,
+              );
+            }
+          }
+          return textOutcome(
+            lines.length === 0 ? "No MCP prompts available." : lines.join("\n"),
+            { prompts },
+          );
+        },
+      });
+      synthetic.push({
+        modelName: "mcp_get_prompt",
+        serverName: "mcp",
+        mcpName: "mcp_get_prompt",
+        title: "Get MCP prompt",
+        kind: "read",
+        definition: {
+          type: "function",
+          function: {
+            name: "mcp_get_prompt",
+            description: "Expand a prompt template from a connected MCP server.",
+            parameters: {
+              type: "object",
+              properties: {
+                server: { type: "string", description: "Optional MCP server name." },
+                name: { type: "string", description: "Prompt name." },
+                arguments: {
+                  type: "object",
+                  description: "Prompt arguments as string values.",
+                  additionalProperties: true,
+                },
+              },
+              required: ["name"],
+              additionalProperties: false,
+            },
+          },
+        },
+        call: async (args, signal) => {
+          const name = requiredStringArg(args, "name");
+          const serverName = optionalStringArg(args, "server");
+          const rawArguments = args.arguments;
+          const promptArguments: Record<string, unknown> =
+            rawArguments === undefined
+              ? {}
+              : isRecord(rawArguments)
+                ? rawArguments
+                : (() => {
+                    throw new Error('Argument "arguments" must be a JSON object.');
+                  })();
+          const connection = this.selectConnection(
+            state,
+            serverName,
+            (candidate) => candidate.supportsPrompts(),
+            "prompts",
+          );
+          const rawResult = await connection.getPrompt(name, promptArguments, signal);
+          return convertPromptResult(rawResult, name);
+        },
+      });
+    }
+    return [...serverBindings, ...synthetic];
+  }
+
+  private async refreshTools(
+    sessionId: string,
+    state: SessionMcpState,
+    entry: SessionConnectionEntry,
+  ): Promise<void> {
+    if (this.sessions.get(sessionId) !== state || !state.connections.includes(entry)) return;
+    try {
+      const tools = await entry.connection.listTools();
+      if (this.sessions.get(sessionId) !== state || !state.connections.includes(entry)) return;
+      entry.tools = tools;
+      const bindings = this.buildSessionBindings(state);
+      this.log?.(
+        `MCP server "${entry.connection.name}" refreshed tools (${tools.length} tool(s)).`,
+      );
+      state.onToolsChanged?.(bindings);
+    } catch (error) {
+      this.log?.(
+        `Could not refresh MCP tools for "${entry.connection.name}": ${errorMessage(error)}`,
+      );
+    }
+  }
+
   async connectSession(
     sessionId: string,
-    servers: readonly McpStdioServerSpec[],
+    servers: readonly McpServerSpec[],
     cwd: string,
-    options: { elicitation?: boolean } = {},
+    options: McpConnectOptions = {},
   ): Promise<McpToolBinding[]> {
     this.closeSession(sessionId);
+    const entries: SessionConnectionEntry[] = servers.map((spec) => ({
+      connection: createConnection(spec, cwd, this.log, options),
+      tools: [],
+    }));
+    const state: SessionMcpState = {
+      connections: entries,
+      roots: [...(options.roots ?? [])],
+      ...(options.onToolsChanged === undefined ? {} : { onToolsChanged: options.onToolsChanged }),
+      rebuildChain: Promise.resolve(),
+    };
+    for (const entry of entries) {
+      entry.connection.setToolsChangedListener(() => {
+        state.rebuildChain = state.rebuildChain
+          .then(() => this.refreshTools(sessionId, state, entry))
+          .catch(() => {
+            // refreshTools logs its own errors.
+          });
+      });
+    }
     const results = await Promise.all(
-      servers.map(async (spec) => {
-        let connection: McpStdioConnection | undefined;
+      entries.map(async (entry) => {
         try {
-          connection = new McpStdioConnection(spec, cwd, this.log, options);
-          const tools = await connection.initializeAndListTools();
-          this.log?.(`Connected MCP server "${spec.name}" with ${tools.length} tool(s).`);
-          return { connection, tools };
+          await entry.connection.initialize();
+          entry.tools = await entry.connection.listTools();
+          this.log?.(
+            `Connected MCP server "${entry.connection.name}" with ${entry.tools.length} tool(s).`,
+          );
+          return true;
         } catch (error) {
-          connection?.close();
-          this.log?.(`Could not connect MCP server "${spec.name}": ${errorMessage(error)}`);
-          return undefined;
+          entry.connection.close();
+          this.log?.(
+            `Could not connect MCP server "${entry.connection.name}": ${errorMessage(error)}`,
+          );
+          return false;
         }
       }),
     );
-    const connected: ConnectedToolSet[] = [];
-    for (const result of results) {
-      if (result !== undefined) connected.push(result);
+    state.connections = entries.filter((_entry, index) => results[index] === true);
+    this.sessions.set(sessionId, state);
+    return this.buildSessionBindings(state);
+  }
+
+  updateRoots(sessionId: string, roots: readonly McpRoot[]): void {
+    const state = this.sessions.get(sessionId);
+    if (state === undefined) return;
+    state.roots = [...roots];
+    for (const entry of state.connections) {
+      entry.connection.updateRoots(roots);
     }
-    this.sessions.set(
-      sessionId,
-      connected.map((entry) => entry.connection),
-    );
-    return buildBindings(connected);
   }
 
   closeSession(sessionId: string): void {
-    const connections = this.sessions.get(sessionId);
-    if (connections === undefined) return;
+    const state = this.sessions.get(sessionId);
+    if (state === undefined) return;
     this.sessions.delete(sessionId);
-    for (const connection of connections) connection.close();
+    for (const entry of state.connections) entry.connection.close();
   }
 
   closeAll(): void {

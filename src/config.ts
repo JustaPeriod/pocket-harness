@@ -44,6 +44,7 @@ export function parseCompactionEffortSetting(value: unknown): CompactionEffortSe
 }
 
 export type ApiStyle = "chat" | "responses";
+export type ChatMaxTokensField = "max_tokens" | "max_completion_tokens";
 
 export function parseApiStyle(value: unknown): ApiStyle | undefined {
   if (typeof value !== "string") return undefined;
@@ -72,6 +73,7 @@ export interface HarnessConfig {
   autoCompact: boolean;
   precomputeCompaction: boolean;
   compactBuffer: CompactBuffer | undefined;
+  archivedMessageLimit: number;
   keepRecentTokens: number | undefined;
   summaryMaxTokens: number | undefined;
   maxSteps: number;
@@ -79,8 +81,30 @@ export interface HarnessConfig {
   temperature: number | undefined;
   requestTimeoutMs: number;
   shellTimeoutMs: number;
+  webSearchUrl: string;
   dataDir: string;
   debug: boolean;
+  sessionId?: string;
+  previousResponseId?: string;
+  sessionIdHeaders: string[];
+  extraHeaders: Record<string, string>;
+  extraBody: Record<string, unknown>;
+  chatExtraBody: Record<string, unknown>;
+  responsesExtraBody: Record<string, unknown>;
+  user?: string;
+  metadata?: Record<string, unknown>;
+  promptCacheKey?: string;
+  safetyIdentifier?: string;
+  serviceTier?: string;
+  providerRouting?: Record<string, unknown>;
+  apiKeyHeader: string;
+  apiKeyPrefix: string;
+  apiKeyQueryParam?: string;
+  maxTokensField: ChatMaxTokensField;
+  includeStreamUsage: boolean;
+  responseStore?: boolean;
+  responsesPreviousResponseId: boolean;
+  replayReasoningItems: boolean;
 }
 
 export interface LoadedConfig {
@@ -353,8 +377,7 @@ function pickBoolean(
   key: string,
   raw: Record<string, unknown>,
   issues: string[],
-): boolean | undefined {
-  const fromEnv = envValue(envName(key));
+): boolean | undefined {  const fromEnv = envValue(envName(key));
   if (fromEnv !== undefined) {
     const parsed = parseBoolean(fromEnv);
     if (parsed === undefined) {
@@ -367,6 +390,93 @@ function pickBoolean(
   if (value === undefined) return undefined;
   if (typeof value !== "boolean") {
     issues.push(`${envName(key)} must be a boolean.`);
+    return undefined;
+  }
+  return value;
+}
+
+function pickJsonObject(
+  key: string,
+  raw: Record<string, unknown>,
+  issues: string[],
+): Record<string, unknown> | undefined {
+  const fromEnv = envValue(envName(key));
+  let candidate: unknown;
+  if (fromEnv !== undefined) {
+    try {
+      candidate = JSON.parse(fromEnv);
+    } catch (error) {
+      issues.push(`${envName(key)} must be a valid JSON object: ${errorMessage(error)}`);
+      return undefined;
+    }
+  } else {
+    candidate = raw[key];
+  }
+  if (candidate === undefined) return undefined;
+  if (candidate === null || typeof candidate !== "object" || Array.isArray(candidate)) {
+    issues.push(`${envName(key)} must be a JSON object.`);
+    return undefined;
+  }
+  return candidate as Record<string, unknown>;
+}
+
+function pickStringMap(
+  key: string,
+  raw: Record<string, unknown>,
+  issues: string[],
+): Record<string, string> {
+  const object = pickJsonObject(key, raw, issues);
+  if (object === undefined) return {};
+  const result: Record<string, string> = {};
+  for (const [name, value] of Object.entries(object)) {
+    if (typeof value !== "string") {
+      issues.push(`${envName(key)} values must be strings.`);
+      continue;
+    }
+    result[name] = value;
+  }
+  return result;
+}
+
+function pickStringList(
+  key: string,
+  raw: Record<string, unknown>,
+  issues: string[],
+  defaultValue: string[],
+): string[] {
+  const fromEnv = envValue(envName(key));
+  if (fromEnv !== undefined) {
+    return fromEnv
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0);
+  }
+  const value = raw[key];
+  if (value === undefined) return defaultValue;
+  if (typeof value === "string") {
+    return value
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0);
+  }
+  if (Array.isArray(value) && value.every((entry) => typeof entry === "string")) {
+    return value.map((entry) => entry.trim()).filter((entry) => entry.length > 0);
+  }
+  issues.push(`${envName(key)} must be a comma-separated string or array of strings.`);
+  return defaultValue;
+}
+
+function pickRawString(
+  key: string,
+  raw: Record<string, unknown>,
+  issues: string[],
+): string | undefined {
+  const envRaw = process.env[envName(key)];
+  if (envRaw !== undefined && envRaw.length > 0) return envRaw;
+  const value = raw[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") {
+    issues.push(`${envName(key)} must be a string.`);
     return undefined;
   }
   return value;
@@ -404,11 +514,59 @@ export function loadConfig(): LoadedConfig {
     issues.push("POCKET_HARNESS_API_STYLE must be chat or responses.");
   }
 
+  const apiKeyHeader = pickString("apiKeyHeader", raw, issues) ?? "Authorization";
+  const apiKeyPrefix =
+    pickRawString("apiKeyPrefix", raw, issues) ??
+    (apiKeyHeader.toLowerCase() === "authorization" ? "Bearer " : "");
+  const maxTokensFieldRaw = pickString("maxTokensField", raw, issues) ?? "max_tokens";
+  if (maxTokensFieldRaw !== "max_tokens" && maxTokensFieldRaw !== "max_completion_tokens") {
+    issues.push("POCKET_HARNESS_MAX_TOKENS_FIELD must be max_tokens or max_completion_tokens.");
+  }
+  const maxTokensField: ChatMaxTokensField =
+    maxTokensFieldRaw === "max_completion_tokens" ? "max_completion_tokens" : "max_tokens";
+  const metadata = pickJsonObject("metadata", raw, issues);
+  const providerRouting = pickJsonObject("providerRouting", raw, issues);
+  const responseStore = pickBoolean("responseStore", raw, issues);
+
   const parsed: HarnessConfig = {
     baseUrl: pickString("baseUrl", raw, issues) ?? "",
     apiKey: pickString("apiKey", raw, issues) ?? "",
     model: pickString("model", raw, issues) ?? "",
     apiStyle: apiStyle ?? "chat",
+    apiKeyHeader,
+    apiKeyPrefix,
+    ...(pickString("apiKeyQueryParam", raw, issues) === undefined
+      ? {}
+      : { apiKeyQueryParam: pickString("apiKeyQueryParam", raw, issues)! }),
+    maxTokensField,
+    includeStreamUsage: pickBoolean("includeStreamUsage", raw, issues) ?? true,
+    ...(responseStore === undefined ? {} : { responseStore }),
+    responsesPreviousResponseId:
+      pickBoolean("responsesPreviousResponseId", raw, issues) ?? false,
+    replayReasoningItems: pickBoolean("replayReasoningItems", raw, issues) ?? true,
+    sessionIdHeaders: pickStringList("sessionIdHeaders", raw, issues, [
+      "CommandCode-Session-Id",
+      "x-session-id",
+      "x-opencode-session",
+    ]),
+    extraHeaders: pickStringMap("extraHeaders", raw, issues),
+    extraBody: pickJsonObject("extraBody", raw, issues) ?? {},
+    chatExtraBody: pickJsonObject("chatExtraBody", raw, issues) ?? {},
+    responsesExtraBody: pickJsonObject("responsesExtraBody", raw, issues) ?? {},
+    ...(pickString("user", raw, issues) === undefined
+      ? {}
+      : { user: pickString("user", raw, issues)! }),
+    ...(metadata === undefined ? {} : { metadata }),
+    ...(pickString("promptCacheKey", raw, issues) === undefined
+      ? {}
+      : { promptCacheKey: pickString("promptCacheKey", raw, issues)! }),
+    ...(pickString("safetyIdentifier", raw, issues) === undefined
+      ? {}
+      : { safetyIdentifier: pickString("safetyIdentifier", raw, issues)! }),
+    ...(pickString("serviceTier", raw, issues) === undefined
+      ? {}
+      : { serviceTier: pickString("serviceTier", raw, issues)! }),
+    ...(providerRouting === undefined ? {} : { providerRouting }),
     requestRetries:
       pickNumber("requestRetries", raw, issues, { integer: true, min: 0, max: 10 }) ?? 3,
     requestRetryDelayMs:
@@ -423,6 +581,12 @@ export function loadConfig(): LoadedConfig {
     autoCompact: pickBoolean("autoCompact", raw, issues) ?? true,
     precomputeCompaction: pickBoolean("precomputeCompaction", raw, issues) ?? true,
     compactBuffer: pickCompactBuffer(raw, issues),
+    archivedMessageLimit:
+      pickNumber("archivedMessageLimit", raw, issues, {
+        integer: true,
+        min: 1,
+        max: 100_000,
+      }) ?? 200,
     keepRecentTokens: pickNumber("keepRecentTokens", raw, issues, { integer: true, min: 0 }),
     summaryMaxTokens: pickNumber("summaryMaxTokens", raw, issues, { integer: true, min: 1 }),
     maxSteps: pickNumber("maxSteps", raw, issues, { integer: true, min: 1, max: 200 }) ?? 32,
@@ -432,6 +596,8 @@ export function loadConfig(): LoadedConfig {
       pickNumber("requestTimeoutMs", raw, issues, { integer: true, min: 1000 }) ?? 180_000,
     shellTimeoutMs:
       pickNumber("shellTimeoutMs", raw, issues, { integer: true, min: 1000 }) ?? 120_000,
+    webSearchUrl:
+      pickString("webSearchUrl", raw, issues) ?? "https://html.duckduckgo.com/html/?q={query}",
     dataDir,
     debug: pickBoolean("debug", raw, issues) ?? false,
   };
@@ -512,6 +678,7 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `autoCompact:        ${config.autoCompact}`,
     `precomputeCompaction: ${config.precomputeCompaction}`,
     `compactBuffer:      ${config.compactBuffer ?? "(15% of window, at least 16384)"}`,
+    `archivedMessageLimit: ${config.archivedMessageLimit}`,
     `keepRecentTokens:   ${config.keepRecentTokens ?? "(1/16 of window, 65536 at 1048576)"}`,
     `summaryMaxTokens:   ${config.summaryMaxTokens ?? "(up to 50% of kept tail, capped by tail)"}`,
     `maxSteps:           ${config.maxSteps}`,
@@ -519,6 +686,26 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `temperature:        ${config.temperature ?? "(provider default)"}`,
     `requestTimeoutMs:   ${config.requestTimeoutMs}`,
     `shellTimeoutMs:     ${config.shellTimeoutMs}`,
+    `webSearchUrl:       ${config.webSearchUrl}`,
+    `apiKeyHeader:       ${config.apiKeyHeader}`,
+    `apiKeyPrefix:       ${JSON.stringify(config.apiKeyPrefix)}`,
+    `apiKeyQueryParam:   ${config.apiKeyQueryParam ?? "(unset)"}`,
+    `maxTokensField:     ${config.maxTokensField}`,
+    `includeStreamUsage: ${config.includeStreamUsage}`,
+    `responseStore:      ${config.responseStore === undefined ? "(unset)" : String(config.responseStore)}`,
+    `responsesPreviousResponseId: ${config.responsesPreviousResponseId}`,
+    `replayReasoningItems: ${config.replayReasoningItems}`,
+    `sessionIdHeaders:   ${config.sessionIdHeaders.join(", ") || "(none)"}`,
+    `extraHeaders:       ${Object.keys(config.extraHeaders).join(", ") || "(none)"}`,
+    `extraBody:          ${Object.keys(config.extraBody).join(", ") || "(none)"}`,
+    `chatExtraBody:      ${Object.keys(config.chatExtraBody).join(", ") || "(none)"}`,
+    `responsesExtraBody: ${Object.keys(config.responsesExtraBody).join(", ") || "(none)"}`,
+    `user:               ${config.user ?? "(unset)"}`,
+    `metadata:           ${config.metadata === undefined ? "(unset)" : Object.keys(config.metadata).join(", ") || "(empty object)"}`,
+    `promptCacheKey:     ${config.promptCacheKey ?? "(unset)"}`,
+    `safetyIdentifier:   ${config.safetyIdentifier ?? "(unset)"}`,
+    `serviceTier:        ${config.serviceTier ?? "(unset)"}`,
+    `providerRouting:    ${config.providerRouting === undefined ? "(unset)" : Object.keys(config.providerRouting).join(", ") || "(empty object)"}`,
     `dataDir:            ${config.dataDir}`,
     `debug:              ${config.debug}`,
     `config sources:     ${loaded.sources.length > 0 ? loaded.sources.join(", ") : "(none)"}`,

@@ -229,6 +229,7 @@ test("read, write, edit, list, and search tools handle normal and error paths", 
 
     fs.writeFileSync(path.join(root, "a.ts"), "Hello world\nsecond line\n");
     fs.writeFileSync(path.join(root, "b.txt"), "nothing\nhello again\n");
+    fs.writeFileSync(path.join(root, ".gitignore"), "node_modules/\n");
     fs.mkdirSync(path.join(root, "node_modules", "pkg"), { recursive: true });
     fs.writeFileSync(path.join(root, "node_modules", "pkg", "x.js"), "hello ignored\n");
     fs.mkdirSync(path.join(root, "sub"), { recursive: true });
