@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -25,6 +26,7 @@ export interface SkillInfo {
   description: string;
   body: string;
   path: string;
+  disableModelInvocation: boolean;
 }
 
 export interface HookResult {
@@ -182,64 +184,84 @@ function splitCommandArguments(raw: string): string[] {
 
 export function expandCustomCommand(command: CustomCommand, argumentsText: string): string {
   const args = splitCommandArguments(argumentsText);
-  let expanded = command.template.replace(/\$ARGUMENTS\b/giu, argumentsText.trim());
-  expanded = expanded.replace(/\$(\d+)\b/gu, (_match, index: string) => {
-    const value = args[Number(index) - 1];
-    return value ?? "";
-  });
-  expanded = expanded.replace(/\$ARG\b/giu, argumentsText.trim());
-  if (argumentsText.trim().length > 0 && !/\$(?:ARGUMENTS|ARG|\d+)\b/iu.test(command.template)) {
-    expanded = `${expanded.trimEnd()}\n\nArguments: ${argumentsText.trim()}`;
+  const trimmedArguments = argumentsText.trim();
+  const expanded = command.template.replace(
+    /\$(ARGUMENTS|ARG|\d+)\b/giu,
+    (_match, placeholder: string) => {
+      const normalized = placeholder.toUpperCase();
+      if (normalized === "ARGUMENTS" || normalized === "ARG") return trimmedArguments;
+      return args[Number(placeholder) - 1] ?? "";
+    },
+  );
+  if (trimmedArguments.length > 0 && !/\$(?:ARGUMENTS|ARG|\d+)\b/iu.test(command.template)) {
+    return `${expanded.trimEnd()}\n\nArguments: ${trimmedArguments}`.trim();
   }
   return expanded.trim();
 }
 
-export function discoverSkills(roots: readonly string[]): SkillInfo[] {
+export function discoverSkills(
+  roots: readonly string[],
+  personalHome: string = os.homedir(),
+): SkillInfo[] {
   const skills: SkillInfo[] = [];
   const seen = new Set<string>();
-  for (const root of roots) {
-    for (const extensionRoot of EXTENSION_ROOTS) {
-      const skillsDir = path.join(root, extensionRoot, "skills");
-      let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(skillsDir, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      entries.sort((left, right) => left.name.localeCompare(right.name));
-      for (const entry of entries) {
-        if (!entry.isDirectory() || SKIP_DIRS.has(entry.name)) continue;
-        const skillPath = path.join(skillsDir, entry.name, "SKILL.md");
-        const text = readTextFile(skillPath);
-        if (text === undefined) continue;
-        const parsed = parseFrontmatter(text);
-        const name = parsed.attributes.name?.trim() || entry.name;
-        const id = name.replace(/[^A-Za-z0-9_-]/gu, "-");
-        if (id.length === 0 || seen.has(id)) continue;
-        const description =
-          parsed.attributes.description?.trim() ||
-          parsed.body
-            .split(/\r?\n/u)
-            .map((line) => line.replace(/^#+\s*/u, "").trim())
-            .find((line) => line.length > 0) ||
-          `Skill ${name}`;
-        seen.add(id);
-        skills.push({
-          id,
-          name,
-          description,
-          body: parsed.body,
-          path: skillPath,
-        });
+  const skillRoots = [...EXTENSION_ROOTS, ".codex"];
+  for (const root of [...roots, personalHome]) {
+    for (const extensionRoot of skillRoots) {
+      const baseDir = path.join(root, extensionRoot, "skills");
+      const directories = extensionRoot === ".codex"
+        ? [baseDir, path.join(baseDir, ".system")]
+        : [baseDir];
+      for (const skillsDir of directories) {
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(skillsDir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        entries.sort((left, right) => left.name.localeCompare(right.name));
+        for (const entry of entries) {
+          if (!entry.isDirectory() || SKIP_DIRS.has(entry.name)) continue;
+          const skillPath = path.join(skillsDir, entry.name, "SKILL.md");
+          const text = readTextFile(skillPath);
+          if (text === undefined) continue;
+          const parsed = parseFrontmatter(text);
+          const name = parsed.attributes.name?.trim() || entry.name;
+          const id = name.replace(/[^A-Za-z0-9_-]/gu, "-");
+          const normalizedId = id.toLowerCase();
+          if (id.length === 0 || seen.has(normalizedId)) continue;
+          const description =
+            parsed.attributes.description?.trim() ||
+            parsed.body
+              .split(/\r?\n/u)
+              .map((line) => line.replace(/^#+\s*/u, "").trim())
+              .find((line) => line.length > 0) ||
+            `Skill ${name}`;
+          seen.add(normalizedId);
+          skills.push({
+            id,
+            name,
+            description,
+            body: parsed.body,
+            path: skillPath,
+            disableModelInvocation: /^(?:true|"true"|'true')(?:\s+#.*)?$/iu.test(
+              parsed.attributes["disable-model-invocation"] ?? "",
+            ),
+          });
+        }
       }
     }
   }
   return skills;
 }
 
-export function loadSkill(roots: readonly string[], id: string): SkillInfo | undefined {
+export function loadSkill(
+  roots: readonly string[],
+  id: string,
+  personalHome?: string,
+): SkillInfo | undefined {
   const normalized = id.trim();
-  return discoverSkills(roots).find(
+  return discoverSkills(roots, personalHome).find(
     (skill) =>
       skill.id.toLowerCase() === normalized.toLowerCase() ||
       skill.name.toLowerCase() === normalized.toLowerCase(),
