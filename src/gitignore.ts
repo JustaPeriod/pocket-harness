@@ -25,7 +25,7 @@ function toPosix(value: string): string {
 }
 
 function escapeRegexCharacter(character: string): string {
-  return /[\\^$+?.()|{}]/u.test(character) ? `\\${character}` : character;
+  return /[\\^$.*+?()[\]{}|]/u.test(character) ? `\\${character}` : character;
 }
 
 function globToRegexFragment(pattern: string): string {
@@ -33,6 +33,11 @@ function globToRegexFragment(pattern: string): string {
   let index = 0;
   while (index < pattern.length) {
     const character = pattern[index]!;
+    if (character === "\\" && index + 1 < pattern.length) {
+      output += escapeRegexCharacter(pattern[index + 1]!);
+      index += 2;
+      continue;
+    }
     if (character === "*") {
       if (pattern[index + 1] === "*") {
         while (pattern[index + 1] === "*") index += 1;
@@ -110,7 +115,13 @@ function parseIgnoreFile(text: string, base: string): IgnoreRule[] {
   const rules: IgnoreRule[] = [];
   for (const rawLine of text.replace(/\r\n/gu, "\n").split("\n")) {
     if (rawLine.length === 0 || rawLine.startsWith("#")) continue;
-    let line = rawLine.replace(/(?<!\\)[ \t]+$/u, "");
+    let line = rawLine;
+    while (/[ \t]$/u.test(line)) {
+      let backslashes = 0;
+      for (let index = line.length - 2; index >= 0 && line[index] === "\\"; index--) backslashes++;
+      if (backslashes % 2 === 1) break;
+      line = line.slice(0, -1);
+    }
     if (line.length === 0) continue;
     let negated = false;
     if (line.startsWith("!")) {

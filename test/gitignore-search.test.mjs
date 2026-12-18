@@ -6,6 +6,7 @@ import * as path from "node:path";
 
 import { describeToolCall, executeTool } from "../dist/tools.js";
 import { Workspace } from "../dist/workspace.js";
+import { walkGitIgnoredFiles } from "../dist/gitignore.js";
 
 function tempDir(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `pocket-harness-${name}-`));
@@ -20,6 +21,32 @@ function writeFile(root, relative, content) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, content, "utf8");
 }
+
+test("escaped gitignore characters exclude literal names without excluding similar files", async () => {
+  const root = tempDir("gitignore-escaped");
+  try {
+    writeFile(root, ".gitignore", "foo\\ bar.txt\nliteral\\[x\\].txt\n\\!important.txt\n");
+    for (const file of ["foo bar.txt", "foo bbar.txt", "literal[x].txt", "literalx.txt", "!important.txt"]) {
+      writeFile(root, file, "needle\n");
+    }
+    const names = [];
+    for await (const entry of walkGitIgnoredFiles(root, { root })) names.push(entry.relativePath);
+    assert.ok(names.includes("foo bbar.txt"));
+    assert.ok(names.includes("literalx.txt"));
+    assert.ok(!names.includes("foo bar.txt"));
+    assert.ok(!names.includes("literal[x].txt"));
+    assert.ok(!names.includes("!important.txt"));
+    const search = await executeTool("search_files", { pattern: "needle" }, {
+      workspace: new Workspace(root),
+      config: { shellTimeoutMs: 5000, webSearchUrl: "" },
+      signal: new AbortController().signal,
+    });
+    assert.match(search.output, /foo bbar\.txt/);
+    assert.doesNotMatch(search.output, /foo bar\.txt/);
+  } finally {
+    removeDir(root);
+  }
+});
 
 test("search_files and glob honor root, nested, and git exclude ignore rules", async () => {
   const root = tempDir("gitignore-search");
