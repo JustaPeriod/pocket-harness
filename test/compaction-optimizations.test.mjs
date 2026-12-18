@@ -945,3 +945,287 @@ test("large completion and reasoning totals do not inflate context usage or trig
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test("manual /compact restores text-only live state on commit save failure", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-compact-save-fail-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-compact-save-fail-data-"));
+  const server = http.createServer(async (request, response) => {
+    if (request.url?.endsWith("/models")) {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ data: [{ id: "fake-model", context_length: 65536, supported_endpoints: ["/chat/completions"] }] }));
+      return;
+    }
+    await readRequestBody(request);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ index: 0, delta: { content: "Fresh summary." }, finish_reason: "stop" }] }));
+    response.end("data: [DONE]\n\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore({
+      baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "sk-test", model: "fake-model", apiStyle: "chat",
+      reasoningEffort: "off", autoCompact: false, precomputeCompaction: false,
+      requestRetries: 0, requestRetryDelayMs: 1, requestTimeoutMs: 5000, shellTimeoutMs: 5000,
+      maxSteps: 4, dataDir,
+    }, store);
+    const session = core.newSession(workspace);
+    const originalMessages = [
+      { role: "user", content: "First turn" },
+      { role: "assistant", content: "Answer" },
+    ];
+    session.messages = [...originalMessages];
+    session.archivedMessages = [{ role: "assistant", content: "Old archive" }];
+    session.historySummary = "Old summary.";
+    core.persistSession(session);
+    const originalPersist = core.persistSession.bind(core);
+    let persistCalls = 0;
+    core.persistSession = () => {
+      persistCalls += 1;
+      throw new Error("disk full during compact");
+    };
+    const events = [];
+    const host = {
+      emit(event) {
+        events.push(event);
+        session.transcript.push({ id: `evt_${session.transcript.length}`, role: "event", text: "", event });
+      },
+      requestPermission: async () => "allow",
+    };
+    await assert.rejects(
+      core.prompt(session, { text: "/compact" }, host, new AbortController().signal),
+      /Could not compact context: disk full during compact/,
+    );
+    assert.equal(persistCalls, 1);
+    assert.equal(events.some((event) => event.type === "compaction_completed"), false);
+    assert.equal(events.some((event) => event.type === "compaction_failed"), true);
+    assert.equal(session.historySummary, "Old summary.");
+    assert.deepEqual(session.messages, originalMessages);
+    assert.deepEqual(session.archivedMessages, [{ role: "assistant", content: "Old archive" }]);
+
+    core.persistSession = originalPersist;
+    core.persistSession(session);
+    const saved = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    assert.equal(saved.historySummary, "Old summary.");
+    assert.deepEqual(saved.messages, originalMessages);
+    assert.deepEqual(saved.archivedMessages, [{ role: "assistant", content: "Old archive" }]);
+    assert.equal(saved.transcript.some((entry) => entry.event?.type === "compaction_completed"), false);
+    assert.equal(saved.transcript.some((entry) => entry.event?.type === "compaction_failed"), true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("media /compact recovers or avoids orphan compaction_started when the second save fails", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-compact-evt-fail-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-compact-evt-fail-data-"));
+  const server = http.createServer(async (request, response) => {
+    if (request.url?.endsWith("/models")) {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ data: [{ id: "fake-model", context_length: 65536, supported_endpoints: ["/chat/completions"] }] }));
+      return;
+    }
+    await readRequestBody(request);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ index: 0, delta: { content: "Media summary." }, finish_reason: "stop" }] }));
+    response.end("data: [DONE]\n\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    for (const mode of ["transient", "persistent"]) {
+      const store = new SessionStore(dataDir, { snapshotFsync: false });
+      const core = new HarnessCore({
+        baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "sk-test", model: "fake-model", apiStyle: "chat",
+        reasoningEffort: "off", autoCompact: false, precomputeCompaction: false,
+        requestRetries: 0, requestRetryDelayMs: 1, requestTimeoutMs: 5000, shellTimeoutMs: 5000,
+        maxSteps: 4, dataDir,
+      }, store);
+      const session = core.newSession(workspace);
+      session.messages = [
+        { role: "user", content: [{ type: "audio", data: "AQID", mimeType: "audio/wav" }] },
+        { role: "assistant", content: "Heard it" },
+      ];
+      session.historySummary = "Old summary.";
+      core.persistSession(session);
+      const originalPersist = core.persistSession.bind(core);
+      let saveCount = 0;
+      core.persistSession = (...args) => {
+        saveCount += 1;
+        if (mode === "transient" && saveCount === 2) throw new Error("transient event save error");
+        if (mode === "persistent" && saveCount >= 2) throw new Error("persistent event save error");
+        return originalPersist(...args);
+      };
+      let injectedTitleSave = false;
+      const host = {
+        emit(event) {
+          session.transcript.push({ id: `evt_${session.transcript.length}`, role: "event", text: "", event });
+          if (mode === "persistent" && event.type === "compaction_started" && !injectedTitleSave) {
+            injectedTitleSave = true;
+            session.title = "Renamed mid-compact";
+            originalPersist(session);
+          }
+        },
+        requestPermission: async () => "allow",
+      };
+      if (mode === "transient") {
+        assert.equal(await core.prompt(session, { text: "/compact" }, host, new AbortController().signal), "end_turn");
+        const saved = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+        const started = saved.transcript.filter((e) => e.event?.type === "compaction_started");
+        const completed = saved.transcript.filter((e) => e.event?.type === "compaction_completed");
+        assert.equal(started.length, 1);
+        assert.equal(completed.length, 1);
+        assert.equal(completed[0].event.compactionId, started[0].event.compactionId);
+        assert.equal(saved.historySummary, "Media summary.");
+        assert.equal(saveCount, 3);
+      } else {
+        await assert.rejects(
+          core.prompt(session, { text: "/compact" }, host, new AbortController().signal),
+          /Could not compact context: persistent event save error/,
+        );
+        const saved = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+        assert.equal(saved.title, "Renamed mid-compact");
+        assert.equal(saved.historySummary, "Media summary.");
+        assert.equal(saved.transcript.some((e) => e.event?.type === "compaction_started"), false);
+        assert.equal(saved.transcript.some((e) => e.event?.type === "compaction_completed"), false);
+        assert.equal(saveCount, 3);
+      }
+      core.persistSession = originalPersist;
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("failed compaction rollback does not restore provider state after a model switch", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-compact-model-switch-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-compact-model-switch-data-"));
+  let onModelCall;
+  const server = http.createServer(async (request, response) => {
+    if (request.url?.endsWith("/models")) {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ data: [{ id: "model-a", context_length: 65536, supported_endpoints: ["/chat/completions"] }] }));
+      return;
+    }
+    await readRequestBody(request);
+    onModelCall?.();
+    response.writeHead(500, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ error: { message: "provider failed" } }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore({
+      baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "sk-test", model: "model-a", apiStyle: "chat",
+      reasoningEffort: "off", autoCompact: false, precomputeCompaction: false,
+      requestRetries: 0, requestRetryDelayMs: 1, requestTimeoutMs: 5000, shellTimeoutMs: 5000,
+      maxSteps: 4, dataDir,
+    }, store);
+    const session = core.newSession(workspace);
+    session.model = "model-a";
+    session.messages = [
+      { role: "user", content: "First turn" },
+      { role: "assistant", content: "Answer" },
+    ];
+    session.historySummary = "Old summary.";
+    session.providerResponseState = { responseId: "resp_old_model", nextInputIndex: 2 };
+    session.providerPromptTokens = 500;
+    session.providerPromptMessageCount = 2;
+    core.persistSession(session);
+    onModelCall = () => {
+      session.model = "model-b";
+      session.providerResponseState = undefined;
+      session.providerPromptTokens = undefined;
+      session.providerPromptMessageCount = undefined;
+    };
+    const host = { emit: () => {}, requestPermission: async () => "allow" };
+    await assert.rejects(
+      core.prompt(session, { text: "/compact" }, host, new AbortController().signal),
+      /Could not compact context: /,
+    );
+    assert.equal(session.model, "model-b");
+    assert.equal(session.providerResponseState, undefined);
+    assert.equal(session.providerPromptTokens, undefined);
+    assert.equal(session.providerPromptMessageCount, undefined);
+    assert.equal(session.historySummary, "Old summary.");
+    const saved = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    assert.equal(saved.model, "model-b");
+    assert.equal(saved.providerResponseId, undefined);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("text-only /compact streams deltas live while concurrent saves omit unfinished compaction events", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-compact-stream-save-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-compact-stream-save-data-"));
+  let releaseStream;
+  const streamGate = new Promise((resolve) => { releaseStream = resolve; });
+  const server = http.createServer(async (request, response) => {
+    if (request.url?.endsWith("/models")) {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ data: [{ id: "fake-model", context_length: 65536, supported_endpoints: ["/chat/completions"] }] }));
+      return;
+    }
+    await readRequestBody(request);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ index: 0, delta: { content: "Live chunk " } }] }));
+    await streamGate;
+    response.write(sse({ choices: [{ index: 0, delta: { content: "done." }, finish_reason: "stop" }] }));
+    response.end("data: [DONE]\n\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore({
+      baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "sk-test", model: "fake-model", apiStyle: "chat",
+      reasoningEffort: "off", autoCompact: false, precomputeCompaction: false,
+      requestRetries: 0, requestRetryDelayMs: 1, requestTimeoutMs: 5000, shellTimeoutMs: 5000,
+      maxSteps: 4, dataDir,
+    }, store);
+    const session = core.newSession(workspace);
+    session.messages = [
+      { role: "user", content: "First turn" },
+      { role: "assistant", content: "Answer" },
+    ];
+    core.persistSession(session);
+    const events = [];
+    let midStreamSaved;
+    const host = {
+      emit(event) {
+        events.push(event);
+        session.transcript.push({ id: `evt_${session.transcript.length}`, role: "event", text: "", event });
+        if (event.type === "compaction_summary_delta" && midStreamSaved === undefined) {
+          session.title = "Saved mid-stream";
+          core.persistSession(session);
+          midStreamSaved = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+          releaseStream();
+        }
+      },
+      requestPermission: async () => "allow",
+    };
+    assert.equal(await core.prompt(session, { text: "/compact" }, host, new AbortController().signal), "end_turn");
+    assert.ok(midStreamSaved !== undefined, "delta should arrive live while the stream is still open");
+    assert.equal(midStreamSaved.title, "Saved mid-stream");
+    assert.equal(midStreamSaved.transcript.some((entry) => entry.event?.type === "compaction_started"), false);
+    assert.equal(midStreamSaved.transcript.some((entry) => entry.event?.type === "compaction_summary_delta"), false);
+
+    assert.deepEqual(events.filter((event) => event.type === "compaction_summary_delta").map((event) => event.text), ["Live chunk ", "done."]);
+    assert.equal(events.filter((event) => event.type === "compaction_completed").length, 1);
+
+    const finalSaved = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    assert.equal(finalSaved.transcript.filter((entry) => entry.event?.type === "compaction_started").length, 1);
+    assert.equal(finalSaved.transcript.filter((entry) => entry.event?.type === "compaction_summary_delta").length, 2);
+    assert.equal(finalSaved.transcript.filter((entry) => entry.event?.type === "compaction_completed").length, 1);
+  } finally {
+    releaseStream();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});

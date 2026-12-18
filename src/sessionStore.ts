@@ -1371,12 +1371,14 @@ export class SessionStore {
     }
     const id = session.id;
     this.withLock(id, () => {
+      let attachmentsStaged = false;
       try {
         const snapshotPath = this.snapshotPath(id);
         const journalPath = this.journalPath(id);
         const snapshotExists = fs.existsSync(snapshotPath);
         if (!snapshotExists) {
           const generation = 1;
+          attachmentsStaged = true;
           const stored = this.prepareAttachments(id, session, true);
           const fingerprints = computeFingerprints(session);
           // An orphaned journal cannot be used without its original snapshot.
@@ -1412,6 +1414,7 @@ export class SessionStore {
         const nextFingerprints = computeFingerprints(session);
         if (entry.inlineAttachments) {
           const nextGeneration = entry.generation + 1;
+          attachmentsStaged = true;
           const stored = this.prepareAttachments(id, session, true);
           writeSnapshotAtomic(snapshotPath, stored, this.snapshotFsync, nextGeneration);
           try { fs.unlinkSync(journalPath); }
@@ -1429,11 +1432,21 @@ export class SessionStore {
           this.writeSummary(id, session, currentSignature);
           return;
         }
-        const stored = this.prepareAttachments(id, session, true);
-        const storedDiff = buildJournalRecord(entry.meta, entry.fingerprints, stored, nextFingerprints)!;
+        const arraysChanged = diff.arrays !== undefined && Object.keys(diff.arrays).length > 0;
+        let stored: StoredSession | undefined;
+        if (arraysChanged) {
+          attachmentsStaged = true;
+          stored = this.prepareAttachments(id, session, true);
+        }
+        const storedDiff = stored === undefined
+          ? diff
+          : buildJournalRecord(entry.meta, entry.fingerprints, stored, nextFingerprints)!;
         const record: JournalRecord = { v: 1, g: entry.generation, ...storedDiff };
-        const compactForAttachments = this.attachmentInventory(id).size > 0 &&
-          (diff.arrays?.transcript?.replace !== undefined || diff.arrays?.transcript?.dropFront !== undefined);
+        const compactForAttachments = arraysChanged && this.attachmentInventory(id).size > 0 &&
+          ARRAY_FIELDS.some((field) => {
+            const patch = diff.arrays?.[field];
+            return patch?.replace !== undefined || patch?.dropFront !== undefined;
+          });
         const appendFailure = appendJournalRecord(journalPath, `${JSON.stringify(record)}\n`);
         if (appendFailure !== undefined) {
           if (appendFailure.restored) {
@@ -1458,6 +1471,10 @@ export class SessionStore {
         if (shouldCompact) {
           const nextGeneration = entry.generation + 1;
           try {
+            if (stored === undefined) {
+              attachmentsStaged = true;
+              stored = this.prepareAttachments(id, session, true);
+            }
             writeSnapshotAtomic(snapshotPath, stored, this.snapshotFsync, nextGeneration);
             generation = nextGeneration;
             committedRecords = 0;
@@ -1471,7 +1488,9 @@ export class SessionStore {
         this.rememberCommittedSave(id, session, nextFingerprints, committedRecords, generation);
       } finally {
         // A failed save may have staged blobs that were never referenced.
-        try { this.pruneAttachments(id); } catch { /* Keep data if cleanup cannot safely complete. */ }
+        if (attachmentsStaged) {
+          try { this.pruneAttachments(id); } catch { /* Keep data if cleanup cannot safely complete. */ }
+        }
       }
     });
   }

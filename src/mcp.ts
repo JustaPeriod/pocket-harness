@@ -941,11 +941,14 @@ class McpAcpConnection extends McpConnectionBase {
     if (this.exited) throw new Error(`MCP server "${this.name}" is closed.`);
     const signals = [this.closeController.signal];
     if (options.signal !== undefined) signals.push(options.signal);
-    if (options.timeoutMs !== undefined) signals.push(AbortSignal.timeout(options.timeoutMs));
-    const signal = AbortSignal.any(signals);
-    if (signal.aborted) throw abortError();
+    const baseSignal = AbortSignal.any(signals);
+    const roundSignal = (): AbortSignal =>
+      options.timeoutMs === undefined
+        ? baseSignal
+        : AbortSignal.any([baseSignal, AbortSignal.timeout(options.timeoutMs)]);
+    if (baseSignal.aborted) throw abortError();
     if (this.legacyConnectionId !== undefined) {
-      return await this.transport.request("mcp/message", { connectionId: this.legacyConnectionId, method, params }, signal);
+      return await this.transport.request("mcp/message", { connectionId: this.legacyConnectionId, method, params }, roundSignal());
     }
     const originalParams = isRecord(params) ? params : {};
     let continuation: Record<string, unknown> = {};
@@ -965,7 +968,7 @@ class McpAcpConnection extends McpConnectionBase {
             "io.modelcontextprotocol/clientInfo": { name: APP_NAME, version: VERSION },
           },
         },
-      }, signal);
+      }, roundSignal());
       if (!isRecord(response) || (!Object.hasOwn(response, "result") && !Object.hasOwn(response, "error"))) {
         throw new Error(`MCP server "${this.name}" returned an invalid ACP outcome.`);
       }
@@ -987,7 +990,7 @@ class McpAcpConnection extends McpConnectionBase {
         if (input.method === "roots/list") {
           inputResponses[id] = { roots: this.roots };
         } else if (input.method === "sampling/createMessage" && this.samplingHandler !== undefined) {
-          inputResponses[id] = await this.samplingHandler(inputParams, signal);
+          inputResponses[id] = await this.samplingHandler(inputParams, baseSignal);
         } else if (input.method === "elicitation/create") {
           const active = this.activeElicitors.find((entry) => !entry.signal.aborted);
           inputResponses[id] = active === undefined ? { action: "decline" } : await active.handler({
@@ -996,7 +999,7 @@ class McpAcpConnection extends McpConnectionBase {
             ...(inputParams.requestedSchema === undefined ? {} : { requestedSchema: inputParams.requestedSchema }),
             ...(typeof inputParams.url === "string" ? { url: inputParams.url } : {}),
             ...(typeof inputParams.elicitationId === "string" ? { elicitationId: inputParams.elicitationId } : {}),
-          }, signal);
+          }, baseSignal);
         } else {
           throw new Error(`Unsupported MCP input request: ${input.method}`);
         }

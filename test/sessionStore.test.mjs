@@ -790,3 +790,42 @@ test("getSummary reads metadata without hydrating attachments and reports missin
     removeDir(dataDir);
   }
 });
+
+test("metadata-only saves skip attachment staging and message replacement compacts attachments", () => {
+  const dataDir = tempDir("store-meta-skip-attach");
+  const originalReaddir = fsBuiltin.readdirSync;
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false, journalMaxRecords: 100 });
+    const id = "ph_meta_skip";
+    const attachmentDir = path.join(dataDir, "sessions", `${id}.attachments`);
+    const journalPath = path.join(dataDir, "sessions", `${id}.jsonl`);
+    const audio = { type: "audio", mimeType: "audio/wav", data: Buffer.from("media-payload").toString("base64") };
+    const initial = makeSession(id, {
+      title: "Original",
+      messages: [{ role: "user", content: [audio] }],
+      transcript: [{ id: "m1", role: "user", text: "hi" }],
+    });
+    store.save(initial);
+    assert.equal(fs.readdirSync(attachmentDir).length, 1);
+
+    let attachmentDirReads = 0;
+    fsBuiltin.readdirSync = (target, ...args) => {
+      if (path.resolve(String(target)) === path.resolve(attachmentDir)) attachmentDirReads += 1;
+      return originalReaddir(target, ...args);
+    };
+    syncBuiltinESMExports();
+    store.save({ ...initial, title: "Renamed" });
+    fsBuiltin.readdirSync = originalReaddir;
+    syncBuiltinESMExports();
+    assert.equal(attachmentDirReads, 0, "title-only save should not scan attachment storage");
+
+    // Replacing messages to drop the attachment should trigger early snapshot compaction and prune the blob.
+    store.save({ ...initial, title: "Renamed", messages: [{ role: "user", content: "compacted" }] });
+    assert.equal(fs.existsSync(journalPath), false);
+    assert.equal(fs.readdirSync(attachmentDir).length, 0);
+  } finally {
+    fsBuiltin.readdirSync = originalReaddir;
+    syncBuiltinESMExports();
+    removeDir(dataDir);
+  }
+});

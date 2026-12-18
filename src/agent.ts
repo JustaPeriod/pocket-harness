@@ -194,7 +194,7 @@ export interface AgentSession {
   deleted?: boolean;
 }
 
-function beginMediaCompactionTransaction(session: AgentSession, host: AgentHost, options: { publishStarts?: boolean } = {}): {
+function beginMediaCompactionTransaction(session: AgentSession, host: AgentHost, options: { publishStarts?: boolean; publishDeltas?: boolean; always?: boolean } = {}): {
   host: AgentHost;
   rollback(error: unknown): Promise<void>;
   publish(): Promise<void>;
@@ -202,8 +202,9 @@ function beginMediaCompactionTransaction(session: AgentSession, host: AgentHost,
   const hasMedia = session.messages.some((message) =>
     Array.isArray(message.content) && message.content.some((part) => part.type === "audio" || part.type === "file"),
   );
-  if (!hasMedia) return undefined;
+  if (!options.always && !hasMedia) return undefined;
   const original = {
+    model: session.model,
     messages: [...session.messages],
     archivedMessages: [...session.archivedMessages],
     historySummary: session.historySummary,
@@ -221,6 +222,8 @@ function beginMediaCompactionTransaction(session: AgentSession, host: AgentHost,
         if (event.type === "compaction_started" && options.publishStarts === true) {
           deliveredStarts.add(event.compactionId);
           await host.emit(event);
+        } else if (event.type === "compaction_summary_delta" && options.publishDeltas === true && !hasMedia) {
+          await host.emit(event);
         }
       } else {
         await host.emit(event);
@@ -235,10 +238,12 @@ function beginMediaCompactionTransaction(session: AgentSession, host: AgentHost,
       session.messages = original.messages;
       session.archivedMessages = original.archivedMessages;
       session.historySummary = original.historySummary;
-      session.providerPromptTokens = original.providerPromptTokens;
-      session.providerPromptMessageCount = original.providerPromptMessageCount;
-      session.providerResponseState = original.providerResponseState;
-      session.compactionOutputCap = original.compactionOutputCap;
+      if (session.model === original.model) {
+        session.providerPromptTokens = original.providerPromptTokens;
+        session.providerPromptMessageCount = original.providerPromptMessageCount;
+        session.providerResponseState = original.providerResponseState;
+        session.compactionOutputCap = original.compactionOutputCap;
+      }
       const failed = events.findLast((event) => event.type === "compaction_failed");
       const started = failed?.type === "compaction_failed"
         ? events.find((event) => event.type === "compaction_started" && event.compactionId === failed.compactionId)
@@ -255,7 +260,9 @@ function beginMediaCompactionTransaction(session: AgentSession, host: AgentHost,
     },
     async publish() {
       for (const event of events) {
-        if (event.type !== "compaction_started" || !deliveredStarts.has(event.compactionId)) await host.emit(event);
+        if (event.type === "compaction_started" && deliveredStarts.has(event.compactionId)) continue;
+        if (event.type === "compaction_summary_delta" && options.publishDeltas === true && !hasMedia) continue;
+        await host.emit(event);
       }
     },
   };
@@ -327,6 +334,24 @@ function transcriptEntry(
   };
 }
 
+function persistableTranscript(transcript: readonly TranscriptEntry[]): TranscriptEntry[] {
+  if (!transcript.some((entry) => entry.event?.type === "compaction_started" || entry.event?.type === "compaction_summary_delta")) {
+    return transcript as TranscriptEntry[];
+  }
+  const terminalIds = new Set<string>();
+  for (const entry of transcript) {
+    const event = entry.event;
+    if (event?.type === "compaction_completed" || event?.type === "compaction_failed") {
+      terminalIds.add(event.compactionId);
+    }
+  }
+  const filtered = transcript.filter((entry) =>
+    (entry.event?.type !== "compaction_started" && entry.event?.type !== "compaction_summary_delta") ||
+    terminalIds.has(entry.event.compactionId),
+  );
+  return filtered.length === transcript.length ? (transcript as TranscriptEntry[]) : filtered;
+}
+
 function toStoredSession(session: AgentSession): StoredSession {
   return {
     id: session.id,
@@ -371,7 +396,7 @@ function toStoredSession(session: AgentSession): StoredSession {
     ...(session.archivedMessages.length === 0
       ? {}
       : { archivedMessages: session.archivedMessages }),
-    transcript: session.transcript,
+    transcript: persistableTranscript(session.transcript),
   };
 }
 
@@ -1670,8 +1695,9 @@ export class HarnessCore {
       this.persistSession(session, host);
       return "end_turn";
     }
-    const transaction = beginMediaCompactionTransaction(session, host, { publishStarts: true });
+    const transaction = beginMediaCompactionTransaction(session, host, { publishStarts: true, publishDeltas: true, always: true })!;
     let committed = false;
+    let commitPersistFailed = false;
     try {
       const split = splitCompletedHistory(session.messages, policy.keepRecentTokens);
       const toSummarize = split.older.length > 0 ? split.older : [...session.messages];
@@ -1679,7 +1705,7 @@ export class HarnessCore {
       const summary = await this.runCompaction(
         session,
         toSummarize,
-        transaction?.host ?? host,
+        transaction.host,
         signal,
         requestConfig,
         instructions,
@@ -1689,12 +1715,22 @@ export class HarnessCore {
       this.archiveMessages(session, toSummarize);
       session.messages = kept;
       this.clearProviderMeasurement(session);
-      this.persistSession(session, host);
+      try {
+        this.persistSession(session, host);
+      } catch (error) {
+        commitPersistFailed = true;
+        throw error;
+      }
       committed = true;
-      await transaction?.publish();
+      await transaction.publish();
       // The ACP host records published events in the transcript. Save those
       // after the state commit so a reload can replay the completed compaction.
-      if (transaction !== undefined) this.persistSession(session, host);
+      try {
+        this.persistSession(session, host);
+      } catch (error) {
+        host.debug?.(`Retrying compaction event save after failure: ${errorMessage(error)}`);
+        this.persistSession(session, host);
+      }
       await this.emitUsage(
         host,
         session,
@@ -1702,8 +1738,8 @@ export class HarnessCore {
       );
       return signal.aborted ? "cancelled" : "end_turn";
     } catch (error) {
-      if (!committed) await transaction?.rollback(signal.aborted ? abortError() : error);
-      this.persistSession(session, host);
+      if (!committed) await transaction.rollback(signal.aborted ? abortError() : error);
+      if (!commitPersistFailed && !committed) this.persistSession(session, host);
       if (signal.aborted || isAbortError(error)) return "cancelled";
       throw new HarnessError(`Could not compact context: ${errorMessage(error)}`);
     }

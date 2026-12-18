@@ -166,3 +166,45 @@ test("cancelling an MCP tool call aborts its ACP request", async () => {
     await assert.rejects(pending, (error) => error.name === "AbortError");
   } finally { manager.closeAll(); }
 });
+
+test("interactive MCP-over-ACP resource reads use per-round timeout signals", async () => {
+  const manager = new McpManager();
+  const roundSignals = [];
+  let elicitSignal;
+  const bindings = await manager.connectSession("session", [spec], process.cwd(), {
+    elicitation: true,
+    acpTransport: {
+      async request(_method, params, signal) {
+        if (params.method === "server/discover") return { result: { supportedVersions: ["2026-07-28"], capabilities: { resources: {} } } };
+        if (params.method === "resources/read") {
+          roundSignals.push(signal);
+          if (!params.params.inputResponses) {
+            return { result: { resultType: "input_required", requestState: "s1", inputRequests: {
+              confirm: { method: "elicitation/create", params: { message: "Allow?", mode: "form", requestedSchema: { type: "object", properties: {} } } },
+            } } };
+          }
+          return { result: { resultType: "complete", contents: [{ uri: "test://r", text: "ok" }] } };
+        }
+        throw new Error(`Unexpected method: ${params.method}`);
+      },
+      async notify() {},
+    },
+  });
+  try {
+    const resource = bindings.find((entry) => entry.modelName === "mcp_read_resource");
+    const result = await resource.call(
+      { uri: "test://r" },
+      new AbortController().signal,
+      async (_req, signal) => {
+        elicitSignal = signal;
+        return { action: "accept" };
+      },
+      { sessionId: "session", toolCallId: "rc1" },
+    );
+    assert.match(result.text, /ok/);
+    assert.equal(roundSignals.length, 2);
+    assert.notEqual(roundSignals[0], roundSignals[1]);
+    assert.notEqual(elicitSignal, roundSignals[0]);
+    assert.notEqual(elicitSignal, roundSignals[1]);
+  } finally { manager.closeAll(); }
+});
