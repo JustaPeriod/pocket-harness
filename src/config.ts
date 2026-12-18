@@ -472,7 +472,7 @@ function pickRawString(
   issues: string[],
 ): string | undefined {
   const envRaw = process.env[envName(key)];
-  if (envRaw !== undefined && envRaw.length > 0) return envRaw;
+  if (envRaw !== undefined) return envRaw;
   const value = raw[key];
   if (value === undefined) return undefined;
   if (typeof value !== "string") {
@@ -490,17 +490,15 @@ export function loadConfig(): LoadedConfig {
   loadDotEnv(path.join(PROJECT_ROOT, ".env"), sources);
   loadDotEnv(path.join(USER_HOME_DIR, ".env"), sources);
 
-  const dataDirInput =
-    envValue("POCKET_HARNESS_DATA_DIR") ??
-    path.join(os.homedir(), APP_NAME);
-  const dataDir = path.isAbsolute(dataDirInput)
-    ? dataDirInput
-    : path.resolve(os.homedir(), dataDirInput);
-
   const raw: Record<string, unknown> = {
     ...readJsonObject(path.join(USER_HOME_DIR, "config.json"), sources, issues),
     ...readJsonObject(path.join(PROJECT_ROOT, "config.json"), sources, issues),
   };
+
+  const dataDirInput = pickString("dataDir", raw, issues) ?? path.join(os.homedir(), APP_NAME);
+  const dataDir = path.isAbsolute(dataDirInput)
+    ? dataDirInput
+    : path.resolve(os.homedir(), dataDirInput);
 
   const reasoningRaw = pickString("reasoningEffort", raw, issues);
   const reasoningEffort = parseReasoningEffort(reasoningRaw);
