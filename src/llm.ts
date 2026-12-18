@@ -220,13 +220,6 @@ function normalizeTextContent(content: unknown): string {
   return "";
 }
 
-function appendToolName(existing: string, fragment: string): string {
-  if (fragment.length === 0) return existing;
-  if (existing.length === 0) return fragment;
-  if (existing === fragment || existing.endsWith(fragment)) return existing;
-  return existing + fragment;
-}
-
 function readNumber(record: Record<string, unknown>, ...keys: string[]): number | undefined {
   for (const key of keys) {
     const value = record[key];
@@ -324,7 +317,7 @@ async function applyToolCallDeltas(
     if (fn !== null && typeof fn === "object") {
       const fnRecord = fn as Record<string, unknown>;
       if (typeof fnRecord.name === "string") {
-        entry.name = appendToolName(entry.name, fnRecord.name);
+        entry.name += fnRecord.name;
       }
       if (typeof fnRecord.arguments === "string") {
         entry.arguments += fnRecord.arguments;
@@ -553,30 +546,39 @@ export function providerUrl(config: HarnessConfig, pathOrUrl: string): string {
   return url;
 }
 
+function setHeader(headers: Record<string, string>, name: string, value: string): void {
+  const normalized = name.toLowerCase();
+  for (const existing of Object.keys(headers)) {
+    if (existing.toLowerCase() === normalized) delete headers[existing];
+  }
+  headers[name] = value;
+}
+
 export function providerRequestHeaders(
   config: HarnessConfig,
   accept: string,
   contentType?: string,
 ): Record<string, string> {
-  const headers: Record<string, string> = { Accept: accept };
-  if (contentType !== undefined) headers["Content-Type"] = contentType;
+  const headers: Record<string, string> = {};
+  setHeader(headers, "Accept", accept);
+  if (contentType !== undefined) setHeader(headers, "Content-Type", contentType);
   const apiKeyHeader = config.apiKeyHeader?.trim() || "Authorization";
   const apiKeyPrefix =
     config.apiKeyPrefix ??
     (apiKeyHeader.toLowerCase() === "authorization" ? "Bearer " : "");
   if (config.apiKey.length > 0) {
-    headers[apiKeyHeader] = `${apiKeyPrefix}${config.apiKey}`;
+    setHeader(headers, apiKeyHeader, `${apiKeyPrefix}${config.apiKey}`);
   }
   const sessionId = config.sessionId;
   if (sessionId !== undefined && sessionId.length > 0) {
     for (const headerName of config.sessionIdHeaders ?? DEFAULT_SESSION_ID_HEADERS) {
-      if (headerName.trim().length > 0) headers[headerName] = sessionId;
+      if (headerName.trim().length > 0) setHeader(headers, headerName, sessionId);
     }
   }
   const context = { sessionId: config.sessionId, model: config.model };
   for (const [name, value] of Object.entries(config.extraHeaders ?? {})) {
     if (name.trim().length === 0) continue;
-    headers[name] = String(templateValue(value, context));
+    setHeader(headers, name, String(templateValue(value, context)));
   }
   return headers;
 }
@@ -618,7 +620,22 @@ async function openModelResponse(
   }
 
   if (!response.ok) {
-    const text = (await response.text()).slice(0, 4000);
+    let text: string;
+    try {
+      text = (await response.text()).slice(0, 4000);
+    } catch (error) {
+      if (signal.aborted) throw abortError();
+      if (timeoutSignal.aborted) {
+        throw new LlmError(`Model request timed out after ${config.requestTimeoutMs} ms.`, {
+          retryable: true,
+        });
+      }
+      if (isAbortError(error)) throw abortError();
+      throw new LlmError(
+        `Model request failed while reading HTTP ${response.status} response: ${errorMessage(error)}`,
+        { status: response.status, retryable: true },
+      );
+    }
     let code: string | undefined;
     try {
       const parsed: unknown = JSON.parse(text);
@@ -651,13 +668,14 @@ async function readSse(
   timeoutSignal: AbortSignal,
   config: HarnessConfig,
   onData: (data: string) => Promise<boolean | void>,
-): Promise<void> {
+): Promise<boolean> {
   if (response.body === null) throw new LlmError("Model response had an empty body.");
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   let eventData: string[] = [];
   let done = false;
+  let doneMarker = false;
 
   const flush = async (): Promise<void> => {
     if (eventData.length === 0) return;
@@ -666,6 +684,7 @@ async function readSse(
     if (data.trim().length === 0) return;
     if (data.trim() === "[DONE]") {
       done = true;
+      doneMarker = true;
       return;
     }
     const stop = await onData(data);
@@ -711,6 +730,7 @@ async function readSse(
         // The stream may already be closed.
       }
     }
+    return doneMarker;
   } catch (error) {
     if (signal.aborted) throw abortError();
     if (timeoutSignal.aborted) {
@@ -749,16 +769,23 @@ function buildChatBody(
 ): Record<string, unknown> {
   const body: Record<string, unknown> = {
     model: config.model,
-    messages: messages.map((message) => ({
-      ...message,
-      ...(Array.isArray(message.content)
-        ? { content: chatContentForModel(message.content) }
-        : {}),
-    })),
-    tools,
-    tool_choice: "auto",
+    messages: messages.map((message) => {
+      const entry: Record<string, unknown> = {
+        role: message.role,
+        content: Array.isArray(message.content)
+          ? chatContentForModel(message.content)
+          : message.content,
+      };
+      if (message.tool_calls !== undefined) entry.tool_calls = message.tool_calls;
+      if (message.tool_call_id !== undefined) entry.tool_call_id = message.tool_call_id;
+      return entry;
+    }),
     stream: true,
   };
+  if (tools.length > 0) {
+    body.tools = tools;
+    body.tool_choice = "auto";
+  }
   if (config.reasoningEffort !== undefined && config.reasoningEffort !== "off") {
     body.reasoning_effort = config.reasoningEffort;
   }
@@ -807,7 +834,7 @@ async function runChatOnce(
       throw error;
     }
   }
-  await readSse(response, signal, timeoutSignal, config, async (data) => {
+  const doneMarker = await readSse(response, signal, timeoutSignal, config, async (data) => {
     let payload: unknown;
     try {
       payload = JSON.parse(data);
@@ -816,6 +843,11 @@ async function runChatOnce(
     }
     await processChatStreamPayload(payload, accumulator, onDelta);
   });
+  if (accumulator.finishReason === null && !doneMarker) {
+    throw new LlmError("Model stream ended before a completion marker was received.", {
+      retryable: true,
+    });
+  }
   return finalizeResult(accumulator);
 }
 
@@ -1138,7 +1170,11 @@ async function processResponsesStreamEvent(
   }
   if (type === "response.completed") {
     if (isRecord(payload.response)) {
+      const streamedText = accumulator.content;
       await applyCompletedResponsesOutput(payload.response, accumulator, onDelta);
+      if (accumulator.content.startsWith(streamedText) && accumulator.content.length > streamedText.length) {
+        await onDelta({ type: "text", text: accumulator.content.slice(streamedText.length) });
+      }
     } else {
       accumulator.finishReason = accumulator.finishReason ?? "stop";
     }
@@ -1146,7 +1182,11 @@ async function processResponsesStreamEvent(
   }
   if (type === "response.incomplete") {
     if (isRecord(payload.response)) {
+      const streamedText = accumulator.content;
       await applyCompletedResponsesOutput(payload.response, accumulator, onDelta);
+      if (accumulator.content.startsWith(streamedText) && accumulator.content.length > streamedText.length) {
+        await onDelta({ type: "text", text: accumulator.content.slice(streamedText.length) });
+      }
     }
     accumulator.finishReason = "length";
     return;
@@ -1213,7 +1253,7 @@ async function runResponsesOnce(
       throw error;
     }
   }
-  await readSse(response, signal, timeoutSignal, config, async (data) => {
+  const doneMarker = await readSse(response, signal, timeoutSignal, config, async (data) => {
     let payload: unknown;
     try {
       payload = JSON.parse(data);
@@ -1228,6 +1268,11 @@ async function runResponsesOnce(
       onDelta,
     );
   });
+  if (accumulator.finishReason === null && !doneMarker) {
+    throw new LlmError("Model stream ended before a completion marker was received.", {
+      retryable: true,
+    });
+  }
   return finalizeResult(accumulator);
 }
 

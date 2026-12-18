@@ -32,7 +32,7 @@ async function startOverflowModel() {
   let overflowed = false;
   const server = http.createServer(async (request, response) => {
     const body = await readRequestBody(request);
-    if (Array.isArray(body.tools) && body.tools.length === 0) {
+    if (body.tools === undefined) {
       summarizerCalls.push(body);
       response.writeHead(200, { "Content-Type": "text/event-stream" });
       response.write(sse({ choices: [{ index: 0, delta: { content: "OVERFLOW SUMMARY" } }] }));

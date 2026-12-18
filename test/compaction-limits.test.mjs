@@ -132,7 +132,7 @@ test("compaction clamps by the catalog output limit and retries with smaller bud
   const state = { failAbove: null, requests: [] };
   const server = http.createServer(async (request, response) => {
     const body = await readRequestBody(request);
-    assert.equal(body.tools.length, 0);
+    assert.equal(body.tools, undefined);
     state.requests.push(body.max_tokens);
     if (state.failAbove !== null && body.max_tokens > state.failAbove) {
       response.writeHead(400, { "Content-Type": "application/json" });

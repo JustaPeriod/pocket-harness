@@ -805,3 +805,39 @@ test("agent usage events and debug output include cache hit fields", async () =>
     removeDir(dataDir);
   }
 });
+
+test("extraHeaders override auth headers case-insensitively and chat omits Responses-only fields", async () => {
+  const server = await startRecordingServer(async (_record, response) => {
+    sendChatOk(response, "ok");
+  });
+  try {
+    const config = makeConfig(server.baseUrl, ".", {
+      apiKey: "sk-test",
+      apiStyle: "chat",
+      extraHeaders: { authorization: "Token custom" },
+    });
+    const result = await streamChatCompletion(
+      config,
+      [
+        {
+          role: "assistant",
+          content: "prior",
+          reasoning_items: [{ type: "reasoning", id: "rs_1", encrypted_content: "secret" }],
+        },
+        { role: "user", content: "hi" },
+      ],
+      [],
+      new AbortController().signal,
+      () => {},
+    );
+    assert.equal(result.content, "ok");
+    const request = server.requests.find((entry) => entry.url.includes("/chat/completions"));
+    assert.equal(request.headers.authorization, "Token custom");
+    assert.equal(
+      request.body.messages.some((message) => Object.hasOwn(message, "reasoning_items")),
+      false,
+    );
+  } finally {
+    await server.close();
+  }
+});

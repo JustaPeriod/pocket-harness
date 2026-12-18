@@ -281,7 +281,7 @@ async function startCompactionAwareModel() {
       return;
     }
     const body = await readRequestBody(request);
-    if (Array.isArray(body.tools) && body.tools.length === 0) {
+    if (body.tools === undefined) {
       summarizerCalls.push(body);
       if (state.failIfModel.has(body.model)) {
         response.writeHead(404, { "Content-Type": "application/json" });

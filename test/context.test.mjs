@@ -33,7 +33,7 @@ async function startFakeModel() {
     const body = await readRequestBody(request);
     calls.push(body);
     response.writeHead(200, { "Content-Type": "text/event-stream" });
-    if (Array.isArray(body.tools) && body.tools.length === 0) {
+    if (body.tools === undefined) {
       const lastMessage = body.messages.at(-1);
       const input = typeof lastMessage?.content === "string" ? lastMessage.content : "";
       const summary = input.includes("preserve tests")
@@ -192,7 +192,7 @@ test("core tracks usage and compacts old turns automatically and on /compact", a
     assert.equal(reloaded.messages.length, 0);
     assert.equal(reloaded.archivedMessages.length, 4);
     const summarizerCall = model.calls.at(-1);
-    assert.equal(summarizerCall.tools.length, 0);
+    assert.equal(summarizerCall.tools, undefined);
     assert.match(
       summarizerCall.messages.at(-1).content,
       /Additional details the user wants preserved:\npreserve tests/,
@@ -204,7 +204,7 @@ test("core tracks usage and compacts old turns automatically and on /compact", a
     assert.equal(
       model.calls.some(
         (call) =>
-          call.tools.length > 0 &&
+          Array.isArray(call.tools) && call.tools.length > 0 &&
           lastUserText(call) === "/compact preserve tests",
       ),
       false,

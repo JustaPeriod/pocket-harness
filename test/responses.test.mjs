@@ -72,6 +72,29 @@ function finish(response) {
   response.end("data: [DONE]\n\n");
 }
 
+test("responses completion emits final-only or missing text without duplicating deltas", async () => {
+  let count = 0;
+  await withServer(
+    async (request, response) => {
+      await readRequestBody(request);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (count === 1) response.write(sse({ type: "response.output_text.delta", delta: "Final " }));
+      if (count === 2) response.write(sse({ type: "response.output_text.delta", delta: "Final answer" }));
+      const type = count === 1 ? "response.incomplete" : "response.completed";
+      count++;
+      response.end(sse({ type, response: { status: type === "response.incomplete" ? "incomplete" : "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Final answer" }] }] } }));
+    },
+    async (baseUrl) => {
+      for (let index = 0; index < 3; index++) {
+        const deltas = [];
+        const result = await streamChatCompletion(makeConfig(`${baseUrl}/v1`, { apiStyle: "responses" }), [{ role: "user", content: "hi" }], [], new AbortController().signal, (delta) => deltas.push(delta));
+        assert.equal(result.content, "Final answer");
+        assert.equal(deltas.map((delta) => delta.text).join(""), "Final answer");
+      }
+    },
+  );
+});
+
 test("chat requests map prompt image parts to image_url and retry transient failures", async () => {
   const requests = [];
   let failures = 1;

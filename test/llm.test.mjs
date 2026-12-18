@@ -170,6 +170,51 @@ test("streams text, reasoning, and fragmented tool calls over SSE", async () => 
   );
 });
 
+test("chat streams append repeated and overlapping tool-name fragments", async () => {
+  await withServer(
+    async (request, response) => {
+      await readRequestBody(request);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      for (const [index, name] of [[0, "shel"], [1, "t"], [0, "l"], [1, "t"]]) {
+        response.write(sseChunk({ choices: [{ delta: { tool_calls: [{ index, id: `call_${index}`, function: { name } }] } }] }));
+      }
+      response.write(sseChunk({ choices: [{ delta: {}, finish_reason: "tool_calls" }] }));
+      response.end("data: [DONE]\n\n");
+    },
+    async (baseUrl) => {
+      const result = await streamChatCompletion(makeConfig(`${baseUrl}/v1`), [{ role: "user", content: "hi" }], [], new AbortController().signal, () => {});
+      assert.deepEqual(result.toolCalls.map((call) => call.name), ["shell", "tt"]);
+    },
+  );
+});
+
+test("chat requests omit tool fields when no tools are available", async () => {
+  const bodies = [];
+  await withServer(
+    async (request, response) => {
+      const body = await readRequestBody(request);
+      bodies.push(body);
+      if (Array.isArray(body.tools) && body.tools.length === 0) {
+        response.writeHead(400, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ error: { message: "empty tools rejected" } }));
+        return;
+      }
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }));
+    },
+    async (baseUrl) => {
+      const config = makeConfig(`${baseUrl}/v1`);
+      const messages = [{ role: "user", content: "hi" }];
+      await streamChatCompletion(config, messages, [], new AbortController().signal, () => {});
+      await streamChatCompletion(config, messages, [TOOL_DEFINITIONS[0]], new AbortController().signal, () => {});
+      assert.equal(Object.hasOwn(bodies[0], "tools"), false);
+      assert.equal(Object.hasOwn(bodies[0], "tool_choice"), false);
+      assert.equal(bodies[1].tools.length, 1);
+      assert.equal(bodies[1].tool_choice, "auto");
+    },
+  );
+});
+
 test("handles plain JSON responses when the server ignores streaming", async () => {
   await withServer(
     async (request, response) => {
