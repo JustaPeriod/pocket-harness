@@ -509,7 +509,7 @@ function finalizeResult(accumulator: StreamAccumulator): LlmResult {
   const ordered = [...accumulator.calls.entries()].sort(([left], [right]) => left - right);
   const toolCalls = ordered.map(([index, call]) => {
     const name = call.name.trim();
-    if (name.length === 0) {
+    if (name.length === 0 && accumulator.finishReason !== "length" && accumulator.finishReason !== "content_filter") {
       throw new LlmError("Model requested a tool call without a tool name.");
     }
     return {

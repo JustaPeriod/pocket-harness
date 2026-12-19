@@ -1068,14 +1068,20 @@ export class HarnessCore {
         if (result.content.trim().length > 0) {
           session.transcript.push({ id: stepId, role: "assistant", text: result.content });
         }
+        const incompleteToolCalls = result.toolCalls.length > 0 &&
+          (result.finishReason === "length" || result.finishReason === "content_filter");
         const assistantMessage: WireMessage = {
           role: "assistant",
-          content: result.content.length > 0 ? result.content : null,
+          content: result.content.length > 0
+            ? result.content
+            : incompleteToolCalls
+              ? "[The model response stopped before its tool calls could be run.]"
+              : null,
         };
-        if (result.toolCalls.length > 0) {
+        if (result.toolCalls.length > 0 && !incompleteToolCalls) {
           assistantMessage.tool_calls = toolCallsToWire(result.toolCalls);
         }
-        if (this.config.replayReasoningItems !== false && Array.isArray(result.outputItems)) {
+        if (!incompleteToolCalls && this.config.replayReasoningItems !== false && Array.isArray(result.outputItems)) {
           const reasoningItems = result.outputItems.filter(
             (item) => isPlainRecord(item) && item.type === "reasoning",
           );
@@ -1084,6 +1090,7 @@ export class HarnessCore {
         session.messages.push(assistantMessage);
         if ((requestConfig.apiStyle ?? "chat") === "responses") {
           if (
+            !incompleteToolCalls &&
             shouldUseResponsesChaining(requestConfig) &&
             session.responsesChainingDisabled !== true &&
             typeof result.responseId === "string" &&
@@ -1146,7 +1153,7 @@ export class HarnessCore {
           this.maybeSchedulePrecompute(session, host, requestConfig, tools);
         }
 
-        if (result.toolCalls.length === 0) {
+        if (result.toolCalls.length === 0 || incompleteToolCalls) {
           stopReason = stopReasonForFinish(result.finishReason);
           break;
         }

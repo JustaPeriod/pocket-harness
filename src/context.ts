@@ -173,22 +173,24 @@ function estimateAttachmentTokens(
 export function estimateMessageTokens(message: WireMessage, tokenScale = 1): number {
   const scale = Number.isFinite(tokenScale) && tokenScale > 0 ? tokenScale : 1;
   let chars = 16;
+  let attachmentTokens = 0;
   if (typeof message.content === "string") {
     chars += message.content.length;
   } else if (Array.isArray(message.content)) {
-    let attachmentTokens = 0;
     for (const part of message.content) {
       if (part.type === "text") chars += part.text.length;
       else attachmentTokens += estimateAttachmentTokens(part, scale);
     }
-    return Math.ceil((chars / 4) * scale) + attachmentTokens + 4;
   }
   if (message.tool_calls !== undefined) {
     for (const call of message.tool_calls) {
       chars += call.function.name.length + call.function.arguments.length + 24;
     }
   }
-  return Math.ceil((chars / 4) * scale) + 4;
+  if (message.reasoning_items !== undefined) {
+    chars += JSON.stringify(message.reasoning_items).length;
+  }
+  return Math.ceil((chars / 4) * scale) + attachmentTokens + 4;
 }
 
 export function withConversationSummary(

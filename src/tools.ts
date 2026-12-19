@@ -1513,14 +1513,12 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
   const matches: string[] = [];
   let truncated = false;
   const walkState = { truncated: false };
-  const walkStart = stat.isDirectory() ? startPath : path.dirname(startPath);
-  for await (const entry of walkGitIgnoredFiles(walkStart, {
+  for await (const entry of walkGitIgnoredFiles(startPath, {
     root: workspaceRoot,
     maxFiles: MAX_SEARCH_VISITED_FILES,
     signal: context.signal,
     state: walkState,
   })) {
-    if (stat.isFile() && entry.absolutePath !== startPath) continue;
     const relative = stat.isFile()
       ? path.basename(startPath)
       : path.relative(startPath, entry.absolutePath).split(path.sep).join("/");
@@ -1835,9 +1833,10 @@ function applyPatchHunksToText(
   hunks: readonly PatchHunk[],
 ): string {
   const newline = original.includes("\r\n") ? "\r\n" : "\n";
-  const normalized = original.replace(/\r\n/gu, "\n");
-  const resultLines = normalized.length === 0 ? [] : normalized.split("\n");
-  if (resultLines.length > 0 && resultLines[resultLines.length - 1] === "") resultLines.pop();
+  const resultLines = (original.match(/[^\n]*\n|[^\n]+$/gu) ?? []).map((line) => {
+    const ending = line.endsWith("\r\n") ? "\r\n" : line.endsWith("\n") ? "\n" : "";
+    return { text: ending.length > 0 ? line.slice(0, -ending.length) : line, ending };
+  });
   let offset = 0;
   for (let hunkIndex = 0; hunkIndex < hunks.length; hunkIndex++) {
     const hunk = hunks[hunkIndex]!;
@@ -1851,13 +1850,31 @@ function applyPatchHunksToText(
       );
     }
     for (let lineIndex = 0; lineIndex < oldLines.length; lineIndex++) {
-      if (resultLines[startIndex + lineIndex] !== oldLines[lineIndex]) {
+      if (resultLines[startIndex + lineIndex]!.text !== oldLines[lineIndex]) {
         throw new Error(
           `Patch hunk ${hunkIndex + 1} in ${displayPath} does not match at line ${hunk.oldStart + lineIndex}.`,
         );
       }
     }
-    resultLines.splice(startIndex, oldLines.length, ...newLines);
+    const removedEndings: string[] = [];
+    let originalIndex = 0;
+    for (const line of hunk.lines) {
+      if (line.kind === "-") removedEndings.push(resultLines[startIndex + originalIndex]!.ending);
+      if (line.kind !== "+") originalIndex++;
+    }
+    originalIndex = 0;
+    let removedIndex = 0;
+    const replacements = hunk.lines.flatMap((line) => {
+      if (line.kind === "-") {
+        originalIndex++;
+        return [];
+      }
+      if (line.kind === " ") return [resultLines[startIndex + originalIndex++]!];
+      const nearby = resultLines[Math.min(startIndex + originalIndex, resultLines.length - 1)]?.ending;
+      const ending = removedEndings[removedIndex++] || nearby || newline;
+      return [{ text: line.text, ending }];
+    });
+    resultLines.splice(startIndex, oldLines.length, ...replacements);
     offset += newLines.length - oldLines.length;
   }
   const lastHunk = hunks[hunks.length - 1];
@@ -1868,9 +1885,10 @@ function applyPatchHunksToText(
   ) {
     hasFinalNewline = !lastHunk.newNoNewline;
   }
-  const text = resultLines.join(newline);
-  if (resultLines.length > 0 && hasFinalNewline) return `${text}${newline}`;
-  return text;
+  return resultLines.map((line, index) => {
+    const isLast = index === resultLines.length - 1;
+    return line.text + (isLast && !hasFinalNewline ? "" : line.ending || newline);
+  }).join("");
 }
 
 interface PendingFileWrite {
@@ -2175,7 +2193,7 @@ async function toolApplyPatch(args: Record<string, unknown>, context: ToolContex
 }
 
 // Uses PowerShell's Continue mode so warnings and native stderr with exit 0 do not
-// abort normal commands, while still propagating non-zero $LASTEXITCODE and final $?.
+// abort normal commands, while still propagating a failed final command's exit status.
 // Limitation: matches native PowerShell semantics, so an earlier non-terminating cmdlet
 // error followed by a succeeding cmdlet resets $? (using $Error.Count would falsely
 // fail -ErrorAction SilentlyContinue and caught try/catch blocks).
@@ -2191,8 +2209,7 @@ function wrapPowerShellCommand(command: string): string {
     "Write-Error $_",
     "exit 1",
     "}",
-    "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-    "if (-not $__ph_ok) { exit 1 }",
+    "if (-not $__ph_ok) { if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; exit 1 }",
   ].join("\n");
 }
 

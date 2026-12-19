@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { abortError } from "./abort.js";
 import { buildChildEnv } from "./config.js";
@@ -25,8 +26,9 @@ const HANDSHAKE_TIMEOUT_MS = 30_000;
 const MAX_MCP_PAGES = 20;
 const MAX_MODEL_TOOL_TEXT = 48_000;
 const MAX_ACP_TEXT = 24_000;
-const MAX_SSE_BUFFER_CHARS = 4_000_000;
 const MAX_MCP_IMAGE_BYTES = 20 * 1024 * 1024;
+// Leave room for several maximum-sized images while bounding a single message.
+const MAX_MCP_MESSAGE_CHARS = 128 * 1024 * 1024;
 
 function checkMcpImage(data: string, mimeType: string): string | undefined {
   if (!isValidAttachmentData(data)) {
@@ -302,6 +304,7 @@ async function readSseEvents(
   let buffer = "";
   let eventName = "";
   let dataLines: string[] = [];
+  let dataChars = 0;
 
   const dispatch = async (): Promise<void> => {
     if (dataLines.length === 0) {
@@ -312,6 +315,7 @@ async function readSseEvents(
     const name = eventName.length > 0 ? eventName : "message";
     eventName = "";
     dataLines = [];
+    dataChars = 0;
     if (data.trim().length === 0) return;
     await onEvent(name, data);
   };
@@ -328,7 +332,12 @@ async function readSseEvents(
       return;
     }
     if (line.startsWith("data:")) {
-      dataLines.push(line.slice(5).trimStart());
+      const data = line.slice(5).trimStart();
+      dataChars += data.length + 1;
+      if (dataChars > MAX_MCP_MESSAGE_CHARS) {
+        throw new Error("MCP SSE event exceeded the maximum message size.");
+      }
+      dataLines.push(data);
       return;
     }
     // Other SSE fields are ignored.
@@ -338,10 +347,13 @@ async function readSseEvents(
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+      const chunk = decoder.decode(value, { stream: true });
+      buffer += chunk;
+      if (buffer.length > MAX_MCP_MESSAGE_CHARS) {
         throw new Error("MCP SSE stream exceeded the maximum buffer size.");
       }
+      // Avoid repeatedly flattening and searching a large, unfinished data line.
+      if (!chunk.includes("\n")) continue;
       let newlineAt = buffer.indexOf("\n");
       while (newlineAt >= 0) {
         const line = buffer.slice(0, newlineAt);
@@ -456,7 +468,7 @@ abstract class McpConnectionBase {
           this.respondError(message.id, -32601, `Method not found: ${message.method}`);
         }
       } else if (message.method === "notifications/tools/list_changed") {
-        this.toolsChangedListener?.();
+        this.notifyToolsChanged();
       }
       return;
     }
@@ -671,6 +683,10 @@ abstract class McpConnectionBase {
 
   setToolsChangedListener(listener: () => void): void {
     this.toolsChangedListener = listener;
+  }
+
+  protected notifyToolsChanged(): void {
+    this.toolsChangedListener?.();
   }
 
   updateRoots(roots: readonly McpRoot[]): void {
@@ -1069,7 +1085,7 @@ class McpStdioConnection extends McpConnectionBase {
     const stderrDecoder = new StringDecoder("utf8");
     const consumeStdout = (text: string): void => {
       this.buffer += text;
-      if (this.buffer.length > MAX_SSE_BUFFER_CHARS) {
+      if (this.buffer.length > MAX_MCP_MESSAGE_CHARS) {
         this.log?.(
           `MCP server "${this.name}" stdout buffer exceeded the maximum message size.`,
         );
@@ -1077,6 +1093,8 @@ class McpStdioConnection extends McpConnectionBase {
         this.close();
         return;
       }
+      // Large JSON lines can arrive in many chunks; join and parse them only once.
+      if (!text.includes("\n")) return;
       let newlineAt = this.buffer.indexOf("\n");
       while (newlineAt >= 0) {
         const line = this.buffer.slice(0, newlineAt);
@@ -1325,8 +1343,22 @@ class McpHttpConnection extends McpConnectionBase {
   protected override afterInitialized(): void {
     void this.sendQueue
       .then(async () => {
-        if (this.exited) return;
-        await this.openGetStream();
+        let reconnecting = false;
+        let failures = 0;
+        while (!this.exited) {
+          const attemptStarted = Date.now();
+          try {
+            if (await this.openGetStream(reconnecting) === "unsupported") return;
+          } catch (error) {
+            if (this.closeController.signal.aborted) return;
+            this.log?.(`MCP server "${this.name}" GET stream failed: ${errorMessage(error)}`);
+          }
+          if (this.closeController.signal.aborted) return;
+          reconnecting = true;
+          if (Date.now() - attemptStarted >= 10_000) failures = 0;
+          const waitMs = Math.min(10_000, 250 * 2 ** Math.min(failures++, 6));
+          await delay(waitMs, undefined, { signal: this.closeController.signal, ref: false });
+        }
       })
       .catch((error: unknown) => {
         if (this.closeController.signal.aborted) return;
@@ -1334,7 +1366,7 @@ class McpHttpConnection extends McpConnectionBase {
       });
   }
 
-  private async openGetStream(): Promise<void> {
+  private async openGetStream(reconnecting: boolean): Promise<"unsupported" | "ended"> {
     const response = await fetch(this.url, {
       method: "GET",
       redirect: "manual",
@@ -1342,13 +1374,20 @@ class McpHttpConnection extends McpConnectionBase {
       signal: this.closeController.signal,
     });
     const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-    if (!response.ok || !contentType.includes("text/event-stream")) {
+    if (response.status === 405 || response.status === 501) {
       await response.text().catch(() => "");
-      return;
+      return "unsupported";
     }
+    if (!response.ok || !contentType.includes("text/event-stream")) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`MCP server "${this.name}" GET stream returned HTTP ${response.status} without an event stream.`);
+    }
+    // Notifications may have been missed while disconnected.
+    if (reconnecting) this.notifyToolsChanged();
     await readSseEvents(response, (_event, data) => {
       this.handlePayloadText(data);
     });
+    return "ended";
   }
 
   protected closeTransport(): void {
@@ -1551,7 +1590,19 @@ function convertMcpCallResult(rawResult: unknown, toolName: string): McpCallOutc
         });
       } else if (typeof resource.blob === "string") {
         const mimeType = typeof resource.mimeType === "string" ? resource.mimeType : "binary";
-        textParts.push(`[Binary resource: ${uri} (${mimeType})]`);
+        if (mimeType.toLowerCase().startsWith("image/")) {
+          const omitted = checkMcpImage(resource.blob, mimeType);
+          if (omitted !== undefined) {
+            textParts.push(omitted);
+            acpContent.push({ type: "content", content: { type: "text", text: omitted } });
+          } else {
+            textParts.push(`[Image resource: ${uri} (${mimeType})]`);
+            images.push({ mimeType, data: resource.blob });
+            acpContent.push({ type: "content", content: { type: "image", mimeType, data: resource.blob } });
+          }
+        } else {
+          textParts.push(`[Binary resource: ${uri} (${mimeType})]`);
+        }
       }
     } else if (block.type === "resource_link") {
       const uri = typeof block.uri === "string" ? block.uri : "resource";
