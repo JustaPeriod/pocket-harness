@@ -73,7 +73,7 @@ Usage:
       Open a local browser settings page to view and edit configuration.
 
 Interactive commands:
-  /help, /clear, /model, /image FILE, /images, /clear-images, /resume ID, /sessions, /exit
+  /help, /clear, /model, /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit
 
 Config:
   POCKET_HARNESS_BASE_URL, POCKET_HARNESS_API_KEY, POCKET_HARNESS_MODEL
@@ -499,7 +499,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
   process.stderr.write(
     `${APP_TITLE} ${VERSION} | model: ${session.model} | cwd: ${session.cwd}\n` +
       `${options.resume === undefined ? "Session" : "Resumed session"}: ${session.id}\n` +
-      `Type a prompt, or /help. Commands: /help, /clear, /model, /image FILE, /images, /clear-images, /resume ID, /sessions, /undo, /redo, /branch, /tree, /exit.\n`,
+      `Type a prompt, or /help. Commands: /help, /clear, /model, /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit.\n`,
   );
 
   try {
@@ -516,7 +516,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       if (trimmed === "/help") {
         const customCommands = discoverCommands(session.workspace.roots);
         process.stderr.write(
-          "Commands: /help, /clear (fresh session), /model (show model and session), /image FILE (queue an image for the next prompt), /images, /clear-images, /resume ID, /sessions, /undo, /redo, /branch [title], /tree, /exit\n" +
+          "Commands: /help, /clear (fresh session), /model (show model and session), /image FILE (queue an image for the next prompt), /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit\n" +
             (customCommands.length > 0
               ? `Custom commands: ${customCommands.map((command) => `/${command.name}`).join(", ")}\n`
               : "") +

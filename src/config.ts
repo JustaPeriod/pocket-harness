@@ -897,7 +897,7 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `compactBuffer:      ${config.compactBuffer ?? "(15% of window, at least 16384)"}`,
     `archivedMessageLimit: ${config.archivedMessageLimit}`,
     `keepRecentTokens:   ${config.keepRecentTokens ?? "(1/16 of window, 65536 at 1048576)"}`,
-    `summaryMaxTokens:   ${config.summaryMaxTokens ?? "(up to 50% of kept tail, capped by tail)"}`,
+    `summaryMaxTokens:   ${config.summaryMaxTokens ?? "(50% of kept tail, or window/32 if tail is 0)"}`,
     `maxSteps:           ${config.maxSteps ?? "(unlimited)"}`,
     `maxTokens:          ${config.maxTokens ?? "(provider default)"}`,
     `temperature:        ${config.temperature ?? "(provider default)"}`,

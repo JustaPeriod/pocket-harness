@@ -883,7 +883,7 @@ export function renderHtml(token: string): string {
             ["600000", "10 minutes (600,000 ms)"],
           ],
           placeholder: "Milliseconds (at least 1000)",
-          help: "How long to wait for a single model response before timing out.",
+          help: "Idle timeout before failing a model request; resets on headers and new chunks and pauses during slow callbacks.",
         },
       ],
     },
