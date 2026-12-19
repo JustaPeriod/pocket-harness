@@ -492,3 +492,366 @@ test("responses refusals set the finish reason even when partial text was emitte
     },
   );
 });
+
+test("responses refusal-only replies retain refusal text and stream it", async () => {
+  let count = 0;
+  await withServer(
+    async (request, response) => {
+      await readRequestBody(request);
+      if (count++ === 0) {
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({
+          status: "completed",
+          output: [{ type: "message", role: "assistant", content: [{ type: "refusal", refusal: "Cannot share that." }] }],
+        }));
+      } else {
+        response.writeHead(200, { "Content-Type": "text/event-stream" });
+        response.write(sse({ type: "response.refusal.delta", delta: "Cannot " }));
+        response.write(sse({ type: "response.refusal.delta", delta: "comply." }));
+        response.end(sse({ type: "response.completed" }));
+      }
+    },
+    async (baseUrl) => {
+      const jsonDeltas = [];
+      const jsonResult = await streamChatCompletion(
+        makeConfig(`${baseUrl}/v1`, { apiStyle: "responses" }),
+        [{ role: "user", content: "hi" }],
+        [],
+        new AbortController().signal,
+        (delta) => { if (delta.type === "text") jsonDeltas.push(delta.text); },
+      );
+      assert.equal(jsonResult.content, "Cannot share that.");
+      assert.equal(jsonResult.refusal, "Cannot share that.");
+      assert.equal(jsonResult.finishReason, "content_filter");
+      assert.equal(jsonDeltas.join(""), "Cannot share that.");
+
+      const sseDeltas = [];
+      const sseResult = await streamChatCompletion(
+        makeConfig(`${baseUrl}/v1`, { apiStyle: "responses" }),
+        [{ role: "user", content: "hi" }],
+        [],
+        new AbortController().signal,
+        (delta) => { if (delta.type === "text") sseDeltas.push(delta.text); },
+      );
+      assert.equal(sseResult.content, "Cannot comply.");
+      assert.equal(sseResult.refusal, "Cannot comply.");
+      assert.equal(sseResult.finishReason, "content_filter");
+      assert.equal(sseDeltas.join(""), "Cannot comply.");
+    },
+  );
+
+  // Refusal deltas stream immediately even if the stream ends without response.completed or drops.
+  await withServer(
+    async (request, response) => {
+      await readRequestBody(request);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(sse({ type: "response.refusal.delta", delta: "Denied " }));
+      response.write(sse({ type: "response.refusal.delta", delta: "early." }));
+      response.end("data: [DONE]\n\n");
+    },
+    async (baseUrl) => {
+      const deltas = [];
+      const result = await streamChatCompletion(
+        makeConfig(`${baseUrl}/v1`, { apiStyle: "responses" }),
+        [{ role: "user", content: "hi" }],
+        [],
+        new AbortController().signal,
+        (delta) => { if (delta.type === "text") deltas.push(delta.text); },
+      );
+      assert.equal(result.content, "Denied early.");
+      assert.equal(result.refusal, "Denied early.");
+      assert.equal(result.finishReason, "content_filter");
+      assert.equal(deltas.join(""), "Denied early.");
+    },
+  );
+
+  let dropCalls = 0;
+  await withServer(
+    async (request, response) => {
+      dropCalls += 1;
+      await readRequestBody(request);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(sse({ type: "response.refusal.delta", delta: "Denied before drop." }));
+      setTimeout(() => response.destroy(new Error("connection reset")), 10);
+    },
+    async (baseUrl) => {
+      const deltas = [];
+      await assert.rejects(
+        streamChatCompletion(
+          makeConfig(`${baseUrl}/v1`, { apiStyle: "responses", requestRetries: 2 }),
+          [{ role: "user", content: "hi" }],
+          [],
+          new AbortController().signal,
+          (delta) => { if (delta.type === "text") deltas.push(delta.text); },
+        ),
+        (error) => error instanceof LlmError,
+      );
+      assert.equal(dropCalls, 1);
+      assert.equal(deltas.join(""), "Denied before drop.");
+    },
+  );
+
+  // Partial text followed by refusal delta still emits the refusal live if the connection drops.
+  let partialDropCalls = 0;
+  await withServer(
+    async (request, response) => {
+      partialDropCalls += 1;
+      await readRequestBody(request);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(sse({ type: "response.output_text.delta", delta: "partial" }));
+      response.write(sse({ type: "response.refusal.delta", delta: "cannot " }));
+      response.write(sse({ type: "response.refusal.delta", delta: "complete" }));
+      setTimeout(() => response.destroy(new Error("connection reset")), 10);
+    },
+    async (baseUrl) => {
+      const deltas = [];
+      await assert.rejects(
+        streamChatCompletion(
+          makeConfig(`${baseUrl}/v1`, { apiStyle: "responses", requestRetries: 2 }),
+          [{ role: "user", content: "hi" }],
+          [],
+          new AbortController().signal,
+          (delta) => { if (delta.type === "text") deltas.push(delta.text); },
+        ),
+        (error) => error instanceof LlmError,
+      );
+      assert.equal(partialDropCalls, 1);
+      assert.equal(deltas.join(""), "partial\n\ncannot complete");
+    },
+  );
+
+  // Partial text followed by refusal delta and response.completed emits refusal once without altering content.
+  await withServer(
+    async (request, response) => {
+      await readRequestBody(request);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(sse({ type: "response.output_text.delta", delta: "partial" }));
+      response.write(sse({ type: "response.refusal.delta", delta: "cannot complete" }));
+      response.end(sse({ type: "response.completed" }));
+    },
+    async (baseUrl) => {
+      const deltas = [];
+      const result = await streamChatCompletion(
+        makeConfig(`${baseUrl}/v1`, { apiStyle: "responses" }),
+        [{ role: "user", content: "hi" }],
+        [],
+        new AbortController().signal,
+        (delta) => { if (delta.type === "text") deltas.push(delta.text); },
+      );
+      assert.equal(result.content, "partial");
+      assert.equal(result.refusal, "cannot complete");
+      assert.equal(result.refusalEmitted, true);
+      assert.equal(result.finishReason, "content_filter");
+      assert.equal(deltas.join(""), "partial\n\ncannot complete");
+    },
+  );
+});
+
+test("streamed transient errors retry safely after hidden reasoning but never after visible text or tool calls", async () => {
+  // Chat: reasoning-only followed by transient SSE error retries and succeeds.
+  let calls = 0;
+  await withServer(
+    async (request, response) => {
+      calls += 1;
+      await readRequestBody(request);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (calls === 1) {
+        response.write(sse({ choices: [{ index: 0, delta: { reasoning_content: "thinking..." } }] }));
+        response.end(sse({ error: { code: "rate_limit_exceeded", message: "Rate limit reached" } }));
+        return;
+      }
+      response.write(sse({ choices: [{ index: 0, delta: { content: "recovered" }, finish_reason: "stop" }] }));
+      response.end("data: [DONE]\n\n");
+    },
+    async (baseUrl) => {
+      const result = await streamChatCompletion(
+        makeConfig(`${baseUrl}/v1`, { requestRetries: 2 }),
+        [{ role: "user", content: "hi" }],
+        [],
+        new AbortController().signal,
+        () => {},
+      );
+      assert.equal(calls, 2);
+      assert.equal(result.content, "recovered");
+    },
+  );
+
+  // Chat: reasoning-only followed by dropped socket retries and succeeds.
+  calls = 0;
+  await withServer(
+    async (request, response) => {
+      calls += 1;
+      await readRequestBody(request);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (calls === 1) {
+        response.write(sse({ choices: [{ index: 0, delta: { reasoning_content: "still thinking" } }] }));
+        setTimeout(() => response.destroy(new Error("connection reset")), 10);
+        return;
+      }
+      response.write(sse({ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] }));
+      response.end("data: [DONE]\n\n");
+    },
+    async (baseUrl) => {
+      const result = await streamChatCompletion(
+        makeConfig(`${baseUrl}/v1`, { requestRetries: 2 }),
+        [{ role: "user", content: "hi" }],
+        [],
+        new AbortController().signal,
+        () => {},
+      );
+      assert.equal(calls, 2);
+      assert.equal(result.content, "ok");
+    },
+  );
+
+  // Chat: visible text followed by transient SSE error must NOT retry.
+  calls = 0;
+  await withServer(
+    async (request, response) => {
+      calls += 1;
+      await readRequestBody(request);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(sse({ choices: [{ index: 0, delta: { content: "partial" } }] }));
+      response.end(sse({ error: { code: "rate_limit_exceeded", message: "Rate limit reached" } }));
+    },
+    async (baseUrl) => {
+      await assert.rejects(
+        streamChatCompletion(
+          makeConfig(`${baseUrl}/v1`, { requestRetries: 2 }),
+          [{ role: "user", content: "hi" }],
+          [],
+          new AbortController().signal,
+          () => {},
+        ),
+        (error) => error instanceof LlmError,
+      );
+      assert.equal(calls, 1);
+    },
+  );
+
+  // Chat: tool call delta followed by socket drop must NOT retry.
+  calls = 0;
+  await withServer(
+    async (request, response) => {
+      calls += 1;
+      await readRequestBody(request);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(sse({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_1", function: { name: "shell", arguments: "" } }] } }] }));
+      setTimeout(() => response.destroy(new Error("connection reset")), 10);
+    },
+    async (baseUrl) => {
+      await assert.rejects(
+        streamChatCompletion(
+          makeConfig(`${baseUrl}/v1`, { requestRetries: 2 }),
+          [{ role: "user", content: "hi" }],
+          [],
+          new AbortController().signal,
+          () => {},
+        ),
+        (error) => error instanceof LlmError,
+      );
+      assert.equal(calls, 1);
+    },
+  );
+
+  // Chat: non-transient quota error inside stream must NOT retry (even with status 429).
+  calls = 0;
+  await withServer(
+    async (request, response) => {
+      calls += 1;
+      await readRequestBody(request);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.end(sse({ error: { status: 429, code: "insufficient_quota", message: "You exceeded your current quota" } }));
+    },
+    async (baseUrl) => {
+      await assert.rejects(
+        streamChatCompletion(
+          makeConfig(`${baseUrl}/v1`, { requestRetries: 2 }),
+          [{ role: "user", content: "hi" }],
+          [],
+          new AbortController().signal,
+          () => {},
+        ),
+        (error) => error instanceof LlmError,
+      );
+      assert.equal(calls, 1);
+    },
+  );
+
+  // Chat: HTTP 429 quota error must NOT retry.
+  calls = 0;
+  await withServer(
+    async (request, response) => {
+      calls += 1;
+      await readRequestBody(request);
+      response.writeHead(429, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { code: "insufficient_quota", message: "You exceeded your current quota" } }));
+    },
+    async (baseUrl) => {
+      await assert.rejects(
+        streamChatCompletion(
+          makeConfig(`${baseUrl}/v1`, { requestRetries: 2 }),
+          [{ role: "user", content: "hi" }],
+          [],
+          new AbortController().signal,
+          () => {},
+        ),
+        (error) => error instanceof LlmError && error.status === 429,
+      );
+      assert.equal(calls, 1);
+    },
+  );
+
+  // Responses: reasoning summary delta followed by response.failed(server_error) retries.
+  calls = 0;
+  await withServer(
+    async (request, response) => {
+      calls += 1;
+      await readRequestBody(request);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (calls === 1) {
+        response.write(sse({ type: "response.reasoning_summary_text.delta", delta: "planning..." }));
+        response.end(sse({ type: "response.failed", response: { error: { code: "server_error", message: "Temporary failure" } } }));
+        return;
+      }
+      response.write(sse({ type: "response.output_text.delta", delta: "done" }));
+      response.end(sse({ type: "response.completed" }));
+    },
+    async (baseUrl) => {
+      const result = await streamChatCompletion(
+        makeConfig(`${baseUrl}/v1`, { apiStyle: "responses", requestRetries: 2 }),
+        [{ role: "user", content: "hi" }],
+        [],
+        new AbortController().signal,
+        () => {},
+      );
+      assert.equal(calls, 2);
+      assert.equal(result.content, "done");
+    },
+  );
+
+  // Responses: function_call added followed by transient error must NOT retry.
+  calls = 0;
+  await withServer(
+    async (request, response) => {
+      calls += 1;
+      await readRequestBody(request);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(sse({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "shell", arguments: "" } }));
+      response.end(sse({ type: "error", error: { code: "server_error", message: "Temporary failure" } }));
+    },
+    async (baseUrl) => {
+      await assert.rejects(
+        streamChatCompletion(
+          makeConfig(`${baseUrl}/v1`, { apiStyle: "responses", requestRetries: 2 }),
+          [{ role: "user", content: "hi" }],
+          [],
+          new AbortController().signal,
+          () => {},
+        ),
+        (error) => error instanceof LlmError,
+      );
+      assert.equal(calls, 1);
+    },
+  );
+});

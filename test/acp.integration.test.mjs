@@ -2985,3 +2985,100 @@ test("ACP untrusted workspace extensions use form elicitation and fail closed", 
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test("ACP defers session config changes made during an active turn until the next turn", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-midturn-cfg-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-midturn-cfg-data-"));
+  const sockets = new Set();
+  const seenModels = [];
+  const seenEfforts = [];
+  let releaseFirst;
+  let firstStarted;
+  const firstStartedPromise = new Promise((resolve) => { firstStarted = resolve; });
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  let step = 0;
+  const server = http.createServer(async (request, response) => {
+    if (request.url?.endsWith("/models")) {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({
+        data: [
+          { id: "model-a", name: "Model A", context_length: 65536, supported_endpoints: ["/chat/completions"] },
+          { id: "model-b", name: "Model B", context_length: 131072, supported_endpoints: ["/chat/completions"] },
+        ],
+      }));
+      return;
+    }
+    let bodyText = "";
+    for await (const chunk of request) bodyText += chunk.toString();
+    const body = JSON.parse(bodyText);
+    seenModels.push(body.model);
+    seenEfforts.push(body.reasoning_effort ?? "off");
+    step += 1;
+    if (step === 1) {
+      firstStarted();
+      await firstGate;
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(`data: ${JSON.stringify({
+        choices: [{
+          index: 0,
+          delta: {
+            tool_calls: [{ index: 0, id: "call_dir", type: "function", function: { name: "list_dir", arguments: "{}" } }],
+          },
+        }],
+      })}\n\n`);
+      response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+      response.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25 } })}\n\n`);
+      response.end("data: [DONE]\n\n");
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: `reply-${step}` }, finish_reason: "stop" }] })}\n\n`);
+    response.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 30, completion_tokens: 5, total_tokens: 35 } })}\n\n`);
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  const client = new AcpClient({
+    ...serverEnvironment(baseUrl, dataDir),
+    POCKET_HARNESS_MODEL: "model-a",
+    POCKET_HARNESS_REASONING_EFFORT: "off",
+  });
+  try {
+    await client.request("initialize", t3InitializeParams());
+    const { sessionId } = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    const firstTurn = client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "first turn" }] });
+    await firstStartedPromise;
+
+    const changedModel = await client.request("session/set_config_option", { sessionId, configId: "model", value: "model-b" });
+    const changedEffort = await client.request("session/set_config_option", { sessionId, configId: "reasoning_effort", value: "high" });
+    assert.equal(changedModel.configOptions.find((entry) => entry.id === "model").currentValue, "model-b");
+    assert.equal(changedEffort.configOptions.find((entry) => entry.id === "reasoning_effort").currentValue, "high");
+
+    releaseFirst();
+    const firstResult = await firstTurn;
+    assert.equal(firstResult.stopReason, "end_turn");
+    // Both model calls inside turn 1 stayed on the original settings.
+    assert.deepEqual(seenModels, ["model-a", "model-a"]);
+    assert.deepEqual(seenEfforts, ["off", "off"]);
+
+    // The next turn receives the queued settings cleanly.
+    const secondResult = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "second turn" }] });
+    assert.equal(secondResult.stopReason, "end_turn");
+    assert.deepEqual(seenModels, ["model-a", "model-a", "model-b"]);
+    assert.deepEqual(seenEfforts, ["off", "off", "high"]);
+
+    const saved = new SessionStore(dataDir).load(sessionId);
+    assert.equal(saved.model, "model-b");
+    assert.equal(saved.reasoningEffort, "high");
+  } finally {
+    await client.close();
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});

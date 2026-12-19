@@ -1069,15 +1069,27 @@ export class HarnessCore {
         stepNumber += 1;
         throwIfAborted(signal);
 
-        if (result.content.trim().length > 0) {
-          session.transcript.push({ id: stepId, role: "assistant", text: result.content });
+        const refusalMissingFromContent =
+          result.refusal !== undefined &&
+          result.refusal.trim().length > 0 &&
+          !result.content.includes(result.refusal);
+        let assistantText = result.content;
+        if (refusalMissingFromContent) {
+          const suffix = result.content.length > 0 ? `\n\n${result.refusal}` : result.refusal!;
+          assistantText = `${result.content}${suffix}`;
+          if (result.refusalEmitted !== true) {
+            await host.emit({ type: "message_delta", messageId: stepId, text: suffix });
+          }
+        }
+        if (assistantText.trim().length > 0) {
+          session.transcript.push({ id: stepId, role: "assistant", text: assistantText });
         }
         const incompleteToolCalls = result.toolCalls.length > 0 &&
           (result.finishReason === "length" || result.finishReason === "content_filter");
         const assistantMessage: WireMessage = {
           role: "assistant",
-          content: result.content.length > 0
-            ? result.content
+          content: assistantText.length > 0
+            ? assistantText
             : incompleteToolCalls
               ? "[The model response stopped before its tool calls could be run.]"
               : null,

@@ -229,6 +229,8 @@ export interface LlmResult {
   content: string;
   toolCalls: LlmToolCall[];
   finishReason: string | null;
+  refusal?: string;
+  refusalEmitted?: boolean;
   usage?: LlmUsage;
   model?: string;
   responseId?: string;
@@ -246,8 +248,14 @@ interface PartialToolCall {
   arguments: string;
 }
 
+interface RetryGuard {
+  unsafe: boolean;
+}
+
 interface StreamAccumulator {
   content: string;
+  refusal?: string;
+  refusalEmitted?: boolean;
   calls: Map<number, PartialToolCall>;
   finishReason: string | null;
   usage?: LlmUsage;
@@ -424,11 +432,13 @@ export function toTokenUsage(usage: LlmUsage | undefined): TokenUsage | undefine
 async function applyToolCallDeltas(
   accumulator: StreamAccumulator,
   rawToolCalls: unknown,
+  retryGuard?: RetryGuard,
 ): Promise<void> {
   if (!Array.isArray(rawToolCalls)) return;
   for (let position = 0; position < rawToolCalls.length; position++) {
     const raw = rawToolCalls[position];
     if (raw === null || typeof raw !== "object") continue;
+    if (retryGuard !== undefined) retryGuard.unsafe = true;
     const record = raw as Record<string, unknown>;
     const index =
       typeof record.index === "number" && Number.isInteger(record.index)
@@ -456,10 +466,50 @@ async function applyToolCallDeltas(
   }
 }
 
+function readStreamErrorStatus(record: Record<string, unknown>): number | undefined {
+  if (typeof record.status === "number" && Number.isInteger(record.status)) return record.status;
+  if (typeof record.status_code === "number" && Number.isInteger(record.status_code)) return record.status_code;
+  return undefined;
+}
+
+function isQuotaOrBillingError(code: string | undefined, message: string): boolean {
+  return /insufficient_quota|exceeded your current quota|\bbilling\b/i.test(
+    `${code ?? ""} ${message}`,
+  );
+}
+
+function isTransientStreamError(
+  code: string | undefined,
+  message: string,
+  status: number | undefined,
+): boolean {
+  if (isQuotaOrBillingError(code, message)) {
+    return false;
+  }
+  if (
+    status !== undefined &&
+    (status === 408 || status === 409 || status === 425 || status === 429 || status >= 500)
+  ) {
+    return true;
+  }
+  if (
+    code !== undefined &&
+    /^(?:server_error|internal(?:_server)?_error|rate_limit(?:_exceeded|_error)?|too_many_requests|overloaded(?:_error)?|service_unavailable|temporarily_unavailable|(?:request_|gateway_|upstream_)?timeout|bad_gateway|upstream_error|capacity_error|try_again)$/i.test(
+      code.trim(),
+    )
+  ) {
+    return true;
+  }
+  return /\b(?:overloaded|rate limit(?:ed)?|too many requests|temporarily unavailable|service unavailable|internal server error|bad gateway|gateway timeout|timed? out|please retry|try again(?: later)?|server (?:is )?busy|connection reset)\b/i.test(
+    message,
+  );
+}
+
 async function processChatStreamPayload(
   payload: unknown,
   accumulator: StreamAccumulator,
   onDelta: (delta: LlmDelta) => void | Promise<void>,
+  retryGuard?: RetryGuard,
 ): Promise<void> {
   if (payload === null || typeof payload !== "object") return;
   const record = payload as Record<string, unknown>;
@@ -469,7 +519,7 @@ async function processChatStreamPayload(
     accumulator.usage = usage;
   }
   if (record.error !== undefined && record.error !== null) {
-    const errorRecord = record.error as Record<string, unknown>;
+    const errorRecord = isRecord(record.error) ? record.error : {};
     const message =
       typeof errorRecord.message === "string" ? errorRecord.message : JSON.stringify(record.error);
     const code =
@@ -478,8 +528,11 @@ async function processChatStreamPayload(
         : typeof errorRecord.type === "string"
           ? errorRecord.type
           : undefined;
+    const status = readStreamErrorStatus(errorRecord);
     throw new LlmError(`Model stream error: ${message}`, {
+      ...(status === undefined ? {} : { status }),
       ...(code === undefined ? {} : { code }),
+      ...(isTransientStreamError(code, message, status) ? { retryable: true } : {}),
     });
   }
   const choices = record.choices;
@@ -489,6 +542,9 @@ async function processChatStreamPayload(
   const choiceRecord = choice as Record<string, unknown>;
   if (typeof choiceRecord.finish_reason === "string") {
     accumulator.finishReason = choiceRecord.finish_reason;
+    if (choiceRecord.finish_reason === "content_filter" && retryGuard !== undefined) {
+      retryGuard.unsafe = true;
+    }
   }
   const delta = choiceRecord.delta;
   if (delta !== null && typeof delta === "object") {
@@ -505,11 +561,12 @@ async function processChatStreamPayload(
     }
     const text = normalizeTextContent(deltaRecord.content);
     if (text.length > 0) {
+      if (retryGuard !== undefined) retryGuard.unsafe = true;
       recordAccumulatedChars(accumulator, text.length);
       accumulator.content += text;
       await onDelta({ type: "text", text });
     }
-    await applyToolCallDeltas(accumulator, deltaRecord.tool_calls);
+    await applyToolCallDeltas(accumulator, deltaRecord.tool_calls, retryGuard);
     return;
   }
   const message = choiceRecord.message;
@@ -527,11 +584,12 @@ async function processChatStreamPayload(
     }
     const text = normalizeTextContent(messageRecord.content);
     if (text.length > 0) {
+      if (retryGuard !== undefined) retryGuard.unsafe = true;
       recordAccumulatedChars(accumulator, text.length);
       accumulator.content += text;
       await onDelta({ type: "text", text });
     }
-    await applyToolCallDeltas(accumulator, messageRecord.tool_calls);
+    await applyToolCallDeltas(accumulator, messageRecord.tool_calls, retryGuard);
   }
 }
 
@@ -548,10 +606,18 @@ function finalizeResult(accumulator: StreamAccumulator): LlmResult {
       arguments: call.arguments,
     };
   });
+  const refusal = accumulator.refusal !== undefined && accumulator.refusal.trim().length > 0
+    ? accumulator.refusal
+    : undefined;
+  const content = accumulator.content.length > 0
+    ? accumulator.content
+    : refusal ?? "";
   return {
-    content: accumulator.content,
+    content,
     toolCalls,
     finishReason: accumulator.finishReason,
+    ...(refusal === undefined ? {} : { refusal }),
+    ...(accumulator.refusalEmitted ? { refusalEmitted: true } : {}),
     ...(accumulator.usage === undefined ? {} : { usage: accumulator.usage }),
     ...(accumulator.model === undefined ? {} : { model: accumulator.model }),
     ...(accumulator.responseId === undefined ? {} : { responseId: accumulator.responseId }),
@@ -580,6 +646,7 @@ function parseRetryAfter(value: string | null): number | undefined {
 
 function isRetryableError(error: unknown): boolean {
   if (!(error instanceof LlmError)) return false;
+  if (isQuotaOrBillingError(error.code, error.message)) return false;
   if (error.retryable) return true;
   if (error.status === undefined) return false;
   return (
@@ -1157,6 +1224,7 @@ async function runChatOnce(
   tools: ToolDefinition[],
   signal: AbortSignal,
   onDelta: (delta: LlmDelta) => void | Promise<void>,
+  retryGuard?: RetryGuard,
 ): Promise<LlmResult> {
   const idle = createIdleTimeout(config.requestTimeoutMs);
   const timeoutSignal = idle.signal;
@@ -1182,7 +1250,7 @@ async function runChatOnce(
           MAX_NON_STREAM_BODY_CHARS,
         );
         const payload = parseJsonPayload(text);
-        await processChatStreamPayload(payload, accumulator, onDelta);
+        await processChatStreamPayload(payload, accumulator, onDelta, retryGuard);
         return finalizeResult(accumulator);
       } catch (error) {
         if (signal.aborted) throw abortError();
@@ -1206,7 +1274,7 @@ async function runChatOnce(
         } catch (error) {
           throw new LlmError(`Model stream sent invalid JSON: ${errorMessage(error)}`);
         }
-        await processChatStreamPayload(payload, accumulator, onDelta);
+        await processChatStreamPayload(payload, accumulator, onDelta, retryGuard);
       },
       idle,
     );
@@ -1349,6 +1417,43 @@ function responseOutputHasRefusal(item: Record<string, unknown>): boolean {
   return Array.isArray(item.content) && item.content.some((part) => isRecord(part) && part.type === "refusal");
 }
 
+function responseOutputRefusalText(item: Record<string, unknown>): string {
+  if (!Array.isArray(item.content)) return "";
+  const parts: string[] = [];
+  for (const part of item.content) {
+    if (!isRecord(part) || part.type !== "refusal") continue;
+    if (typeof part.refusal === "string" && part.refusal.length > 0) parts.push(part.refusal);
+    else if (typeof part.text === "string" && part.text.length > 0) parts.push(part.text);
+  }
+  return parts.join("");
+}
+
+async function emitRefusalText(
+  accumulator: StreamAccumulator,
+  text: string,
+  onDelta: (delta: LlmDelta) => void | Promise<void>,
+  retryGuard?: RetryGuard,
+): Promise<void> {
+  if (text.length === 0) return;
+  if (retryGuard !== undefined) retryGuard.unsafe = true;
+  const separator = accumulator.content.length > 0 && !accumulator.refusalEmitted ? "\n\n" : "";
+  accumulator.refusalEmitted = true;
+  await onDelta({ type: "text", text: `${separator}${text}` });
+}
+
+function recordRefusalText(accumulator: StreamAccumulator, text: string, append: boolean): void {
+  if (text.length === 0) return;
+  if (append) {
+    recordAccumulatedChars(accumulator, text.length);
+    accumulator.refusal = (accumulator.refusal ?? "") + text;
+    return;
+  }
+  if ((accumulator.refusal ?? "").length === 0) {
+    recordAccumulatedChars(accumulator, text.length);
+    accumulator.refusal = text;
+  }
+}
+
 function responseOutputSummary(item: Record<string, unknown>): string {
   if (!Array.isArray(item.summary)) return "";
   const parts: string[] = [];
@@ -1366,6 +1471,7 @@ function applyCompletedResponsesOutput(
     emitFinalText: false,
     emitFinalThought: false,
   },
+  retryGuard?: RetryGuard,
 ): Promise<void> {
   return (async () => {
     if (typeof response.model === "string" && response.model.length > 0) accumulator.model = response.model;
@@ -1380,25 +1486,35 @@ function applyCompletedResponsesOutput(
       accumulator.outputItems = response.output;
     }
     if (isRecord(response.error) && typeof response.error.message === "string") {
+      const code = typeof response.error.code === "string" ? response.error.code : undefined;
+      const status = readStreamErrorStatus(response.error);
       throw new LlmError(`Model response error: ${response.error.message}`, {
-        ...(typeof response.error.code === "string" ? { code: response.error.code } : {}),
+        ...(status === undefined ? {} : { status }),
+        ...(code === undefined ? {} : { code }),
+        ...(isTransientStreamError(code, response.error.message, status) ? { retryable: true } : {}),
       });
     }
     const output = Array.isArray(response.output) ? response.output : [];
     const messages: string[] = [];
+    const refusals: string[] = [];
     const calls: PartialToolCall[] = [];
     const orderedDeltas: LlmDelta[] = [];
     let refused = false;
     for (const rawItem of output) {
       if (!isRecord(rawItem)) continue;
       if (rawItem.type === "message") {
-        refused ||= responseOutputHasRefusal(rawItem);
+        if (responseOutputHasRefusal(rawItem)) {
+          refused = true;
+          const refusalText = responseOutputRefusalText(rawItem);
+          if (refusalText.length > 0) refusals.push(refusalText);
+        }
         const text = responseOutputText(rawItem);
         if (text.length > 0) {
           messages.push(text);
           orderedDeltas.push({ type: "text", text });
         }
       } else if (rawItem.type === "function_call") {
+        if (retryGuard !== undefined) retryGuard.unsafe = true;
         const id =
           typeof rawItem.call_id === "string" && rawItem.call_id.length > 0
             ? rawItem.call_id
@@ -1418,6 +1534,9 @@ function applyCompletedResponsesOutput(
         if (summary.length > 0) orderedDeltas.push({ type: "thought", text: summary });
       }
     }
+    if (refused && retryGuard !== undefined) retryGuard.unsafe = true;
+    const finalRefusal = refusals.join("");
+    if (finalRefusal.length > 0) recordRefusalText(accumulator, finalRefusal, false);
     const finalText = messages.join("");
     if (finalText.length > 0) accumulator.content = finalText;
     if (calls.length > MAX_TOOL_CALL_ENTRIES) {
@@ -1431,7 +1550,16 @@ function applyCompletedResponsesOutput(
     for (const delta of orderedDeltas) {
       if (delta.type === "text" && !options.emitFinalText) continue;
       if (delta.type === "thought" && !options.emitFinalThought) continue;
+      if (delta.type === "text" && retryGuard !== undefined) retryGuard.unsafe = true;
       await onDelta(delta);
+    }
+    if (
+      options.emitFinalText &&
+      !accumulator.refusalEmitted &&
+      accumulator.refusal !== undefined &&
+      accumulator.refusal.length > 0
+    ) {
+      await emitRefusalText(accumulator, accumulator.refusal, onDelta, retryGuard);
     }
     if (typeof response.status === "string" && response.status === "incomplete") {
       accumulator.finishReason = "length";
@@ -1451,19 +1579,41 @@ async function processResponsesStreamEvent(
   callsByItemId: Map<string, number>,
   nextCallIndex: { value: number },
   onDelta: (delta: LlmDelta) => void | Promise<void>,
+  retryGuard?: RetryGuard,
 ): Promise<boolean> {
   if (!isRecord(payload)) return false;
   const type = typeof payload.type === "string" ? payload.type : "";
   if (type === "response.output_text.delta") {
     if (typeof payload.delta === "string" && payload.delta.length > 0) {
+      if (retryGuard !== undefined) retryGuard.unsafe = true;
       recordAccumulatedChars(accumulator, payload.delta.length);
       accumulator.content += payload.delta;
       await onDelta({ type: "text", text: payload.delta });
     }
     return false;
   }
-  if (type === "response.refusal.delta" || type === "response.refusal.done") {
+  if (type === "response.refusal.delta") {
+    if (retryGuard !== undefined) retryGuard.unsafe = true;
     accumulator.finishReason = "content_filter";
+    if (typeof payload.delta === "string" && payload.delta.length > 0) {
+      recordRefusalText(accumulator, payload.delta, true);
+      await emitRefusalText(accumulator, payload.delta, onDelta, retryGuard);
+    }
+    return false;
+  }
+  if (type === "response.refusal.done") {
+    if (retryGuard !== undefined) retryGuard.unsafe = true;
+    accumulator.finishReason = "content_filter";
+    if (
+      typeof payload.refusal === "string" &&
+      payload.refusal.length > 0 &&
+      (accumulator.refusal ?? "").length === 0
+    ) {
+      recordRefusalText(accumulator, payload.refusal, false);
+      if (!accumulator.refusalEmitted) {
+        await emitRefusalText(accumulator, payload.refusal, onDelta, retryGuard);
+      }
+    }
     return false;
   }
   if (
@@ -1479,6 +1629,7 @@ async function processResponsesStreamEvent(
   if (type === "response.output_item.added") {
     const item = isRecord(payload.item) ? payload.item : undefined;
     if (item !== undefined && item.type === "function_call") {
+      if (retryGuard !== undefined) retryGuard.unsafe = true;
       const outputIndex =
         typeof payload.output_index === "number" ? payload.output_index : nextCallIndex.value++;
       const entry = getOrCreateCallEntry(accumulator, outputIndex);
@@ -1502,6 +1653,7 @@ async function processResponsesStreamEvent(
     return false;
   }
   if (type === "response.function_call_arguments.delta") {
+    if (retryGuard !== undefined) retryGuard.unsafe = true;
     const outputIndex =
       typeof payload.item_id === "string" && callsByItemId.has(payload.item_id)
         ? callsByItemId.get(payload.item_id)!
@@ -1516,6 +1668,7 @@ async function processResponsesStreamEvent(
     return false;
   }
   if (type === "response.function_call_arguments.done") {
+    if (retryGuard !== undefined) retryGuard.unsafe = true;
     const outputIndex =
       typeof payload.item_id === "string" && callsByItemId.has(payload.item_id)
         ? callsByItemId.get(payload.item_id)!
@@ -1534,9 +1687,18 @@ async function processResponsesStreamEvent(
   if (type === "response.output_item.done") {
     const item = isRecord(payload.item) ? payload.item : undefined;
     if (item?.type === "message" && responseOutputHasRefusal(item)) {
+      if (retryGuard !== undefined) retryGuard.unsafe = true;
       accumulator.finishReason = "content_filter";
+      const refusalText = responseOutputRefusalText(item);
+      if (refusalText.length > 0 && (accumulator.refusal ?? "").length === 0) {
+        recordRefusalText(accumulator, refusalText, false);
+        if (!accumulator.refusalEmitted) {
+          await emitRefusalText(accumulator, refusalText, onDelta, retryGuard);
+        }
+      }
     }
     if (item !== undefined && item.type === "function_call") {
+      if (retryGuard !== undefined) retryGuard.unsafe = true;
       const outputIndex =
         typeof payload.output_index === "number"
           ? payload.output_index
@@ -1571,24 +1733,40 @@ async function processResponsesStreamEvent(
   if (type === "response.completed") {
     if (isRecord(payload.response)) {
       const streamedText = accumulator.content;
-      await applyCompletedResponsesOutput(payload.response, accumulator, onDelta);
+      await applyCompletedResponsesOutput(payload.response, accumulator, onDelta, undefined, retryGuard);
       if (accumulator.content.startsWith(streamedText) && accumulator.content.length > streamedText.length) {
+        if (retryGuard !== undefined) retryGuard.unsafe = true;
         recordAccumulatedChars(accumulator, accumulator.content.length - streamedText.length);
         await onDelta({ type: "text", text: accumulator.content.slice(streamedText.length) });
       }
     } else {
       accumulator.finishReason = accumulator.finishReason ?? "stop";
     }
+    if (
+      !accumulator.refusalEmitted &&
+      accumulator.refusal !== undefined &&
+      accumulator.refusal.length > 0
+    ) {
+      await emitRefusalText(accumulator, accumulator.refusal, onDelta, retryGuard);
+    }
     return true;
   }
   if (type === "response.incomplete") {
     if (isRecord(payload.response)) {
       const streamedText = accumulator.content;
-      await applyCompletedResponsesOutput(payload.response, accumulator, onDelta);
+      await applyCompletedResponsesOutput(payload.response, accumulator, onDelta, undefined, retryGuard);
       if (accumulator.content.startsWith(streamedText) && accumulator.content.length > streamedText.length) {
+        if (retryGuard !== undefined) retryGuard.unsafe = true;
         recordAccumulatedChars(accumulator, accumulator.content.length - streamedText.length);
         await onDelta({ type: "text", text: accumulator.content.slice(streamedText.length) });
       }
+    }
+    if (
+      !accumulator.refusalEmitted &&
+      accumulator.refusal !== undefined &&
+      accumulator.refusal.length > 0
+    ) {
+      await emitRefusalText(accumulator, accumulator.refusal, onDelta, retryGuard);
     }
     accumulator.finishReason = "length";
     return true;
@@ -1600,17 +1778,29 @@ async function processResponsesStreamEvent(
       error !== undefined && typeof error.message === "string"
         ? error.message
         : "Model response failed.";
+    const code = error !== undefined && typeof error.code === "string" ? error.code : undefined;
+    const status = error !== undefined ? readStreamErrorStatus(error) : undefined;
     throw new LlmError(`Model response error: ${message}`, {
-      ...(error !== undefined && typeof error.code === "string" ? { code: error.code } : {}),
+      ...(status === undefined ? {} : { status }),
+      ...(code === undefined ? {} : { code }),
+      ...(isTransientStreamError(code, message, status) ? { retryable: true } : {}),
     });
   }
   if (type === "error") {
     const error = isRecord(payload.error) ? payload.error : payload;
     const message =
       typeof error.message === "string" ? error.message : "Model stream error.";
-    const code = typeof error.code === "string" ? error.code : undefined;
+    const code =
+      typeof error.code === "string"
+        ? error.code
+        : typeof error.type === "string"
+          ? error.type
+          : undefined;
+    const status = readStreamErrorStatus(error);
     throw new LlmError(`Model stream error: ${message}`, {
+      ...(status === undefined ? {} : { status }),
       ...(code === undefined ? {} : { code }),
+      ...(isTransientStreamError(code, message, status) ? { retryable: true } : {}),
     });
   }
   return false;
@@ -1622,6 +1812,7 @@ async function runResponsesOnce(
   tools: ToolDefinition[],
   signal: AbortSignal,
   onDelta: (delta: LlmDelta) => void | Promise<void>,
+  retryGuard?: RetryGuard,
 ): Promise<LlmResult> {
   const idle = createIdleTimeout(config.requestTimeoutMs);
   const timeoutSignal = idle.signal;
@@ -1654,7 +1845,7 @@ async function runResponsesOnce(
         await applyCompletedResponsesOutput(responseObject, accumulator, onDelta, {
           emitFinalText: true,
           emitFinalThought: true,
-        });
+        }, retryGuard);
         return finalizeResult(accumulator);
       } catch (error) {
         if (signal.aborted) throw abortError();
@@ -1684,6 +1875,7 @@ async function runResponsesOnce(
           callsByItemId,
           nextCallIndex,
           onDelta,
+          retryGuard,
         );
       },
       idle,
@@ -1710,18 +1902,18 @@ export async function streamChatCompletion(
   const retries = config.requestRetries ?? 0;
   const baseDelay = config.requestRetryDelayMs ?? 500;
   for (let attempt = 0; ; attempt++) {
-    let emitted = false;
+    const retryGuard: RetryGuard = { unsafe: false };
     const wrappedOnDelta = async (delta: LlmDelta): Promise<void> => {
-      if (delta.text.length > 0) emitted = true;
+      if (delta.type === "text" && delta.text.length > 0) retryGuard.unsafe = true;
       await onDelta(delta);
     };
     try {
       return style === "responses"
-        ? await runResponsesOnce(config, messages, tools, signal, wrappedOnDelta)
-        : await runChatOnce(config, messages, tools, signal, wrappedOnDelta);
+        ? await runResponsesOnce(config, messages, tools, signal, wrappedOnDelta, retryGuard)
+        : await runChatOnce(config, messages, tools, signal, wrappedOnDelta, retryGuard);
     } catch (error) {
       if (signal.aborted) throw abortError();
-      if (attempt >= retries || emitted || !isRetryableError(error)) throw error;
+      if (attempt >= retries || retryGuard.unsafe || !isRetryableError(error)) throw error;
       const waitMs =
         error instanceof LlmError && error.retryAfterMs !== undefined
           ? Math.min(MAX_RETRY_AFTER_MS, Math.max(0, error.retryAfterMs))

@@ -2370,24 +2370,35 @@ async function toolApplyPatch(args: Record<string, unknown>, context: ToolContex
   );
 }
 
-// Uses PowerShell's Continue mode so warnings and native stderr with exit 0 do not
-// abort normal commands, while still propagating a failed final command's exit status.
-// Limitation: matches native PowerShell semantics, so an earlier non-terminating cmdlet
-// error followed by a succeeding cmdlet resets $? (using $Error.Count would falsely
-// fail -ErrorAction SilentlyContinue and caught try/catch blocks).
+// Uses PowerShell's Continue mode and inspects the error stream so warnings,
+// clean-exit native stderr, and silenced cmdlet errors (-ErrorAction
+// SilentlyContinue/Ignore) exit 0, while real PowerShell errors and nonzero
+// native exit codes fail accurately.
 function wrapPowerShellCommand(command: string): string {
   return [
     "$ErrorActionPreference = 'Continue'",
     "$global:LASTEXITCODE = 0",
-    "$__ph_ok = $true",
+    "$script:__ph_ok = $true",
+    "$script:__ph_ps_err = $false",
     "try {",
+    "& {",
     command,
-    "$__ph_ok = $?",
-    "} catch {",
-    "Write-Error $_",
-    "exit 1",
+    "$script:__ph_ok = $?",
+    "} 2>&1 | ForEach-Object {",
+    "if ($_ -is [System.Management.Automation.ErrorRecord]) {",
+    "if ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') { $script:__ph_ps_err = $true }",
+    "[Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
+    "} else {",
+    "$_",
     "}",
-    "if (-not $__ph_ok) { if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; exit 1 }",
+    "}",
+    "} catch {",
+    "$script:__ph_ps_err = $true",
+    "[Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
+    "}",
+    "if ($script:__ph_ps_err) { if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; exit 1 }",
+    "if (-not $script:__ph_ok -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+    "exit 0",
   ].join("\n");
 }
 

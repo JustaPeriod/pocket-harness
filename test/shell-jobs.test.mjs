@@ -386,8 +386,9 @@ test("foreground shell timeout fallback reports unconfirmed termination when a d
     assert.equal(result.isError, true);
     assert.equal(result.rawOutput.timedOut, true);
     assert.equal(result.rawOutput.terminationUnconfirmed, true);
-    assert.equal(result.rawOutput.exitCode, 0);
-    assert.match(result.output, /exit code: 0/);
+    const expectedExit = shell.kind === "powershell" ? 1 : 0;
+    assert.equal(result.rawOutput.exitCode, expectedExit);
+    assert.match(result.output, new RegExp(`exit code: ${expectedExit}`));
     assert.match(result.output, /timed out after 1000 ms; termination could not be confirmed/i);
     assert.doesNotMatch(result.output, /was terminated/i);
     assert.match(result.output, /PARENT_EXITED/);
@@ -403,6 +404,43 @@ test("foreground shell timeout fallback reports unconfirmed termination when a d
         }
       }
     }
+    removeDir(root);
+    removeDir(dataDir);
+  }
+});
+
+test("PowerShell wrapper preserves native exit codes and distinguishes silenced from real PowerShell errors", async () => {
+  const shell = detectShell();
+  if (shell.kind !== "powershell") return;
+  const root = tempDir("pwsh-status-ws");
+  const dataDir = tempDir("pwsh-status-data");
+  try {
+    const context = {
+      workspace: new Workspace(root),
+      config: makeConfig(dataDir, { shellTimeoutMs: 5000 }),
+      signal: new AbortController().signal,
+    };
+    const cases = [
+      ["Get-Item 'Z:\\definitely-missing-ph' -ErrorAction SilentlyContinue", 0, false],
+      ["Get-Item 'Z:\\definitely-missing-ph' -ErrorAction Ignore", 0, false],
+      ["$ErrorActionPreference = 'SilentlyContinue'; Get-Item 'Z:\\definitely-missing-ph'", 0, false],
+      ["Write-Error 'silenced' -ErrorAction SilentlyContinue", 0, false],
+      ["cmd /c exit 2; if ($LASTEXITCODE -ne 0) { Write-Output 'checked' }", 0, false],
+      ["cmd /c 'echo warn 1>&2 & exit 0'", 0, false],
+      ["Get-Item 'Z:\\definitely-missing-ph' 2>$null; Write-Output 'ok'", 0, false],
+      ["try { Get-Item 'Z:\\definitely-missing-ph' -ErrorAction Stop } catch {}", 0, false],
+      ["cmd /c exit 3", 3, true],
+      ["cmd /c 'echo boom 1>&2 & exit 4'", 4, true],
+      ["Get-Item 'Z:\\definitely-missing-ph'", 1, true],
+      ["Write-Error 'real error'", 1, true],
+      ["Get-Item 'Z:\\definitely-missing-ph'; Write-Output 'after'", 1, true],
+    ];
+    for (const [command, expectedExit, expectedError] of cases) {
+      const result = await executeTool("shell", { command }, context);
+      assert.equal(result.rawOutput.exitCode, expectedExit, `${command}: ${result.output}`);
+      assert.equal(result.isError, expectedError, `${command}: ${result.output}`);
+    }
+  } finally {
     removeDir(root);
     removeDir(dataDir);
   }

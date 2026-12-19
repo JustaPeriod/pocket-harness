@@ -636,19 +636,30 @@ function modelSelectOptions(
   return options;
 }
 
+interface PendingConfigChanges {
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  fullAccess?: boolean;
+  models: readonly CatalogModel[];
+}
+
 function configOptionsForSession(
   models: readonly CatalogModel[],
   session: AgentSession,
+  pending?: PendingConfigChanges,
 ): acp.SessionConfigOption[] {
+  const effectiveModel = pending?.model ?? session.model;
+  const effectiveEffort = pending?.reasoningEffort ?? session.reasoningEffort;
+  const effectiveFullAccess = pending?.fullAccess ?? (session.fullAccess === true);
   const configOptions: acp.SessionConfigOption[] = [];
-  const modelOptions = modelSelectOptions(models, session.model);
-  if (modelOptions.length > 0 && session.model.length > 0) {
+  const modelOptions = modelSelectOptions(models, effectiveModel);
+  if (modelOptions.length > 0 && effectiveModel.length > 0) {
     configOptions.push({
       id: "model",
       name: "Model",
       category: "model",
       type: "select",
-      currentValue: session.model,
+      currentValue: effectiveModel,
       options: modelOptions,
     });
   }
@@ -657,7 +668,7 @@ function configOptionsForSession(
     name: "Reasoning effort",
     category: "thought_level",
     type: "select",
-    currentValue: session.reasoningEffort,
+    currentValue: effectiveEffort,
     options: REASONING_EFFORTS.map((effort) => ({
       value: effort,
       name: EFFORT_LABELS[effort],
@@ -668,7 +679,7 @@ function configOptionsForSession(
     name: "Access mode",
     category: "mode",
     type: "select",
-    currentValue: session.fullAccess === true ? "full_access" : "default",
+    currentValue: effectiveFullAccess ? "full_access" : "default",
     options: [
       { value: "default", name: "Workspace (ask permission)" },
       { value: "full_access", name: "Full access" },
@@ -851,17 +862,23 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   const mcpManager = new McpManager((message) => debugLog(config, message));
   void catalog.ensureLoaded();
   const sessions = new Map<string, AgentSession>();
+  const pendingConfigChanges = new Map<string, PendingConfigChanges>();
+  const pendingCatalogModels = new Map<string, CatalogModel[]>();
   let activeClient: acp.AgentContext | undefined;
   catalog.setUpdatedListener((models) => {
     const client = activeClient;
     if (client === undefined) return;
     for (const session of sessions.values()) {
-      applyModelMetadata(session, config, models);
+      if (activePrompts.has(session.id)) {
+        pendingCatalogModels.set(session.id, models);
+      } else {
+        applyModelMetadata(session, config, models);
+      }
       void client.notify("session/update", {
         sessionId: session.id,
         update: {
           sessionUpdate: "config_option_update",
-          configOptions: configOptionsForSession(models, session),
+          configOptions: configOptionsForSession(models, session, pendingConfigChanges.get(session.id)),
         },
       } as never).catch((error: unknown) => {
         debugLog(config, `Could not publish refreshed catalog options: ${errorMessage(error)}`);
@@ -1114,6 +1131,8 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
 
   const closeSession = (sessionId: string): boolean => {
     const wasVisible = cancelSuggestions(sessionId);
+    pendingConfigChanges.delete(sessionId);
+    pendingCatalogModels.delete(sessionId);
     const active = sessions.get(sessionId);
     if (active !== undefined) core.cancelBackgroundWork(active);
     activePrompts.get(sessionId)?.controller.abort();
@@ -1435,8 +1454,15 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     }))
     .onRequest("session/set_config_option", async (context) => {
       const { sessionId, configId, value } = context.params;
+      ensureNotSubagent(sessionId);
+      ensureNoSessionTransition(sessionId);
       const models = await catalog.ensureLoaded();
       const session = getSession(sessionId);
+      const existingPending = pendingConfigChanges.get(sessionId);
+      const currentModel = existingPending?.model ?? session.model;
+      let nextModel: string | undefined;
+      let nextEffort: ReasoningEffort | undefined;
+      let nextFullAccess: boolean | undefined;
       if (configId === "model") {
         if (typeof value !== "string" || value.trim().length === 0) {
           throw acp.RequestError.invalidParams(
@@ -1445,14 +1471,13 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           );
         }
         const allowed = models.some((model) => model.id === value);
-        if (!allowed && value !== session.model) {
+        if (!allowed && value !== session.model && value !== currentModel) {
           throw acp.RequestError.invalidParams(
             { configId, value, allowedValues: models.map((model) => model.id) },
             `Unknown model: ${value}`,
           );
         }
-        core.setSessionModel(session, value);
-        applyModelMetadata(session, config, models);
+        nextModel = value;
       } else if (configId === "reasoning_effort") {
         if (typeof value !== "string") {
           throw acp.RequestError.invalidParams(
@@ -1467,7 +1492,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
             `Unsupported reasoning effort: ${value}`,
           );
         }
-        session.reasoningEffort = effort;
+        nextEffort = effort;
       } else if (configId === "access_mode") {
         if (value !== "default" && value !== "full_access") {
           throw acp.RequestError.invalidParams(
@@ -1475,12 +1500,32 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
             `Unsupported access mode: ${String(value)}`,
           );
         }
-        core.setSessionFullAccess(session, value === "full_access");
+        nextFullAccess = value === "full_access";
       } else {
         throw acp.RequestError.invalidParams(
           { configId },
           `Unknown session config option: ${configId}`,
         );
+      }
+      if (activePrompts.has(sessionId)) {
+        const pending: PendingConfigChanges = {
+          ...(existingPending ?? { models }),
+          models,
+          ...(nextModel === undefined ? {} : { model: nextModel }),
+          ...(nextEffort === undefined ? {} : { reasoningEffort: nextEffort }),
+          ...(nextFullAccess === undefined ? {} : { fullAccess: nextFullAccess }),
+        };
+        pendingConfigChanges.set(sessionId, pending);
+        debugLog(config, `session/set_config_option ${sessionId} ${configId}=${String(value)} (queued for next turn)`);
+        return { configOptions: configOptionsForSession(models, session, pending) };
+      }
+      if (nextModel !== undefined) {
+        core.setSessionModel(session, nextModel);
+        applyModelMetadata(session, config, models);
+      } else if (nextEffort !== undefined) {
+        session.reasoningEffort = nextEffort;
+      } else if (nextFullAccess !== undefined) {
+        core.setSessionFullAccess(session, nextFullAccess);
       }
       debugLog(config, `session/set_config_option ${sessionId} ${configId}=${String(value)}`);
       core.persistSession(session);
@@ -1544,6 +1589,53 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       } finally {
         context.signal.removeEventListener("abort", abortFromRequest);
         if (activePrompts.get(sessionId)?.controller === controller) {
+          const pending = pendingConfigChanges.get(sessionId);
+          pendingConfigChanges.delete(sessionId);
+          const refreshedModels = pendingCatalogModels.get(sessionId);
+          pendingCatalogModels.delete(sessionId);
+          if (session.deleted !== true && sessions.get(sessionId) === session) {
+            if (pending !== undefined || refreshedModels !== undefined) {
+              const latestModels = refreshedModels ?? pending?.models ?? [];
+              let changed = false;
+              if (pending?.model !== undefined) {
+                core.setSessionModel(session, pending.model);
+                applyModelMetadata(session, config, latestModels);
+                changed = true;
+              } else if (refreshedModels !== undefined) {
+                applyModelMetadata(session, config, latestModels);
+              }
+              if (pending?.reasoningEffort !== undefined) {
+                session.reasoningEffort = pending.reasoningEffort;
+                changed = true;
+              }
+              if (pending?.fullAccess !== undefined) {
+                core.setSessionFullAccess(session, pending.fullAccess);
+                changed = true;
+              }
+              if (changed) {
+                try {
+                  core.persistSession(session);
+                } catch (error) {
+                  debugLog(config, `Could not save deferred config changes for ${sessionId}: ${errorMessage(error)}`);
+                }
+              }
+              if (pending?.model !== undefined && session.contextUsedTokens !== undefined) {
+                void context.client.notify("session/update", {
+                  sessionId,
+                  update: {
+                    sessionUpdate: "usage_update",
+                    used: Math.max(0, Math.round(session.contextUsedTokens)),
+                    size: Math.max(
+                      1,
+                      Math.round(effectiveContextWindow(config.contextWindow, session.contextWindow)),
+                    ),
+                  },
+                }).catch((error: unknown) => {
+                  debugLog(config, `Could not publish deferred usage update: ${errorMessage(error)}`);
+                });
+              }
+            }
+          }
           activePrompts.delete(sessionId);
         }
       }
@@ -1622,6 +1714,8 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       }
       activePrompts.get(sessionId)?.controller.abort();
       const wasVisible = cancelSuggestions(sessionId);
+      pendingConfigChanges.delete(sessionId);
+      pendingCatalogModels.delete(sessionId);
       sessions.delete(sessionId);
       mcpActiveSessions.delete(sessionId);
       cursorDeliveries.delete(sessionId);
@@ -1811,6 +1905,8 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       activePrompts.clear();
       for (const session of sessions.values()) core.cancelBackgroundWork(session);
       sessions.clear();
+      pendingConfigChanges.clear();
+      pendingCatalogModels.clear();
       cursorDeliveries.clear();
       mcpActiveSessions.clear();
       mcpManager.closeAll();
