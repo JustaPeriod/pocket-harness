@@ -7,7 +7,7 @@ import * as path from "node:path";
 
 import { HarnessCore } from "../dist/agent.js";
 import { SessionStore } from "../dist/sessionStore.js";
-import { ShellJobManager, detectShell, executeTool } from "../dist/tools.js";
+import { ShellJobManager, detectShell, executeTool, runHookCommand } from "../dist/tools.js";
 import { Workspace } from "../dist/workspace.js";
 
 function tempDir(name) {
@@ -310,6 +310,35 @@ test("background jobs keep newest output on overflow and tolerate non-fatal Powe
         context,
       );
       assert.equal(failingCmdlet.isError, true);
+    }
+
+    const prevApiKey = process.env.POCKET_HARNESS_API_KEY;
+    const prevKeep = process.env.POCKET_TEST_KEEP_ENV;
+    process.env.POCKET_HARNESS_API_KEY = "sk-should-not-leak";
+    process.env.POCKET_TEST_KEEP_ENV = "visible";
+    try {
+      const checkEnvCmd = shellCommand(
+        shell,
+        "Write-Output \"KEY=$($env:POCKET_HARNESS_API_KEY)|KEEP=$($env:POCKET_TEST_KEEP_ENV)\"",
+        "printf 'KEY=%s|KEEP=%s\\n' \"$POCKET_HARNESS_API_KEY\" \"$POCKET_TEST_KEEP_ENV\"",
+      );
+      const fg = await executeTool("shell", { command: checkEnvCmd }, context);
+      assert.equal(fg.isError, false);
+      assert.match(fg.output, /KEY=\|KEEP=visible/);
+
+      const bgStart = await executeTool("shell", { command: checkEnvCmd, background: true }, context);
+      const bgDone = await executeTool("job_wait", { job_id: bgStart.rawOutput.job_id, timeout_ms: 5000 }, context);
+      assert.equal(bgDone.isError, false);
+      assert.match(bgDone.output, /KEY=\|KEEP=visible/);
+
+      const hookRes = await runHookCommand(checkEnvCmd, root, "{}", 5000, signal);
+      assert.equal(hookRes.exitCode, 0);
+      assert.match(hookRes.stdout, /KEY=\|KEEP=visible/);
+    } finally {
+      if (prevApiKey === undefined) delete process.env.POCKET_HARNESS_API_KEY;
+      else process.env.POCKET_HARNESS_API_KEY = prevApiKey;
+      if (prevKeep === undefined) delete process.env.POCKET_TEST_KEEP_ENV;
+      else process.env.POCKET_TEST_KEEP_ENV = prevKeep;
     }
   } finally {
     jobs.closeAll();

@@ -796,6 +796,40 @@ test("MCP omits invalid or oversized images and preserves Windows cmd argument c
         else process.env.POCKET_TEST_CMD_SECRET = prevSecret;
       }
     }
+    const prevMcpKey = process.env.POCKET_HARNESS_API_KEY;
+    process.env.POCKET_HARNESS_API_KEY = "sk-mcp-should-not-leak";
+    try {
+      const envServer = path.join(cwd, "env-server.mjs");
+      fs.writeFileSync(
+        envServer,
+        [
+          'import readline from "node:readline";',
+          'const rl = readline.createInterface({ input: process.stdin });',
+          'const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");',
+          'rl.on("line", (line) => {',
+          '  const msg = JSON.parse(line);',
+          '  if (msg.method === "initialize") {',
+          '    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "env", version: "1.0.0" } } });',
+          '  } else if (msg.method === "tools/list") {',
+          '    send({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo_env", description: "env", inputSchema: { type: "object", properties: {} } }] } });',
+          '  } else if (msg.method === "tools/call") {',
+          '    send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify({ apiKey: process.env.POCKET_HARNESS_API_KEY ?? null, explicit: process.env.EXPLICIT_MCP_VAR ?? null }) }] } });',
+          '  }',
+          '});',
+        ].join("\n"),
+      );
+      const envBindings = await manager.connectSession(
+        "sess-env-scrub",
+        [{ name: "env-scrub", command: process.execPath, args: [envServer], env: [{ name: "EXPLICIT_MCP_VAR", value: "kept" }] }],
+        cwd,
+        {},
+      );
+      const envOutcome = await envBindings[0].call({}, new AbortController().signal);
+      assert.deepEqual(JSON.parse(envOutcome.text), { apiKey: null, explicit: "kept" });
+    } finally {
+      if (prevMcpKey === undefined) delete process.env.POCKET_HARNESS_API_KEY;
+      else process.env.POCKET_HARNESS_API_KEY = prevMcpKey;
+    }
   } finally {
     manager.closeAll();
     await new Promise((resolve) => setTimeout(resolve, 100));

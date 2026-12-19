@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 import { abortError } from "./abort.js";
+import { buildChildEnv } from "./config.js";
 import { isValidAttachmentData } from "./sessionStore.js";
 import { TOOL_DEFINITIONS, truncateMiddle } from "./tools.js";
 import type {
@@ -245,6 +246,7 @@ function terminateProcessTree(pid: number | undefined): void {
   if (pid === undefined) return;
   if (process.platform === "win32") {
     spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+      env: buildChildEnv(process.env),
       stdio: "ignore",
       windowsHide: true,
     });
@@ -265,7 +267,7 @@ function spawnMcpProcess(
   spec: McpStdioServerSpec,
   cwd: string,
 ): ChildProcessWithoutNullStreams {
-  const environment: NodeJS.ProcessEnv = { ...process.env };
+  const environment: NodeJS.ProcessEnv = buildChildEnv(process.env);
   for (const entry of spec.env) {
     environment[entry.name] = entry.value;
   }

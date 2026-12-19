@@ -34,6 +34,19 @@ test("JSON dataDir is honored, validated, and overridden by the environment", ()
     assert.deepEqual(trusted.config.trustedExtensionDirs, [path.join(root, "one"), path.join(root, "two")]);
     const badTrusted = run({ POCKET_HARNESS_TRUSTED_EXTENSION_DIRS: "[not valid json" });
     assert.ok(badTrusted.issues.some((issue) => issue.includes("POCKET_HARNESS_TRUSTED_EXTENSION_DIRS")));
+
+    fs.writeFileSync(path.join(root, ".env"), "DOTENV_SECRET_KEY=top-secret\nPOCKET_HARNESS_API_KEY=dotenv-api-key\n");
+    const envScript = `import { loadConfig, buildChildEnv } from ${JSON.stringify(pathToFileURL(path.join(dist, "config.js")).href)}; loadConfig(); console.log(JSON.stringify(buildChildEnv()));`;
+    const childEnvResult = spawnSync(process.execPath, ["--input-type=module", "-e", envScript], {
+      env: { ...env, POCKET_HARNESS_EXTRA_HEADERS: '{"X-Key":"secret"}', KEEP_ME: "yes" },
+      encoding: "utf8",
+    });
+    assert.equal(childEnvResult.status, 0, childEnvResult.stderr);
+    const scrubbed = JSON.parse(childEnvResult.stdout);
+    assert.equal(scrubbed.POCKET_HARNESS_API_KEY, undefined);
+    assert.equal(scrubbed.POCKET_HARNESS_EXTRA_HEADERS, undefined);
+    assert.equal(scrubbed.DOTENV_SECRET_KEY, undefined);
+    assert.equal(scrubbed.KEEP_ME, "yes");
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }

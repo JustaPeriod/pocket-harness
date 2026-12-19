@@ -6,6 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 import * as vm from "node:vm";
 
 import { abortError, isAbortError, throwIfAborted } from "./abort.js";
+import { buildChildEnv } from "./config.js";
 import { loadSkill } from "./extensibility.js";
 import { compilePathGlob, walkGitIgnoredFiles } from "./gitignore.js";
 import type {
@@ -2152,6 +2153,7 @@ function terminateProcessTree(pid: number | undefined): void {
   if (pid === undefined) return;
   if (process.platform === "win32") {
     spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+      env: buildChildEnv(process.env),
       stdio: "ignore",
       windowsHide: true,
     });
@@ -2195,7 +2197,7 @@ export async function runHookCommand(
     const stderrDecoder = new StringDecoder("utf8");
     const child = spawn(shell.executable, [...shell.argsPrefix, script], {
       cwd,
-      env: process.env,
+      env: buildChildEnv(process.env),
       windowsHide: true,
       detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
@@ -2314,7 +2316,7 @@ export class ShellJobManager {
     const id = `job_${this.nextId++}`;
     const child = spawn(shell.executable, [...shell.argsPrefix, script], {
       cwd,
-      env: process.env,
+      env: buildChildEnv(process.env),
       windowsHide: true,
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
@@ -2552,7 +2554,7 @@ async function runShellCommand(
 
     const child = spawn(shell.executable, [...shell.argsPrefix, script], {
       cwd: context.workspace.cwd,
-      env: process.env,
+      env: buildChildEnv(process.env),
       windowsHide: true,
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],

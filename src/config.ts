@@ -153,6 +153,23 @@ function parseBoolean(value: string): boolean | undefined {
   return undefined;
 }
 
+const loadedDotEnvKeys = new Set<string>();
+
+function normalizeDotEnvKey(key: string): string {
+  return process.platform === "win32" ? key.toUpperCase() : key;
+}
+
+export function buildChildEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const result: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (value === undefined) continue;
+    if (key.toUpperCase().startsWith("POCKET_HARNESS_")) continue;
+    if (loadedDotEnvKeys.has(normalizeDotEnvKey(key))) continue;
+    result[key] = value;
+  }
+  return result;
+}
+
 function loadDotEnv(filePath: string, loaded: string[]): void {
   if (!fs.existsSync(filePath)) return;
   let text: string;
@@ -178,7 +195,10 @@ function loadDotEnv(filePath: string, loaded: string[]): void {
       const commentAt = value.indexOf(" #");
       if (commentAt >= 0) value = value.slice(0, commentAt).trimEnd();
     }
-    if (process.env[key] === undefined) process.env[key] = value;
+    if (process.env[key] === undefined) {
+      process.env[key] = value;
+      loadedDotEnvKeys.add(normalizeDotEnvKey(key));
+    }
   }
 }
 

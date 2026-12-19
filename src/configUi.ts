@@ -10,6 +10,7 @@ import { renderHtml } from "./configUiPage.js";
 import { streamChatCompletion } from "./llm.js";
 import {
   REASONING_EFFORTS,
+  buildChildEnv,
   parseApiStyle,
   parseCompactionEffortSetting,
   parseModelReasoningEffort,
@@ -1515,16 +1516,19 @@ export function openBrowser(url: string): boolean {
         detached: true,
         stdio: "ignore",
         windowsHide: true,
+        env: buildChildEnv(process.env),
       });
     } else if (process.platform === "darwin") {
       child = spawn("open", [url], {
         detached: true,
         stdio: "ignore",
+        env: buildChildEnv(process.env),
       });
     } else {
       child = spawn("xdg-open", [url], {
         detached: true,
         stdio: "ignore",
+        env: buildChildEnv(process.env),
       });
     }
     child.on("error", () => {

@@ -3,6 +3,8 @@ import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+import { buildChildEnv } from "./config.js";
+
 export interface LockMetadata {
   pid?: number;
   pidIdentity?: string;
@@ -43,7 +45,7 @@ function readProcessIdentity(pid: number): string | undefined {
           "-Command",
           `$p = Get-Process -Id ${pid} -ErrorAction Stop; $p.StartTime.ToUniversalTime().Ticks`,
         ],
-        { encoding: "utf8", timeout: 2_000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
+        { encoding: "utf8", timeout: 2_000, windowsHide: true, env: buildChildEnv(process.env), stdio: ["ignore", "pipe", "ignore"] },
       ).trim();
       return /^\d+$/u.test(out) ? `win32:${out}` : undefined;
     }
