@@ -349,7 +349,8 @@ export class ModelCatalog implements CatalogLookup {
       if (models.length >= this.maxModels) break;
     }
     if (models.length === 0) {
-      throw new Error("The endpoint returned no chat-completions models.");
+      const apiLabel = this.config.apiStyle === "responses" ? "responses" : "chat-completions";
+      throw new Error(`The endpoint returned no ${apiLabel} models.`);
     }
     return this.normalizeModels(models);
   }

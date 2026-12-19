@@ -329,14 +329,15 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
           timeout_ms: {
             type: "integer",
-            minimum: 1000,
-            maximum: 600000,
-            description: "Timeout in milliseconds. Defaults to the harness shell timeout.",
+            minimum: 0,
+            maximum: 86_400_000,
+            description:
+              "Timeout in milliseconds. Foreground commands default to the harness shell timeout (min 1000, max 600000). Background jobs have no timeout by default (0 disables timeout; max 86400000).",
           },
           background: {
             type: "boolean",
             description:
-              "Start the command as a background job and return immediately. Use job_wait, job_output, job_kill, or job_list.",
+              "Start the command as a background job and return immediately. Runs without a timeout unless timeout_ms is specified. Use job_wait, job_output, job_kill, or job_list.",
           },
         },
         required: ["command"],
@@ -2125,17 +2126,25 @@ async function toolApplyPatch(args: Record<string, unknown>, context: ToolContex
   );
 }
 
+// Uses PowerShell's Continue mode so warnings and native stderr with exit 0 do not
+// abort normal commands, while still propagating non-zero $LASTEXITCODE and final $?.
+// Limitation: matches native PowerShell semantics, so an earlier non-terminating cmdlet
+// error followed by a succeeding cmdlet resets $? (using $Error.Count would falsely
+// fail -ErrorAction SilentlyContinue and caught try/catch blocks).
 function wrapPowerShellCommand(command: string): string {
   return [
-    "$ErrorActionPreference = 'Stop'",
+    "$ErrorActionPreference = 'Continue'",
     "$global:LASTEXITCODE = 0",
+    "$__ph_ok = $true",
     "try {",
     command,
+    "$__ph_ok = $?",
     "} catch {",
     "Write-Error $_",
     "exit 1",
     "}",
     "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+    "if (-not $__ph_ok) { exit 1 }",
   ].join("\n");
 }
 
@@ -2280,11 +2289,12 @@ interface ManagedShellJob {
   stderrTruncated: boolean;
   timedOut: boolean;
   killRequested: boolean;
-  timer: NodeJS.Timeout;
+  timer: NodeJS.Timeout | undefined;
   waiters: Set<() => void>;
 }
 
 const MAX_JOB_STREAM_CHARS = 200_000;
+const MAX_BACKGROUND_JOB_TIMEOUT_MS = 86_400_000;
 
 export class ShellJobManager {
   private readonly jobs = new Map<string, ManagedShellJob>();
@@ -2323,41 +2333,36 @@ export class ShellJobManager {
       stderrTruncated: false,
       timedOut: false,
       killRequested: false,
-      timer: setTimeout(() => {
-        if (job.status !== "running") return;
-        job.timedOut = true;
-        terminateProcessTree(child.pid);
-        if (job.status === "running") {
-          job.status = "timed_out";
-          job.finishedAt = new Date().toISOString();
-          this.resolveWaiters(job);
-        }
-      }, timeoutMs),
+      timer:
+        timeoutMs > 0
+          ? setTimeout(() => {
+              if (job.status !== "running") return;
+              job.timedOut = true;
+              terminateProcessTree(child.pid);
+              if (job.status === "running") {
+                job.status = "timed_out";
+                job.finishedAt = new Date().toISOString();
+                this.resolveWaiters(job);
+              }
+            }, timeoutMs)
+          : undefined,
       waiters: new Set(),
     };
-    job.timer.unref?.();
+    job.timer?.unref?.();
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
     const appendText = (stream: "stdout" | "stderr", text: string): void => {
       if (text.length === 0) return;
       if (stream === "stdout") {
-        if (job.stdout.length >= MAX_JOB_STREAM_CHARS) {
-          job.stdoutTruncated = true;
-          return;
-        }
         job.stdout += text;
         if (job.stdout.length > MAX_JOB_STREAM_CHARS) {
-          job.stdout = job.stdout.slice(0, MAX_JOB_STREAM_CHARS);
+          job.stdout = job.stdout.slice(-MAX_JOB_STREAM_CHARS);
           job.stdoutTruncated = true;
         }
       } else {
-        if (job.stderr.length >= MAX_JOB_STREAM_CHARS) {
-          job.stderrTruncated = true;
-          return;
-        }
         job.stderr += text;
         if (job.stderr.length > MAX_JOB_STREAM_CHARS) {
-          job.stderr = job.stderr.slice(0, MAX_JOB_STREAM_CHARS);
+          job.stderr = job.stderr.slice(-MAX_JOB_STREAM_CHARS);
           job.stderrTruncated = true;
         }
       }
@@ -2377,7 +2382,7 @@ export class ShellJobManager {
       if (stdoutTail.length > 0) appendText("stdout", stdoutTail);
       const stderrTail = stderrDecoder.end();
       if (stderrTail.length > 0) appendText("stderr", stderrTail);
-      clearTimeout(job.timer);
+      if (job.timer !== undefined) clearTimeout(job.timer);
       job.exitCode = code ?? (signal ? 128 : null);
       if (job.status === "running") {
         if (job.killRequested) job.status = "killed";
@@ -2461,7 +2466,7 @@ export class ShellJobManager {
     const job = this.jobs.get(id);
     if (job === undefined || job.status !== "running" || job.killRequested) return false;
     job.killRequested = true;
-    clearTimeout(job.timer);
+    if (job.timer !== undefined) clearTimeout(job.timer);
     terminateProcessTree(job.pid);
     const fallback = setTimeout(() => {
       if (job.status !== "running") return;
@@ -2475,7 +2480,7 @@ export class ShellJobManager {
 
   closeAll(): void {
     for (const job of this.jobs.values()) {
-      clearTimeout(job.timer);
+      if (job.timer !== undefined) clearTimeout(job.timer);
       if (job.status === "running") {
         job.status = "killed";
         job.finishedAt = new Date().toISOString();
@@ -2495,11 +2500,17 @@ function formatJobResult(job: ShellJobSnapshot): ToolResult {
   ];
   if (job.exitCode !== null) lines.push(`exit code: ${job.exitCode}`);
   if (job.status === "running") lines.push("(job is still running)");
+  const stdoutBody = job.stdoutTruncated
+    ? job.stdout.slice(-20_000)
+    : truncateMiddle(job.stdout, 20_000);
+  const stderrBody = job.stderrTruncated
+    ? job.stderr.slice(-20_000)
+    : truncateMiddle(job.stderr, 20_000);
   lines.push(
-    `stdout:\n${truncateMiddle(job.stdout, 20_000) || "(empty)"}${job.stdoutTruncated ? "\n(stdout truncated)" : ""}`,
+    `stdout:\n${stdoutBody || "(empty)"}${job.stdoutTruncated ? "\n(earlier stdout truncated)" : ""}`,
   );
   lines.push(
-    `stderr:\n${truncateMiddle(job.stderr, 20_000) || "(empty)"}${job.stderrTruncated ? "\n(stderr truncated)" : ""}`,
+    `stderr:\n${stderrBody || "(empty)"}${job.stderrTruncated ? "\n(earlier stderr truncated)" : ""}`,
   );
   const isError = job.status === "failed" || job.status === "timed_out";
   return {
@@ -2509,8 +2520,10 @@ function formatJobResult(job: ShellJobSnapshot): ToolResult {
       job_id: job.id,
       status: job.status,
       exitCode: job.exitCode,
-      stdout: truncateMiddle(job.stdout, 10_000),
-      stderr: truncateMiddle(job.stderr, 10_000),
+      stdout: job.stdoutTruncated ? job.stdout.slice(-10_000) : truncateMiddle(job.stdout, 10_000),
+      stderr: job.stderrTruncated ? job.stderr.slice(-10_000) : truncateMiddle(job.stderr, 10_000),
+      ...(job.stdoutTruncated ? { stdoutTruncated: true } : {}),
+      ...(job.stderrTruncated ? { stderrTruncated: true } : {}),
     },
   };
 }
@@ -2650,12 +2663,18 @@ async function runShellCommand(
 async function toolShell(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
   const command = requiredString(args, "command");
   if (command.trim().length === 0) throw new Error("Argument \"command\" cannot be empty.");
-  const timeoutMs = integerArg(args, "timeout_ms", {
-    optional: true,
-    min: 1000,
-    max: 600_000,
-  }) ?? context.config.shellTimeoutMs;
   const background = booleanArg(args, "background") ?? false;
+  const timeoutMs = background
+    ? integerArg(args, "timeout_ms", {
+        optional: true,
+        min: 0,
+        max: MAX_BACKGROUND_JOB_TIMEOUT_MS,
+      }) ?? 0
+    : integerArg(args, "timeout_ms", {
+        optional: true,
+        min: 1000,
+        max: 600_000,
+      }) ?? context.config.shellTimeoutMs;
   throwIfAborted(context.signal);
   if (background) {
     if (context.jobs === undefined) {
@@ -3025,31 +3044,223 @@ function resolveSearchResultUrl(href: string, baseUrl: string): string {
   }
 }
 
-function parseWebSearchResults(html: string, baseUrl: string): WebSearchResult[] {
+function stripHtmlTagsLinear(fragment: string): string {
+  let out = "";
+  let pos = 0;
+  while (pos < fragment.length) {
+    const lt = fragment.indexOf("<", pos);
+    if (lt < 0) {
+      out += fragment.slice(pos);
+      break;
+    }
+    const gt = fragment.indexOf(">", lt + 1);
+    if (gt < 0) {
+      out += fragment.slice(pos);
+      break;
+    }
+    out += fragment.slice(pos, lt);
+    if (gt > lt + 1) out += " ";
+    pos = gt + 1;
+  }
+  return out;
+}
+
+function stripHtmlText(fragment: string): string {
+  return normalizeHtmlLines(decodeHtmlEntities(stripHtmlTagsLinear(fragment)));
+}
+
+function isNavigationalSearchUrl(candidate: string, baseUrl: string): boolean {
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return true;
+    const base = new URL(baseUrl);
+    if (parsed.origin === base.origin && parsed.pathname === base.pathname) return true;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function findNextRegex(text: string, pattern: RegExp, fromIndex: number): RegExpExecArray | null {
+  pattern.lastIndex = fromIndex;
+  return pattern.exec(text);
+}
+
+function extractFirstTagPair(
+  html: string,
+  openPattern: RegExp,
+  closePattern: RegExp,
+  fromIndex = 0,
+): { attrs: string; inner: string; end: number } | undefined {
+  const open = findNextRegex(html, openPattern, fromIndex);
+  if (open === null) return undefined;
+  const openEnd = html.indexOf(">", open.index + open[0].length);
+  if (openEnd < 0) return undefined;
+  const close = findNextRegex(html, closePattern, openEnd + 1);
+  if (close === null) return undefined;
+  return {
+    attrs: html.slice(open.index + open[0].length, openEnd),
+    inner: html.slice(openEnd + 1, close.index),
+    end: close.index + close[0].length,
+  };
+}
+
+function parseJsonSearchResults(body: string, baseUrl: string, limit = 50): WebSearchResult[] {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    return [];
+  }
+  if (payload === null || typeof payload !== "object") return [];
+  const root = payload as Record<string, unknown>;
+  const candidates =
+    Array.isArray(root.results)
+      ? root.results
+      : Array.isArray(root.items)
+        ? root.items
+        : root.web !== null && typeof root.web === "object" && Array.isArray((root.web as Record<string, unknown>).results)
+          ? ((root.web as Record<string, unknown>).results as unknown[])
+          : Array.isArray(payload)
+            ? payload
+            : [];
   const results: WebSearchResult[] = [];
+  const seenUrls = new Set<string>();
+  for (const entry of candidates) {
+    if (results.length >= limit) break;
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const rawUrl =
+      typeof record.url === "string"
+        ? record.url
+        : typeof record.link === "string"
+          ? record.link
+          : typeof record.href === "string"
+            ? record.href
+            : undefined;
+    const rawTitle =
+      typeof record.title === "string"
+        ? record.title
+        : typeof record.name === "string"
+          ? record.name
+          : undefined;
+    if (rawUrl === undefined || rawTitle === undefined) continue;
+    const url = resolveSearchResultUrl(rawUrl, baseUrl);
+    if (seenUrls.has(url)) continue;
+    const title = stripHtmlText(rawTitle);
+    if (title.length === 0) continue;
+    seenUrls.add(url);
+    const rawSnippet =
+      typeof record.content === "string"
+        ? record.content
+        : typeof record.snippet === "string"
+          ? record.snippet
+          : typeof record.description === "string"
+            ? record.description
+            : "";
+    results.push({ title, url, snippet: stripHtmlText(rawSnippet) });
+  }
+  return results;
+}
+
+function parseGenericHtmlSearchResults(html: string, baseUrl: string, limit = 50): WebSearchResult[] {
+  const results: WebSearchResult[] = [];
+  const seenUrls = new Set<string>();
+  const addResult = (rawHref: string | undefined, rawTitle: string, rawSnippet: string): void => {
+    if (rawHref === undefined || results.length >= limit) return;
+    const trimmedHref = rawHref.trim();
+    if (
+      trimmedHref.length === 0 ||
+      trimmedHref.startsWith("#") ||
+      /^(?:javascript|mailto|data):/iu.test(trimmedHref)
+    ) {
+      return;
+    }
+    const url = resolveSearchResultUrl(trimmedHref, baseUrl);
+    if (seenUrls.has(url) || isNavigationalSearchUrl(url, baseUrl)) return;
+    const title = stripHtmlText(rawTitle);
+    if (title.length === 0) return;
+    seenUrls.add(url);
+    results.push({ title, url, snippet: stripHtmlText(rawSnippet) });
+  };
+
+  // Match directly against the original string so Unicode case-folding (e.g. "İ")
+  // can never shift slice offsets, and use forward-only scans for strict O(n) runtime.
+  const openArticleRe = /<article(?=[>\s])/giu;
+  const closeArticleRe = /<\/article>/giu;
+  const openAnchorRe = /<a(?=[>\s])/giu;
+  const closeAnchorRe = /<\/a>/giu;
+  const openParagraphRe = /<p(?=[>\s])/giu;
+  const closeParagraphRe = /<\/p>/giu;
+  const openHeadingRe = /<h([23])(?=[>\s])/giu;
+  const closeH2Re = /<\/h2>/giu;
+  const closeH3Re = /<\/h3>/giu;
+
+  let searchPos = 0;
+  while (searchPos < html.length && results.length < limit) {
+    const block = extractFirstTagPair(html, openArticleRe, closeArticleRe, searchPos);
+    if (block === undefined) break;
+    searchPos = block.end;
+    const className = attrValue(block.attrs, "class") ?? "";
+    if (!/\bresult\b/iu.test(className)) continue;
+    const anchor = extractFirstTagPair(block.inner, openAnchorRe, closeAnchorRe);
+    if (anchor === undefined) continue;
+    const paragraph = extractFirstTagPair(block.inner, openParagraphRe, closeParagraphRe);
+    addResult(attrValue(anchor.attrs, "href"), anchor.inner, paragraph?.inner ?? "");
+  }
+  if (results.length > 0) return results;
+
+  let headingPos = 0;
+  while (headingPos < html.length && results.length < limit) {
+    const open = findNextRegex(html, openHeadingRe, headingPos);
+    if (open === null) break;
+    const openEnd = html.indexOf(">", open.index + open[0].length);
+    if (openEnd < 0) break;
+    const closeRe = open[1] === "2" ? closeH2Re : closeH3Re;
+    const close = findNextRegex(html, closeRe, openEnd + 1);
+    if (close === null) break;
+    const headingInner = html.slice(openEnd + 1, close.index);
+    headingPos = close.index + close[0].length;
+    const anchor = extractFirstTagPair(headingInner, openAnchorRe, closeAnchorRe);
+    if (anchor === undefined) continue;
+    const trailing = html.slice(headingPos, headingPos + 800);
+    const paragraph = extractFirstTagPair(trailing, openParagraphRe, closeParagraphRe);
+    addResult(attrValue(anchor.attrs, "href"), anchor.inner, paragraph?.inner ?? "");
+  }
+  return results;
+}
+
+function parseWebSearchResults(html: string, baseUrl: string, limit = 50): WebSearchResult[] {
+  const results: WebSearchResult[] = [];
+  const seenUrls = new Set<string>();
   let current: WebSearchResult | undefined;
-  const anchorPattern = /<a\b([^>]*)>([\s\S]*?)<\/a>/giu;
-  let match: RegExpExecArray | null;
-  while ((match = anchorPattern.exec(html)) !== null) {
-    const attrs = match[1] ?? "";
-    const inner = match[2] ?? "";
-    const className = attrValue(attrs, "class") ?? "";
+  const openAnchorRe = /<a(?=[>\s])/giu;
+  const closeAnchorRe = /<\/a>/giu;
+  let pos = 0;
+  while (pos < html.length && results.length <= limit) {
+    const anchor = extractFirstTagPair(html, openAnchorRe, closeAnchorRe, pos);
+    if (anchor === undefined) break;
+    pos = anchor.end;
+    const className = attrValue(anchor.attrs, "class") ?? "";
     if (className.includes("result__a")) {
-      const href = attrValue(attrs, "href");
-      const title = normalizeHtmlLines(decodeHtmlEntities(inner.replace(/<[^>]+>/gu, " ")));
+      if (results.length >= limit) break;
+      const href = attrValue(anchor.attrs, "href");
+      const title = stripHtmlText(anchor.inner);
       if (href === undefined || title.length === 0) continue;
       const url = resolveSearchResultUrl(href, baseUrl);
-      if (results.some((entry) => entry.url === url)) continue;
+      if (seenUrls.has(url)) continue;
+      seenUrls.add(url);
       current = { title, url, snippet: "" };
       results.push(current);
     } else if (className.includes("result__snippet")) {
-      const snippet = normalizeHtmlLines(decodeHtmlEntities(inner.replace(/<[^>]+>/gu, " ")));
+      const snippet = stripHtmlText(anchor.inner);
       if (current !== undefined && snippet.length > 0) {
         current.snippet = snippet;
       }
     }
   }
-  return results;
+  if (results.length > 0) return results;
+  return parseGenericHtmlSearchResults(html, baseUrl, limit);
 }
 
 async function toolWebSearch(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
@@ -3069,9 +3280,17 @@ async function toolWebSearch(args: Record<string, unknown>, context: ToolContext
     searchUrl,
     30_000,
     context.signal,
-    "text/html, application/xhtml+xml",
+    "text/html, application/xhtml+xml, application/json;q=0.9",
   );
-  const results = parseWebSearchResults(response.text, response.finalUrl).slice(0, limit);
+  const contentType = response.contentType.toLowerCase();
+  const looksJson =
+    contentType.includes("json") ||
+    /^\s*[[{]/u.test(response.text);
+  const results = (
+    looksJson
+      ? parseJsonSearchResults(response.text, response.finalUrl, limit)
+      : parseWebSearchResults(response.text, response.finalUrl, limit)
+  ).slice(0, limit);
   if (results.length === 0) {
     return {
       output: `No web results for "${input.query}".`,

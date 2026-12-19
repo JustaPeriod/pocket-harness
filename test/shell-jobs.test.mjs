@@ -257,3 +257,63 @@ test("agent emits in-progress streaming tool updates before a shell completes", 
     removeDir(dataDir);
   }
 });
+
+test("background jobs keep newest output on overflow and tolerate non-fatal PowerShell warnings", async () => {
+  const root = tempDir("jobs-tail-ws");
+  const dataDir = tempDir("jobs-tail-data");
+  const jobs = new ShellJobManager();
+  const shell = detectShell();
+  try {
+    const workspace = new Workspace(root);
+    const config = makeConfig(dataDir, { shellTimeoutMs: 1000 });
+    const signal = new AbortController().signal;
+    const context = { workspace, config, signal, jobs };
+
+    const overflowCmd = shellCommand(
+      shell,
+      "$chunk = 'A' * 10000; 1..25 | ForEach-Object { Write-Output $chunk }; Write-Output 'TAIL_SENTINEL'",
+      "node -e \"process.stdout.write('A'.repeat(250000) + 'TAIL_SENTINEL\\n')\"",
+    );
+    const started = await executeTool("shell", { command: overflowCmd, background: true }, context);
+    assert.equal(started.isError, false);
+    const waited = await executeTool(
+      "job_wait",
+      { job_id: started.rawOutput.job_id, timeout_ms: 10_000 },
+      context,
+    );
+    assert.equal(waited.isError, false);
+    assert.match(waited.output, /status: completed/);
+    assert.match(waited.output, /TAIL_SENTINEL/);
+    assert.match(waited.output, /earlier stdout truncated/);
+
+    if (shell.kind === "powershell") {
+      const warningResult = await executeTool(
+        "shell",
+        { command: "Write-Warning 'non-fatal warning'; Write-Output 'STILL_OK'" },
+        context,
+      );
+      assert.equal(warningResult.isError, false);
+      assert.match(warningResult.output, /STILL_OK/);
+      assert.match(warningResult.output, /non-fatal warning/);
+
+      const nativeWarnResult = await executeTool(
+        "shell",
+        { command: "cmd /c 'echo native warning 1>&2 & exit 0'" },
+        context,
+      );
+      assert.equal(nativeWarnResult.isError, false);
+      assert.match(nativeWarnResult.output, /native warning/);
+
+      const failingCmdlet = await executeTool(
+        "shell",
+        { command: "Get-Item 'Z:\\definitely-missing-pocket-harness-path'" },
+        context,
+      );
+      assert.equal(failingCmdlet.isError, true);
+    }
+  } finally {
+    jobs.closeAll();
+    removeDir(root);
+    removeDir(dataDir);
+  }
+});

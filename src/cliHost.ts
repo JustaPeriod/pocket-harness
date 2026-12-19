@@ -44,6 +44,7 @@ export interface CliHostOptions {
 export class CliHost implements AgentHost {
   private lastOutputEndedWithNewline = true;
   private readonly toolTitles = new Map<string, string>();
+  private readonly subagentTitles = new Map<string, string>();
   private readonly isTty: boolean;
   private readonly debugEnabled: boolean;
   private rl: readline.Interface | undefined;
@@ -76,6 +77,7 @@ export class CliHost implements AgentHost {
   startTurn(): void {
     this.lastOutputEndedWithNewline = true;
     this.toolTitles.clear();
+    this.subagentTitles.clear();
   }
 
   endTurn(): void {
@@ -135,6 +137,33 @@ export class CliHost implements AgentHost {
       case "compaction_failed":
         process.stderr.write(`  [compact] Failed: ${event.error}\n`);
         return;
+      case "subagent_update": {
+        this.ensureOutputLineClosed();
+        if (event.title !== undefined) {
+          this.subagentTitles.set(event.sessionId, event.title);
+        }
+        const label = event.title ?? this.subagentTitles.get(event.sessionId) ?? event.sessionId;
+        const suffix = event.stopReason === undefined ? "" : ` (${event.stopReason})`;
+        process.stderr.write(`  [subagent] ${label}: ${event.state}${suffix}\n`);
+        return;
+      }
+      case "subagent_message":
+        return;
+      case "subagent_event": {
+        if (event.event.type === "tool_call") {
+          const label = this.subagentTitles.get(event.sessionId) ?? event.sessionId;
+          const prefix = `[subagent: ${label}] `;
+          const title = event.event.title.startsWith(prefix)
+            ? event.event.title
+            : `${prefix}${event.event.title}`;
+          this.emit({ ...event.event, title });
+          return;
+        }
+        if (event.event.type === "tool_call_update") {
+          this.emit(event.event);
+        }
+        return;
+      }
       case "usage_update":
       case "token_usage":
         return;

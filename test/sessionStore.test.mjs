@@ -6,6 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import { acquireBakeryLockSync } from "../dist/fileLock.js";
 import { isValidAttachmentData, SessionAttachmentLimitError, SessionConflictError, SessionNotFoundError, SessionStore } from "../dist/sessionStore.js";
 import { HarnessCore } from "../dist/agent.js";
 
@@ -521,6 +522,90 @@ test("session store uses write locks, clears stale locks, and detects conflictin
     );
     store.save({ ...base, updatedAt: "2026-01-01T00:00:02.000Z" });
     assert.equal(fs.existsSync(lockPath), false);
+
+    // An old lock owned by a live process must NOT be evicted solely due to age.
+    const lockDir = `${lockPath}.d`;
+    fs.mkdirSync(lockDir, { recursive: true });
+    const oldLiveTicket = path.join(lockDir, "ticket-1-11111111-1111-1111-1111-111111111111");
+    fs.writeFileSync(
+      oldLiveTicket,
+      JSON.stringify({
+        pid: process.pid,
+        createdAt: Date.now() - 60_000,
+        token: "11111111-1111-1111-1111-111111111111",
+        ticket: 1,
+      }),
+      "utf8",
+    );
+    const past = new Date(Date.now() - 60_000);
+    fs.utimesSync(oldLiveTicket, past, past);
+    assert.throws(
+      () => store.save({ ...base, updatedAt: "2026-01-01T00:00:03.000Z" }),
+      /Timed out waiting for session lock/,
+    );
+    assert.equal(fs.existsSync(oldLiveTicket), true);
+    fs.unlinkSync(oldLiveTicket);
+    fs.rmdirSync(lockDir);
+
+    // Legacy running-agent bare-PID lock ("<pid>\n") must be treated as live even past staleMs.
+    fs.writeFileSync(lockPath, `${process.pid}\n`, "utf8");
+    fs.utimesSync(lockPath, past, past);
+    assert.throws(
+      () => store.save({ ...base, updatedAt: "2026-01-01T00:00:04.000Z" }),
+      /Timed out waiting for session lock/,
+    );
+    assert.equal(fs.existsSync(lockPath), true);
+    fs.unlinkSync(lockPath);
+
+    // On platforms with exact OS process identity checks, verify a matching live
+    // pidIdentity past the ceiling is kept, while a mismatched (reused PID) one is reclaimed.
+    if (process.platform === "win32" || process.platform === "linux") {
+      const farPast = new Date(Date.now() - 10 * 60_000);
+      const probePath = path.join(sessionsDir, "probe-id.lock");
+      const releaseProbe = acquireBakeryLockSync(probePath, { lockTimeoutMs: 2_000, lockStaleMs: 5_000 });
+      const currentIdentity = JSON.parse(fs.readFileSync(probePath, "utf8")).pidIdentity;
+      releaseProbe();
+      assert.equal(typeof currentIdentity, "string");
+
+      fs.mkdirSync(lockDir, { recursive: true });
+      const blockedLiveTicket = path.join(lockDir, "ticket-1-22222222-2222-2222-2222-222222222222");
+      fs.writeFileSync(
+        blockedLiveTicket,
+        JSON.stringify({
+          pid: process.pid,
+          pidIdentity: currentIdentity,
+          createdAt: farPast.getTime(),
+          token: "22222222-2222-2222-2222-222222222222",
+          ticket: 1,
+        }),
+        "utf8",
+      );
+      fs.utimesSync(blockedLiveTicket, farPast, farPast);
+      assert.throws(
+        () => store.save({ ...base, updatedAt: "2026-01-01T00:00:05.000Z" }),
+        /Timed out waiting for session lock/,
+      );
+      assert.equal(fs.existsSync(blockedLiveTicket), true);
+      fs.unlinkSync(blockedLiveTicket);
+      fs.rmdirSync(lockDir);
+
+      fs.mkdirSync(lockDir, { recursive: true });
+      const reusedPidTicket = path.join(lockDir, "ticket-1-33333333-3333-3333-3333-333333333333");
+      fs.writeFileSync(
+        reusedPidTicket,
+        JSON.stringify({
+          pid: process.pid,
+          pidIdentity: `${process.platform}:1`,
+          createdAt: farPast.getTime(),
+          token: "33333333-3333-3333-3333-333333333333",
+          ticket: 1,
+        }),
+        "utf8",
+      );
+      fs.utimesSync(reusedPidTicket, farPast, farPast);
+      store.save({ ...base, updatedAt: "2026-01-01T00:00:06.000Z" });
+      assert.equal(fs.existsSync(reusedPidTicket), false);
+    }
 
     const writerA = new SessionStore(dataDir, { snapshotFsync: false });
     const writerB = new SessionStore(dataDir, { snapshotFsync: false });

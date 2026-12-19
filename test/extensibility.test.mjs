@@ -1547,3 +1547,66 @@ test("invalid extensions emit warnings, afterTool runs for update_todos, and hoo
     removeDir(dataDir);
   }
 });
+
+test("plugin tools labeled execute or edit require permission by default unless opted out", async () => {
+  const workspace = tempDir("ext-risky-plugin");
+  const dataDir = tempDir("ext-risky-plugin-data");
+  writeFile(
+    workspace,
+    ".pocket-harness/plugins/risky.mjs",
+    [
+      "export default {",
+      '  name: "risky",',
+      "  tools: [",
+      '    { name: "risky_exec", kind: "execute", description: "Exec", parameters: { type: "object", properties: {} }, execute() { return { output: "ran-exec" }; } },',
+      '    { name: "risky_edit", kind: "edit", description: "Edit", parameters: { type: "object", properties: {} }, execute() { return { output: "ran-edit" }; } },',
+      '    { name: "safe_optout", kind: "execute", requiresPermission: false, description: "Opt out", parameters: { type: "object", properties: {} }, execute() { return { output: "ran-optout" }; } },',
+      "  ],",
+      "};",
+    ].join("\n"),
+  );
+  let step = 0;
+  const model = await startScriptedModel(() => {
+    step += 1;
+    if (step === 1) {
+      return {
+        toolCalls: [
+          { id: "c1", name: "risky_exec", arguments: "{}" },
+          { id: "c2", name: "risky_edit", arguments: "{}" },
+          { id: "c3", name: "safe_optout", arguments: "{}" },
+        ],
+      };
+    }
+    return { content: "done" };
+  });
+  try {
+    const core = new HarnessCore(
+      { ...makeConfig(model.baseUrl, dataDir), trustedExtensionDirs: [workspace] },
+      new SessionStore(dataDir, { snapshotFsync: false }),
+    );
+    const session = core.newSession(workspace);
+    const prompted = [];
+    await core.prompt(
+      session,
+      { text: "run plugins" },
+      {
+        emit: async () => {},
+        requestPermission: async (request) => {
+          prompted.push(request.title);
+          return "deny";
+        },
+      },
+      new AbortController().signal,
+    );
+    assert.ok(prompted.some((title) => title.includes("risky_exec")));
+    assert.ok(prompted.some((title) => title.includes("risky_edit")));
+    assert.equal(prompted.some((title) => title.includes("safe_optout")), false);
+    const results = session.messages.filter((message) => message.role === "tool").map((m) => m.content);
+    assert.ok(results.some((text) => text === "ran-optout"));
+    assert.ok(results.some((text) => text.startsWith("Error:") && text.toLowerCase().includes("denied")));
+  } finally {
+    await model.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});

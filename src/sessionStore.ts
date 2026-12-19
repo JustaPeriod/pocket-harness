@@ -2,6 +2,7 @@ import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+import { acquireBakeryLockSync } from "./fileLock.js";
 import type { AgentEvent, ClientSystemPrompt, PlanItem, WireContentPart, WireImage, WireMessage } from "./types.js";
 
 export interface TranscriptEntry {
@@ -579,90 +580,16 @@ function applyJournalRecord(state: StoredSession, record: JournalRecord): void {
   }
 }
 
-function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-function isLockStale(lockPath: string, staleMs: number): boolean {
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(lockPath);
-  } catch {
-    return false;
-  }
-  const now = Date.now();
-  const mtimeAge = now - stat.mtimeMs;
-  if (mtimeAge > staleMs) return true;
-  let createdAt: number | undefined;
-  let pid: number | undefined;
-  try {
-    const raw: unknown = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-    if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
-      const record = raw as Record<string, unknown>;
-      if (typeof record.createdAt === "number" && Number.isFinite(record.createdAt)) {
-        createdAt = record.createdAt;
-      }
-      if (typeof record.pid === "number" && Number.isInteger(record.pid) && record.pid > 0) {
-        pid = record.pid;
-      }
-    }
-  } catch {
-    return false;
-  }
-  if (createdAt !== undefined && now - createdAt > staleMs) return true;
-  if (pid !== undefined && !isProcessAlive(pid)) return true;
-  return false;
-}
-
 function acquireLockSync(
   lockPath: string,
   options: { lockTimeoutMs: number; lockStaleMs: number },
 ): () => void {
-  const startedAt = Date.now();
-  while (true) {
-    try {
-      const fd = fs.openSync(lockPath, "wx");
-      try {
-        fs.writeFileSync(
-          fd,
-          JSON.stringify({ pid: process.pid, createdAt: Date.now() }),
-          "utf8",
-        );
-      } finally {
-        fs.closeSync(fd);
-      }
-      return () => {
-        try {
-          fs.unlinkSync(lockPath);
-        } catch {
-          // The lock may already be gone.
-        }
-      };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (isLockStale(lockPath, options.lockStaleMs)) {
-        try {
-          fs.unlinkSync(lockPath);
-        } catch {
-          // Another process may have removed the stale lock.
-        }
-        continue;
-      }
-      if (Date.now() - startedAt >= options.lockTimeoutMs) {
-        throw new Error(`Timed out waiting for session lock ${lockPath}.`);
-      }
-      sleepSync(LOCK_POLL_MS);
-    }
-  }
+  return acquireBakeryLockSync(lockPath, {
+    lockTimeoutMs: options.lockTimeoutMs,
+    lockStaleMs: options.lockStaleMs,
+    pollMs: LOCK_POLL_MS,
+    timeoutMessage: `Timed out waiting for session lock ${lockPath}.`,
+  });
 }
 
 function writeSnapshotAtomic(

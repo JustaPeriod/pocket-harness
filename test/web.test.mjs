@@ -174,3 +174,131 @@ test("web_search parses ranked results, honors limit, and encodes the query", as
     removeDir(root);
   }
 });
+
+test("web_search parses JSON APIs and generic HTML search result layouts", async () => {
+  const root = tempDir("websearch-generic");
+  const server = http.createServer((request, response) => {
+    const parsed = new URL(request.url ?? "/", "http://127.0.0.1");
+    if (parsed.pathname === "/json") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          results: [
+            { title: "JSON Hit", url: "https://example.com/json", content: "From SearXNG JSON" },
+          ],
+        }),
+      );
+      return;
+    }
+    if (parsed.pathname === "/article") {
+      response.writeHead(200, { "Content-Type": "text/html" });
+      response.end(
+        '<article class="result"><h3><a href="https://example.org/article">Article Hit</a></h3><p>Article snippet</p></article>',
+      );
+      return;
+    }
+    if (parsed.pathname === "/malformed") {
+      response.writeHead(200, { "Content-Type": "text/html" });
+      response.end("<article>".repeat(30_000));
+      return;
+    }
+    if (parsed.pathname === "/many-h2") {
+      response.writeHead(200, { "Content-Type": "text/html" });
+      response.end("<h2>No link</h2>".repeat(40_000));
+      return;
+    }
+    if (parsed.pathname === "/unicode") {
+      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      response.end('<p>İ</p><p>İ</p><h3><a href="https://example.org/uni">Unicode Hit</a></h3><p>Unicode snippet</p>');
+      return;
+    }
+    if (parsed.pathname === "/unclosed-p") {
+      response.writeHead(200, { "Content-Type": "text/html" });
+      response.end(`<article class="result"><a href="https://example.org/p">P Hit</a>${"<p>".repeat(25_000)}</article>`);
+      return;
+    }
+    if (parsed.pathname === "/big-json") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      const items = Array.from({ length: 20_000 }, (_, i) => ({
+        title: `Result ${i}`,
+        url: `https://example.com/item/${i}`,
+        content: "snippet",
+      }));
+      response.end(JSON.stringify({ results: items }));
+      return;
+    }
+    if (parsed.pathname === "/many-lt") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          results: [{ title: "LT Hit", url: "https://example.com/lt", content: "<".repeat(80_000) }],
+        }),
+      );
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/html" });
+    response.end(
+      '<main><h3><a href="https://example.net/heading">Heading Hit</a></h3><p>Heading snippet</p></main>',
+    );
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    const workspace = new Workspace(root);
+    const jsonRes = await executeTool("web_search", { query: "test" }, makeContext(workspace, `${baseUrl}/json?q={query}`));
+    assert.equal(jsonRes.isError, false);
+    assert.match(jsonRes.output, /1\. JSON Hit/);
+    assert.match(jsonRes.output, /From SearXNG JSON/);
+
+    const articleRes = await executeTool("web_search", { query: "test" }, makeContext(workspace, `${baseUrl}/article?q={query}`));
+    assert.equal(articleRes.isError, false);
+    assert.match(articleRes.output, /1\. Article Hit/);
+    assert.match(articleRes.output, /Article snippet/);
+
+    const headingRes = await executeTool("web_search", { query: "test" }, makeContext(workspace, `${baseUrl}/heading?q={query}`));
+    assert.equal(headingRes.isError, false);
+    assert.match(headingRes.output, /1\. Heading Hit/);
+    assert.match(headingRes.output, /Heading snippet/);
+
+    const startedAt = Date.now();
+    const malformedRes = await executeTool("web_search", { query: "test" }, makeContext(workspace, `${baseUrl}/malformed?q={query}`));
+    assert.equal(malformedRes.isError, false);
+    assert.match(malformedRes.output, /No web results/);
+    assert.ok(Date.now() - startedAt < 1000, "malformed HTML search response should parse in linear time");
+
+    const h2StartedAt = Date.now();
+    const manyH2Res = await executeTool("web_search", { query: "test" }, makeContext(workspace, `${baseUrl}/many-h2?q={query}`));
+    assert.equal(manyH2Res.isError, false);
+    assert.match(manyH2Res.output, /No web results/);
+    assert.ok(Date.now() - h2StartedAt < 1000, "repeated h2 tags without h3 should parse in linear time");
+
+    const unicodeRes = await executeTool("web_search", { query: "test" }, makeContext(workspace, `${baseUrl}/unicode?q={query}`));
+    assert.equal(unicodeRes.isError, false);
+    assert.match(unicodeRes.output, /1\. Unicode Hit/);
+    assert.match(unicodeRes.output, /Unicode snippet/);
+
+    const pStartedAt = Date.now();
+    const unclosedPRes = await executeTool("web_search", { query: "test" }, makeContext(workspace, `${baseUrl}/unclosed-p?q={query}`));
+    assert.equal(unclosedPRes.isError, false);
+    assert.match(unclosedPRes.output, /1\. P Hit/);
+    assert.ok(Date.now() - pStartedAt < 1000, "article with many unclosed <p> tags should parse in linear time");
+
+    const jsonStartedAt = Date.now();
+    const bigJsonRes = await executeTool("web_search", { query: "test", limit: 2 }, makeContext(workspace, `${baseUrl}/big-json?q={query}`));
+    assert.equal(bigJsonRes.isError, false);
+    assert.match(bigJsonRes.output, /1\. Result 0/);
+    assert.match(bigJsonRes.output, /2\. Result 1/);
+    assert.doesNotMatch(bigJsonRes.output, /Result 2/);
+    assert.ok(Date.now() - jsonStartedAt < 1000, "large JSON search results should deduplicate in linear time");
+
+    const ltStartedAt = Date.now();
+    const manyLtRes = await executeTool("web_search", { query: "test" }, makeContext(workspace, `${baseUrl}/many-lt?q={query}`));
+    assert.equal(manyLtRes.isError, false);
+    assert.match(manyLtRes.output, /1\. LT Hit/);
+    assert.ok(Date.now() - ltStartedAt < 1000, "repeated '<' chars in snippet should strip in linear time");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    removeDir(root);
+  }
+});

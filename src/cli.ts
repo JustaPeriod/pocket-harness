@@ -28,6 +28,7 @@ interface CliOptions {
   cwdExplicit: boolean;
   autoApprove: boolean;
   fullAccess: boolean;
+  archived: "exclude" | "include" | "only";
   prompt?: string;
   images: string[];
   resume?: string;
@@ -61,8 +62,9 @@ Usage:
   pocket-harness [--cwd DIR] [--yes] [--full-access] [--resume ID] [--image FILE]...
       Start a small interactive terminal session.
 
-  pocket-harness sessions
+  pocket-harness sessions [--archived[=exclude|include|only]] [--include-archived]
       List saved sessions with id, title, cwd, and update time.
+      Excludes archived sessions by default; --archived shows only archived.
 
   pocket-harness doctor
       Show model configuration, paths, issues, and shell details.
@@ -84,6 +86,7 @@ function parseArgs(argv: string[]): CliOptions {
   let cwdExplicit = false;
   let autoApprove = false;
   let fullAccess = false;
+  let archived: CliOptions["archived"] = "exclude";
   let command: CliOptions["command"] | undefined;
   let resume: string | undefined;
   let noOpen = false;
@@ -111,7 +114,7 @@ function parseArgs(argv: string[]): CliOptions {
         arg === "-h" ||
         (bareMetaCommand && arg === "help"))
     ) {
-      return { command: "help", cwd, cwdExplicit, autoApprove, fullAccess, images, ...(resume ? { resume } : {}) };
+      return { command: "help", cwd, cwdExplicit, autoApprove, fullAccess, archived, images, ...(resume ? { resume } : {}) };
     }
     if (
       !promptStarted &&
@@ -119,7 +122,7 @@ function parseArgs(argv: string[]): CliOptions {
         arg === "-v" ||
         (bareMetaCommand && arg === "version"))
     ) {
-      return { command: "version", cwd, cwdExplicit, autoApprove, fullAccess, images, ...(resume ? { resume } : {}) };
+      return { command: "version", cwd, cwdExplicit, autoApprove, fullAccess, archived, images, ...(resume ? { resume } : {}) };
     }
     if (arg === "--yes" || arg === "-y" || arg === "--auto-approve") {
       autoApprove = true;
@@ -127,6 +130,28 @@ function parseArgs(argv: string[]): CliOptions {
     }
     if (arg === "--full-access") {
       fullAccess = true;
+      continue;
+    }
+    if (arg === "--include-archived") {
+      archived = "include";
+      continue;
+    }
+    if (arg === "--archived") {
+      const next = argv[index + 1];
+      if (next === "exclude" || next === "include" || next === "only") {
+        archived = next;
+        index += 1;
+      } else {
+        archived = "only";
+      }
+      continue;
+    }
+    if (arg.startsWith("--archived=")) {
+      const value = arg.slice("--archived=".length).trim().toLowerCase();
+      if (value !== "exclude" && value !== "include" && value !== "only") {
+        throw new HarnessError("--archived must be one of: exclude, include, only.");
+      }
+      archived = value;
       continue;
     }
     if (arg === "--resume" || arg === "-r") {
@@ -224,6 +249,7 @@ function parseArgs(argv: string[]): CliOptions {
     cwdExplicit,
     autoApprove,
     fullAccess,
+    archived,
     images,
     ...(resume === undefined ? {} : { resume }),
     ...(noOpen ? { noOpen: true } : {}),
@@ -320,12 +346,25 @@ async function applyCatalogMetadata(
 
 function formatSessionLine(session: SessionSummary): string {
   const title = session.title?.trim() || "(untitled)";
-  return `${session.id}\t${session.updatedAt}\t${title}\t${session.cwd}\n`;
+  const label = session.archived === true ? `[archived] ${title}` : title;
+  return `${session.id}\t${session.updatedAt}\t${label}\t${session.cwd}\n`;
 }
 
-function runSessions(loaded: LoadedConfig): void {
+function filterSessions(
+  sessions: readonly SessionSummary[],
+  archived: CliOptions["archived"],
+): SessionSummary[] {
+  return sessions.filter((session) => {
+    if (session.subagentParentSessionId !== undefined) return false;
+    if (archived === "exclude" && session.archived === true) return false;
+    if (archived === "only" && session.archived !== true) return false;
+    return true;
+  });
+}
+
+function runSessions(loaded: LoadedConfig, archived: CliOptions["archived"]): void {
   const store = new SessionStore(loaded.config.dataDir);
-  const sessions = store.list();
+  const sessions = filterSessions(store.list(), archived);
   if (sessions.length === 0) {
     process.stdout.write("No saved sessions.\n");
     return;
@@ -448,8 +487,8 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
   };
   attachReadline();
 
-  const printSessions = () => {
-    const sessions = core.store.list();
+  const printSessions = (archived: CliOptions["archived"] = "exclude") => {
+    const sessions = filterSessions(core.store.list(), archived);
     if (sessions.length === 0) {
       process.stderr.write("No saved sessions.\n");
       return;
@@ -518,8 +557,11 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
         );
         continue;
       }
-      if (trimmed === "/sessions") {
-        printSessions();
+      if (trimmed === "/sessions" || trimmed.startsWith("/sessions ")) {
+        const arg = trimmed.slice("/sessions".length).trim().toLowerCase();
+        if (arg === "all" || arg === "include") printSessions("include");
+        else if (arg === "archived" || arg === "only") printSessions("only");
+        else printSessions("exclude");
         continue;
       }
       if (trimmed === "/images") {
@@ -643,7 +685,7 @@ async function main(): Promise<void> {
     return;
   }
   if (options.command === "sessions") {
-    runSessions(loadConfig());
+    runSessions(loadConfig(), options.archived);
     return;
   }
   if (options.command === "acp") {

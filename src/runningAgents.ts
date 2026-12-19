@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 
+import { acquireBakeryLock } from "./fileLock.js";
 import { userConfigDir } from "./config.js";
 
 export type RunningAgentMode = "acp" | "run" | "interactive";
@@ -84,47 +85,15 @@ function probeAgentSocket(port: number, expectedNonce: string): Promise<"alive" 
 async function withDirLock<T>(runningDir: string, fn: () => Promise<T> | T): Promise<T> {
   fs.mkdirSync(runningDir, { recursive: true });
   const lockPath = path.join(runningDir, LOCK_FILENAME);
-  const deadline = Date.now() + LOCK_WAIT_MS;
-  let fd: number | undefined;
-
-  while (fd === undefined) {
-    try {
-      fd = fs.openSync(lockPath, "wx", 0o600);
-      fs.writeSync(fd, `${process.pid}\n`);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      if (code !== "EEXIST") throw error;
-      let removedStale = false;
-      try {
-        const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
-          fs.unlinkSync(lockPath);
-          removedStale = true;
-        }
-      } catch {
-        // Fall through to deadline check and backoff.
-      }
-      if (removedStale) continue;
-      if (Date.now() >= deadline) {
-        throw new Error("Timed out waiting for the running-agent lock.");
-      }
-      await new Promise((resolve) => setTimeout(resolve, 15));
-    }
-  }
-
+  const release = await acquireBakeryLock(lockPath, {
+    lockTimeoutMs: LOCK_WAIT_MS,
+    lockStaleMs: LOCK_STALE_MS,
+    timeoutMessage: "Timed out waiting for the running-agent lock.",
+  });
   try {
     return await fn();
   } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // Ignore close error.
-    }
-    try {
-      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
-    } catch {
-      // Ignore cleanup error.
-    }
+    release();
   }
 }
 

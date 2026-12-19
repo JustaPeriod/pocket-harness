@@ -21,8 +21,8 @@ export interface BuildSystemPromptOptions {
 }
 
 const MAX_AGENTS_FILE_CHARS = 24_000;
-const MAX_AGENTS_FILES = 40;
-const MAX_AGENTS_DEPTH = 6;
+const MAX_AGENTS_FILES = 100;
+const MAX_AGENTS_DEPTH = 12;
 const SKIP_INSTRUCTION_DIRS = new Set([
   ".git",
   "node_modules",
@@ -63,6 +63,7 @@ interface InstructionQueueItem {
 
 function readAgentsInstructions(workspace: Workspace): string | undefined {
   const files: Array<{ label: string; text: string }> = [];
+  let discoveryTruncated = false;
   const seenFiles = new Set<string>();
   const visitedDirs = new Set<string>();
   const queue: InstructionQueueItem[] = [];
@@ -78,7 +79,7 @@ function readAgentsInstructions(workspace: Workspace): string | undefined {
     queue.push({ root, directory: root, relativeDirectory: "", depth: 0, rules });
   }
 
-  for (let head = 0; head < queue.length && files.length < MAX_AGENTS_FILES; head += 1) {
+  for (let head = 0; head < queue.length; head += 1) {
     const item = queue[head]!;
     let entries: fs.Dirent[];
     try {
@@ -92,13 +93,16 @@ function readAgentsInstructions(workspace: Workspace): string | undefined {
       return left.name.localeCompare(right.name);
     });
     for (const entry of entries) {
-      if (files.length >= MAX_AGENTS_FILES) break;
       const fullPath = path.join(item.directory, entry.name);
       if (entry.isFile() && entry.name === "AGENTS.md") {
         const resolvedFile = canonicalPath(fullPath);
         if (seenFiles.has(resolvedFile)) continue;
         const text = readOneAgentsFile(fullPath);
         if (text !== undefined) {
+          if (files.length >= MAX_AGENTS_FILES) {
+            discoveryTruncated = true;
+            break;
+          }
           seenFiles.add(resolvedFile);
           const label =
             item.root === workspace.cwd
@@ -106,7 +110,7 @@ function readAgentsInstructions(workspace: Workspace): string | undefined {
               : fullPath.split(path.sep).join("/");
           files.push({ label, text });
         }
-      } else if (entry.isDirectory() && item.depth < MAX_AGENTS_DEPTH) {
+      } else if (entry.isDirectory()) {
         if (SKIP_INSTRUCTION_DIRS.has(entry.name)) continue;
         const childRelative =
           item.relativeDirectory.length === 0
@@ -114,6 +118,9 @@ function readAgentsInstructions(workspace: Workspace): string | undefined {
             : `${item.relativeDirectory}/${entry.name}`;
         // Check .gitignore on directories only so a gitignored personal AGENTS.md is still read.
         if (isIgnored(item.rules, childRelative, true)) continue;
+        if (item.depth >= MAX_AGENTS_DEPTH) {
+          continue;
+        }
         const resolvedDir = canonicalPath(fullPath);
         if (visitedDirs.has(resolvedDir)) continue;
         visitedDirs.add(resolvedDir);
@@ -130,6 +137,7 @@ function readAgentsInstructions(workspace: Workspace): string | undefined {
         });
       }
     }
+    if (discoveryTruncated) break;
   }
   if (files.length === 0) return undefined;
   const sections: string[] = [];
@@ -151,6 +159,11 @@ function readAgentsInstructions(workspace: Workspace): string | undefined {
       sections.push(`${section.slice(0, Math.max(0, remaining - 40))}\n...(AGENTS.md instructions truncated)`);
       break;
     }
+  }
+  if (discoveryTruncated) {
+    sections.push(
+      `...(AGENTS.md discovery capped at ${MAX_AGENTS_FILES} files)`,
+    );
   }
   return sections.join("\n\n");
 }

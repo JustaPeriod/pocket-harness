@@ -133,6 +133,23 @@ test("CLI host cancels an interactive question on abort and declines without a t
     const verbose = new CliHost("fake-model", false, { isTTY: false, debug: true });
     verbose.debug("shown");
     assert.deepEqual(written, ["[debug] shown\n"]);
+
+    const subWritten = [];
+    process.stderr.write = (chunk) => {
+      subWritten.push(String(chunk));
+      return true;
+    };
+    const subHost = new CliHost("fake-model", false, { isTTY: false });
+    subHost.emit({ type: "subagent_update", sessionId: "child_1", title: "Worker A", state: "running" });
+    subHost.emit({
+      type: "subagent_event",
+      sessionId: "child_1",
+      event: { type: "tool_call", toolCallId: "t1", title: "Read file", name: "read_file", kind: "read", rawInput: {} },
+    });
+    subHost.emit({ type: "subagent_update", sessionId: "child_1", state: "idle", stopReason: "end_turn" });
+    assert.match(subWritten[0], /\[subagent\] Worker A: running/);
+    assert.match(subWritten[1], /\[read\] \[subagent: Worker A\] Read file/);
+    assert.match(subWritten[2], /\[subagent\] Worker A: idle \(end_turn\)/);
   } finally {
     process.stderr.write = originalWrite;
   }

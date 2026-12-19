@@ -425,6 +425,24 @@ test("CLI lists and resumes sessions, attaches images, and declines questions wi
     assert.equal(doctor.code, 0, doctor.stderr);
     assert.match(doctor.stdout, /archivedMessageLimit:\s+200/);
     assert.match(doctor.stdout, /precomputeCompaction:\s+true/);
+
+    const { SessionStore } = await import("../dist/sessionStore.js");
+    const store = new SessionStore(dataDir);
+    const archivedSession = store.load(sessionId);
+    archivedSession.archived = true;
+    store.save(archivedSession);
+
+    const defaultList = await runCli(["sessions"], env);
+    assert.equal(defaultList.code, 0, defaultList.stderr);
+    assert.equal(defaultList.stdout.includes(sessionId), false);
+
+    const archivedOnly = await runCli(["sessions", "--archived"], env);
+    assert.equal(archivedOnly.code, 0, archivedOnly.stderr);
+    assert.match(archivedOnly.stdout, new RegExp(`${sessionId}.*\\[archived\\] Remember cli`));
+
+    const includeArchived = await runCli(["sessions", "--include-archived"], env);
+    assert.equal(includeArchived.code, 0, includeArchived.stderr);
+    assert.match(includeArchived.stdout, new RegExp(`${sessionId}.*\\[archived\\] Remember cli`));
   } finally {
     await model.close();
     fs.rmSync(workspace, { recursive: true, force: true });

@@ -1884,43 +1884,48 @@ export class HarnessCore {
     tools: readonly PluginTool[],
     session: AgentSession,
   ): McpToolBinding[] {
-    return tools.map((tool) => ({
-      modelName: tool.name,
-      serverName: "plugin",
-      mcpName: tool.name,
-      title: tool.title ?? tool.name,
-      kind: tool.kind ?? "other",
-      readOnly: (tool.kind === "read" || tool.kind === "search") && tool.requiresPermission !== true,
-      requiresPermission: tool.requiresPermission === true,
-      definition: {
-        type: "function",
-        function: {
-          name: tool.name,
-          description: tool.description,
-          parameters: tool.parameters,
+    return tools.map((tool) => {
+      const kind = tool.kind ?? "other";
+      const requiresPermission =
+        tool.requiresPermission ?? (kind === "execute" || kind === "edit");
+      return {
+        modelName: tool.name,
+        serverName: "plugin",
+        mcpName: tool.name,
+        title: tool.title ?? tool.name,
+        kind,
+        readOnly: (kind === "read" || kind === "search") && !requiresPermission,
+        requiresPermission,
+        definition: {
+          type: "function",
+          function: {
+            name: tool.name,
+            description: tool.description,
+            parameters: tool.parameters,
+          },
         },
-      },
-      call: async (args, callSignal) => {
-        const outcome = await tool.execute(args, {
-          workspace: session.workspace,
-          config: this.config,
-          signal: callSignal,
-          jobs: session.shellJobs,
-        });
-        const text = typeof outcome.output === "string" ? outcome.output : String(outcome.output ?? "");
-        return {
-          text,
-          isError: outcome.isError === true,
-          rawOutput: outcome.rawOutput ?? { output: text },
-          acpContent: [
-            {
-              type: "content",
-              content: { type: "text", text },
-            },
-          ],
-        };
-      },
-    }));
+        call: async (args, callSignal) => {
+          const outcome = await tool.execute(args, {
+            workspace: session.workspace,
+            config: this.config,
+            signal: callSignal,
+            jobs: session.shellJobs,
+          });
+          const text = typeof outcome.output === "string" ? outcome.output : String(outcome.output ?? "");
+          return {
+            text,
+            isError: outcome.isError === true,
+            rawOutput: outcome.rawOutput ?? { output: text },
+            acpContent: [
+              {
+                type: "content",
+                content: { type: "text", text },
+              },
+            ],
+          };
+        },
+      };
+    });
   }
 
   private async ensureExtensionsLoaded(
@@ -2870,9 +2875,15 @@ export class HarnessCore {
         child.pluginTools = this.bindPluginTools(child.loadedPluginTools, child);
       }
       exposedChild = await host.startSubagent?.({ sessionId: child.id, title: child.title, prompt: promptText });
+      const subagentLabel = `[subagent: ${child.title}] `;
       const childHost: AgentHost = exposedChild?.host ?? {
         emit: async (event) => {
-          if (event.type === "tool_call" || event.type === "tool_call_update" || event.type === "token_usage") {
+          if (event.type === "tool_call") {
+            const title = event.title.startsWith(subagentLabel)
+              ? event.title
+              : `${subagentLabel}${event.title}`;
+            await host.emit({ ...event, title });
+          } else if (event.type === "tool_call_update" || event.type === "token_usage") {
             await host.emit(event);
           }
         },
