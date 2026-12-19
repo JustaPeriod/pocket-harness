@@ -1,6 +1,6 @@
 import * as NodeCrypto from "node:crypto";
 
-import { abortError, isAbortError } from "./abort.js";
+import { abortError } from "./abort.js";
 import { shouldUseResponsesChaining, type HarnessConfig } from "./config.js";
 import type {
   ToolDefinition,
@@ -34,30 +34,13 @@ export class LlmError extends Error {
   }
 }
 
-export function isContextOverflowError(error: unknown): boolean {
-  if (!(error instanceof LlmError)) return false;
-  if (error.status === 413) return true;
-  if (
-    error.code !== undefined &&
-    /context|too_large|too_long|token|payload/i.test(error.code)
-  ) {
-    return true;
-  }
-  const text = `${error.code ?? ""} ${error.message}`;
-  return /context[_ -]?(?:length|window)|too many tokens|prompt (?:is )?too long|maximum context|exceeds?[^.]*context|request_too_large|input[^.]*too large|token limit|tokens[^.]*exceed|input length/i.test(
-    text,
-  );
-}
-
-export function isOutputLimitError(error: unknown): boolean {
-  if (!(error instanceof LlmError)) return false;
-  if (isContextOverflowError(error)) return false;
+function matchesOutputLimit(error: LlmError): boolean {
   if (error.status !== undefined && error.status !== 400 && error.status !== 422) {
     return false;
   }
   const text = `${error.code ?? ""} ${error.message}`;
   const mentionsOutput =
-    /max_tokens|max_completion_tokens|max_output_tokens|maximum (?:number of )?output tokens?|output token limit|output limit|max output|completion token/i.test(
+    /max[_ -]?(?:output[_ -]|completion[_ -])?tokens?|maximum (?:number of )?output tokens?|output[_ -]?tokens?[_ -]?limit|output[_ -]?tokens?|output limit|max output|completion[_ -]?tokens?/i.test(
       text,
     );
   const mentionsBound =
@@ -65,6 +48,53 @@ export function isOutputLimitError(error: unknown): boolean {
       text,
     );
   return mentionsOutput && mentionsBound;
+}
+
+const CONTEXT_OVERFLOW_MESSAGE =
+  /context[_ -]?(?:length|window)|too many tokens|prompt (?:is )?too long|maximum context|exceeds?[^.]*context|request_too_large|input[^.]*too large|(?<!(?:output|completion)[_ -])token[_ -]?limit|(?<!(?:output|completion)[_ -])tokens[^.]*exceed|input length/i;
+
+export function isContextOverflowError(error: unknown): boolean {
+  if (!(error instanceof LlmError)) return false;
+  if (error.status === 413) return true;
+  if (error.status === 401 || error.status === 403) return false;
+  if (
+    error.code !== undefined &&
+    /(?:invalid|expired|missing|revoked)[_ -]?token|token[_ -]?(?:expired|invalid|missing|revoked)/i.test(
+      error.code,
+    )
+  ) {
+    return false;
+  }
+  const text = `${error.code ?? ""} ${error.message}`;
+  const mentionsContextOrPrompt =
+    /context[_ -]?(?:length|window)|prompt (?:is )?too long|prompt[_ -]?tokens?|maximum context|exceeds?[^.]*context|request_too_large|input[^.]*too (?:large|long)|input length/i.test(
+      text,
+    );
+  if (mentionsContextOrPrompt) return true;
+  if (
+    error.code !== undefined &&
+    /(?:max|output|completion)[_ -]?tokens?/i.test(error.code)
+  ) {
+    return false;
+  }
+  if (matchesOutputLimit(error)) {
+    return false;
+  }
+  if (
+    error.code !== undefined &&
+    /context|too_large|too_long|payload|too_many_tokens|(?:prompt|input)[_ -]?tokens?|token[_ -]?limit/i.test(
+      error.code,
+    )
+  ) {
+    return true;
+  }
+  return CONTEXT_OVERFLOW_MESSAGE.test(text);
+}
+
+export function isOutputLimitError(error: unknown): boolean {
+  if (!(error instanceof LlmError)) return false;
+  if (isContextOverflowError(error)) return false;
+  return matchesOutputLimit(error);
 }
 
 export function isPreviousResponseIdError(error: unknown): boolean {
@@ -722,7 +752,6 @@ async function openModelResponse(
         retryable: true,
       });
     }
-    if (isAbortError(error)) throw abortError();
     throw new LlmError(`Model request failed: ${errorMessage(error)}`, { retryable: true });
   }
   idle.touch();
@@ -746,7 +775,6 @@ async function openModelResponse(
           retryable: true,
         });
       }
-      if (isAbortError(error)) throw abortError();
       throw new LlmError(
         `Model request failed while reading HTTP ${response.status} response: ${errorMessage(error)}`,
         { status: response.status, retryable: true },
@@ -863,7 +891,6 @@ async function readResponseTextWithIdleTimeout(
       });
     }
     if (error instanceof LlmError) throw error;
-    if (isAbortError(error)) throw abortError();
     throw new LlmError(`Model request failed: ${errorMessage(error)}`, { retryable: true });
   }
 }
@@ -960,7 +987,6 @@ async function readSse(
       });
     }
     if (error instanceof LlmError) throw error;
-    if (isAbortError(error)) throw abortError();
     throw new LlmError(`Model request failed: ${errorMessage(error)}`, { retryable: true });
   } finally {
     if (!streamEnded) {

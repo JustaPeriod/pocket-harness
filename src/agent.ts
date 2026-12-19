@@ -852,7 +852,7 @@ export class HarnessCore {
     try {
       await this.ensureExtensionsLoaded(session, host, signal);
     } catch (error) {
-      if (signal.aborted || isAbortError(error)) return "cancelled";
+      if (promptCancelled()) return "cancelled";
       throw error;
     }
     if (promptCancelled()) return "cancelled";
@@ -882,7 +882,7 @@ export class HarnessCore {
         signal,
       );
     } catch (error) {
-      if (signal.aborted || isAbortError(error)) return "cancelled";
+      if (promptCancelled()) return "cancelled";
       throw error;
     }
     if (promptCancelled()) return "cancelled";
@@ -1030,7 +1030,7 @@ export class HarnessCore {
               },
             );
           } catch (error) {
-            if (signal.aborted || isAbortError(error)) throw error;
+            if (signal.aborted) throw error;
             if (
               useResponsesChain &&
               !chainFallbackUsed &&
@@ -1205,7 +1205,7 @@ export class HarnessCore {
             if (error instanceof CancelledWithOutputError) {
               return { output: error.output, images: [], cancelled: true };
             }
-            if (callSignal.aborted || isAbortError(error)) {
+            if (callSignal.aborted) {
               return {
                 output: "Error: Cancelled by the user before this tool completed.",
                 images: [],
@@ -1339,7 +1339,7 @@ export class HarnessCore {
         );
       }
     } catch (error) {
-      if (signal.aborted || isAbortError(error)) {
+      if (signal.aborted || session.deleted === true) {
         stopReason = "cancelled";
       } else {
         throw error;
@@ -1667,7 +1667,7 @@ export class HarnessCore {
               rollingSummary = summary;
               break;
             } catch (error) {
-              if (signal.aborted || isAbortError(error)) throw error;
+              if (signal.aborted) throw error;
               if (attachments.length > 0 && isContextOverflowError(error) && transcript.level !== "omitted") {
                 transcriptTokenLimit = Math.max(0, estimateTokens(transcript.text) - 1);
                 host.debug?.(`Compaction exceeded the context limit; retrying with a shorter transcript.`);
@@ -1726,7 +1726,7 @@ export class HarnessCore {
       }
       throw lastError ?? new Error("No compaction model was available.");
     } catch (error) {
-      if (signal.aborted || isAbortError(error)) {
+      if (signal.aborted) {
         if (!silent) {
           await host.emit({
             type: "compaction_failed",
@@ -1823,7 +1823,7 @@ export class HarnessCore {
     } catch (error) {
       if (!committed) await transaction.rollback(signal.aborted ? abortError() : error);
       if (!commitPersistFailed && !committed) this.persistSession(session, host);
-      if (signal.aborted || isAbortError(error)) return "cancelled";
+      if (signal.aborted) return "cancelled";
       throw new HarnessError(`Could not compact context: ${errorMessage(error)}`);
     }
   }
@@ -2078,7 +2078,7 @@ export class HarnessCore {
             signal,
           );
         } catch (error) {
-          if (signal.aborted || isAbortError(error)) throw abortError();
+          if (signal.aborted) throw abortError();
           host.debug?.(
             `Skipped workspace plugins and hooks because permission failed: ${errorMessage(error)}`,
           );
@@ -2208,7 +2208,7 @@ export class HarnessCore {
         }
         outputs.push(trimmedOutput);
       } catch (error) {
-        if (signal.aborted || isAbortError(error)) throw abortError();
+        if (signal.aborted) throw abortError();
         if (event === "beforeTool" || event === "userPromptSubmit") {
           denied = true;
           reason = `Hook failed: ${errorMessage(error)}`;
@@ -2608,8 +2608,8 @@ export class HarnessCore {
       );
       throwIfAborted(signal);
     } catch (error) {
-      if (signal.aborted || isAbortError(error) || error instanceof MediaCompactionError) {
-        const reason = signal.aborted || isAbortError(error) ? abortError() : error;
+      if (signal.aborted || error instanceof MediaCompactionError) {
+        const reason = signal.aborted ? abortError() : error;
         await transaction?.rollback(reason);
         throw reason;
       }
@@ -2663,10 +2663,10 @@ export class HarnessCore {
     const transaction = beginMediaCompactionTransaction(session, host);
     const recoveryHost = transaction?.host ?? host;
     const abortRecovery = async (error: unknown): Promise<void> => {
-      if (!signal.aborted && !isAbortError(error) && !(error instanceof MediaCompactionError)) return;
-      const reason = signal.aborted || isAbortError(error) ? abortError() : error;
+      if (!signal.aborted && !(error instanceof MediaCompactionError)) return;
+      const reason = signal.aborted ? abortError() : error;
       await transaction?.rollback(reason);
-      if (signal.aborted || isAbortError(error)) throw reason;
+      if (signal.aborted) throw reason;
       throw error;
     };
     let changed = false;
@@ -2770,7 +2770,7 @@ export class HarnessCore {
     try {
       outcome = await host.requestPermission(request, signal);
     } catch (error) {
-      if (signal.aborted || isAbortError(error)) {
+      if (signal.aborted) {
         await host.emit({
           type: "tool_call_update",
           toolCallId: request.toolCallId,
@@ -2912,7 +2912,7 @@ export class HarnessCore {
         ? `Error: ${output}`
         : output;
     } catch (error) {
-      if (signal.aborted || isAbortError(error)) {
+      if (signal.aborted) {
         await host.emit({
           type: "tool_call_update",
           toolCallId: call.id,
@@ -3056,7 +3056,10 @@ export class HarnessCore {
       const stop = await this.prompt(child, { text: promptText }, childHost, signal);
       await exposedChild?.finish(stop);
       childFinished = true;
-      if (stop === "cancelled" || signal.aborted) throw abortError();
+      if (signal.aborted) throw abortError();
+      if (stop === "cancelled") {
+        return { output: "Error: Subagent was cancelled.", status: "failed" };
+      }
       const lastAssistant = [...child.transcript].reverse().find((entry) => entry.role === "assistant");
       const resultText = lastAssistant?.text.trim() || "(subagent returned no final text)";
       const output = `Subagent ${child.id} finished:\n\n${resultText}`;
@@ -3067,10 +3070,10 @@ export class HarnessCore {
       };
     } catch (error) {
       if (exposedChild !== undefined && !childFinished) {
-        await exposedChild.finish(signal.aborted || isAbortError(error) ? "cancelled" : "error");
+        await exposedChild.finish(signal.aborted ? "cancelled" : "error");
         childFinished = true;
       }
-      if (signal.aborted || isAbortError(error)) {
+      if (signal.aborted) {
         await host.emit({
           type: "tool_call_update",
           toolCallId: call.id,
@@ -3160,7 +3163,7 @@ export class HarnessCore {
         },
       };
     } catch (error) {
-      if (signal.aborted || isAbortError(error)) {
+      if (signal.aborted) {
         await host.emit({
           type: "tool_call_update",
           toolCallId: call.id,
@@ -3316,7 +3319,7 @@ export class HarnessCore {
           signal,
         );
       } catch (error) {
-        if (signal.aborted || isAbortError(error)) {
+        if (signal.aborted) {
           const note = [beforeHook.output, "[afterTool hook cancelled]"]
             .filter((entry) => entry.trim().length > 0)
             .join("\n\n");
@@ -3445,7 +3448,7 @@ export class HarnessCore {
       return result.output;
     } catch (error) {
       await pendingOutput;
-      if (signal.aborted || isAbortError(error)) {
+      if (signal.aborted) {
         await host.emit({
           type: "tool_call_update",
           toolCallId: call.id,

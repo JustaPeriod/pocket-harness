@@ -123,6 +123,70 @@ test("output-limit errors are classified separately from context overflow", () =
 
   const auth = new LlmError("HTTP 401 invalid API key", { status: 401 });
   assert.equal(isOutputLimitError(auth), false);
+  assert.equal(isContextOverflowError(auth), false);
+
+  const authToken = new LlmError("Invalid token", { status: 401, code: "invalid_token" });
+  assert.equal(isContextOverflowError(authToken), false);
+  assert.equal(isOutputLimitError(authToken), false);
+
+  const expiredToken = new LlmError("Token expired", { status: 400, code: "token_expired" });
+  assert.equal(isContextOverflowError(expiredToken), false);
+
+  const outputCode = new LlmError("max_tokens must be <= 4096", {
+    status: 400,
+    code: "max_tokens_exceeded",
+  });
+  assert.equal(isContextOverflowError(outputCode), false);
+  assert.equal(isOutputLimitError(outputCode), true);
+
+  const outputCodeWithContextMessage = new LlmError(
+    "The requested max_tokens exceeds the model context window for this prompt",
+    {
+      status: 400,
+      code: "max_tokens_exceeded",
+    },
+  );
+  assert.equal(isContextOverflowError(outputCodeWithContextMessage), true);
+  assert.equal(isOutputLimitError(outputCodeWithContextMessage), false);
+
+  const tokenLimitWithMaxTokens = new LlmError("max_tokens must be <= 4096", {
+    status: 400,
+    code: "token_limit_exceeded",
+  });
+  assert.equal(isContextOverflowError(tokenLimitWithMaxTokens), false);
+  assert.equal(isOutputLimitError(tokenLimitWithMaxTokens), true);
+  assert.equal(extractMaxOutputLimit(tokenLimitWithMaxTokens), 4096);
+
+  const outputTokenLimit = new LlmError("Output token limit exceeded: max_tokens must be <= 2048", {
+    status: 400,
+    code: "invalid_request_error",
+  });
+  assert.equal(isContextOverflowError(outputTokenLimit), false);
+  assert.equal(isOutputLimitError(outputTokenLimit), true);
+  assert.equal(extractMaxOutputLimit(outputTokenLimit), 2048);
+
+  const completionExceed = new LlmError("Requested 8000 completion tokens, exceeding the limit of 4096", {
+    status: 400,
+    code: "invalid_request_error",
+  });
+  assert.equal(isContextOverflowError(completionExceed), false);
+  assert.equal(isOutputLimitError(completionExceed), true);
+
+  const promptPlusCompletion = new LlmError(
+    "Prompt tokens (5000) + completion tokens (4000) exceed 8192",
+    { status: 400, code: "invalid_request_error" },
+  );
+  assert.equal(isContextOverflowError(promptPlusCompletion), true);
+  assert.equal(isOutputLimitError(promptPlusCompletion), false);
+
+  const promptTokenLimit = new LlmError("Prompt token limit exceeded", {
+    status: 400,
+    code: "token_limit_exceeded",
+  });
+  assert.equal(isContextOverflowError(promptTokenLimit), true);
+
+  const payloadTooLarge = new LlmError("Payload too large", { status: 413 });
+  assert.equal(isContextOverflowError(payloadTooLarge), true);
 });
 
 test("compaction clamps by the catalog output limit and retries with smaller budgets", async () => {

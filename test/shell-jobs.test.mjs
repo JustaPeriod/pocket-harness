@@ -346,3 +346,64 @@ test("background jobs keep newest output on overflow and tolerate non-fatal Powe
     removeDir(dataDir);
   }
 });
+
+test("foreground shell timeout fallback reports unconfirmed termination when a descendant keeps pipes open", async () => {
+  const root = tempDir("shell-lingering-ws");
+  const dataDir = tempDir("shell-lingering-data");
+  const pidFile = path.join(root, "descendant.pid");
+  const spawnerFile = path.join(root, "spawn-lingering.mjs");
+  fs.writeFileSync(
+    spawnerFile,
+    [
+      'import { spawn } from "node:child_process";',
+      'import * as fs from "node:fs";',
+      'const child = spawn(process.execPath, ["-e", "console.log(\'DESCENDANT_STARTED\'); setTimeout(() => {}, 10000);"], {',
+      `  cwd: ${JSON.stringify(os.tmpdir())},`,
+      '  detached: true,',
+      '  stdio: ["ignore", "inherit", "inherit"],',
+      '});',
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+      "child.unref();",
+      'console.log("PARENT_EXITED");',
+    ].join("\n"),
+    "utf8",
+  );
+  const shell = detectShell();
+  const cmd = shellCommand(
+    shell,
+    `& ${JSON.stringify(process.execPath).replaceAll('"', "'")} '${spawnerFile.replaceAll("'", "''")}'`,
+    `${JSON.stringify(process.execPath)} ${JSON.stringify(spawnerFile)}`,
+  );
+  try {
+    const context = {
+      workspace: new Workspace(root),
+      config: makeConfig(dataDir, { shellTimeoutMs: 1000 }),
+      signal: new AbortController().signal,
+    };
+    const started = Date.now();
+    const result = await executeTool("shell", { command: cmd, timeout_ms: 1000 }, context);
+    const elapsed = Date.now() - started;
+    assert.equal(result.isError, true);
+    assert.equal(result.rawOutput.timedOut, true);
+    assert.equal(result.rawOutput.terminationUnconfirmed, true);
+    assert.equal(result.rawOutput.exitCode, 0);
+    assert.match(result.output, /exit code: 0/);
+    assert.match(result.output, /timed out after 1000 ms; termination could not be confirmed/i);
+    assert.doesNotMatch(result.output, /was terminated/i);
+    assert.match(result.output, /PARENT_EXITED/);
+    assert.ok(elapsed < 6000, `expected fallback timeout promptly, took ${elapsed} ms`);
+  } finally {
+    if (fs.existsSync(pidFile)) {
+      const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+    }
+    removeDir(root);
+    removeDir(dataDir);
+  }
+});

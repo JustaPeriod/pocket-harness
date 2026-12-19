@@ -748,3 +748,132 @@ test("timer configuration rejects overflow and clamps hook delays", async () => 
     assert.equal(loadHookDefinitionsFromFiles([hookFile])[0].timeoutMs, MAX_TIMER_DELAY_MS);
   } finally { await server.close(); removeDir(root); }
 });
+
+test("internal AbortError in a tool or afterTool hook does not cancel sibling tools or the turn", async () => {
+  const workspace = tempDir();
+  const dataDir = tempDir();
+  fs.writeFileSync(path.join(workspace, "note.txt"), "hello world");
+  const sockets = new Set();
+  const bodies = [];
+  const server = http.createServer(async (request, response) => {
+    let text = "";
+    for await (const chunk of request) text += chunk.toString();
+    const body = JSON.parse(text);
+    bodies.push(body);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (bodies.length === 1) {
+      response.write(`data: ${JSON.stringify({
+        choices: [{
+          index: 0,
+          delta: {
+            tool_calls: [
+              { index: 0, id: "call_abort", type: "function", function: { name: "aborting_read", arguments: "{}" } },
+              { index: 1, id: "call_ok", type: "function", function: { name: "slow_ok_read", arguments: "{}" } },
+            ],
+          },
+        }],
+      })}\n\n`);
+      response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+    } else if (bodies.length === 2) {
+      response.write(`data: ${JSON.stringify({
+        choices: [{
+          index: 0,
+          delta: {
+            tool_calls: [
+              { index: 0, id: "call_hooked", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "note.txt" }) } },
+            ],
+          },
+        }],
+      })}\n\n`);
+      response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+    } else {
+      response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "All done." } }] })}\n\n`);
+      response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+    }
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const core = new HarnessCore({
+      baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+      apiKey: "test-key",
+      model: "fake-model",
+      reasoningEffort: "off",
+      autoCompact: false,
+      precomputeCompaction: false,
+      requestRetries: 0,
+      requestTimeoutMs: 5000,
+      shellTimeoutMs: 5000,
+      dataDir,
+      debug: false,
+    }, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    session.extensionsLoaded = true;
+    session.sessionStartRan = true;
+    let siblingCompleted = false;
+    session.mcpTools = [
+      {
+        modelName: "aborting_read",
+        serverName: "plugin",
+        mcpName: "aborting_read",
+        title: "Aborting read",
+        kind: "read",
+        readOnly: true,
+        requiresPermission: false,
+        definition: { type: "function", function: { name: "aborting_read", description: "Throws AbortError", parameters: { type: "object", properties: {} } } },
+        call: async () => {
+          const error = new Error("internal timeout abort");
+          error.name = "AbortError";
+          throw error;
+        },
+      },
+      {
+        modelName: "slow_ok_read",
+        serverName: "plugin",
+        mcpName: "slow_ok_read",
+        title: "Slow ok read",
+        kind: "read",
+        readOnly: true,
+        requiresPermission: false,
+        definition: { type: "function", function: { name: "slow_ok_read", description: "Completes after delay", parameters: { type: "object", properties: {} } } },
+        call: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          siblingCompleted = true;
+          return { text: "sibling ok", isError: false };
+        },
+      },
+    ];
+    session.hooks = [
+      {
+        event: "afterTool",
+        matcher: "read_file",
+        run: async () => {
+          const error = new Error("hook internal abort");
+          error.name = "AbortError";
+          throw error;
+        },
+      },
+    ];
+    const events = [];
+    const host = { emit: async (event) => { events.push(event); }, requestPermission: async () => "allow", debug() {} };
+    const stop = await core.prompt(session, { text: "run tools" }, host, new AbortController().signal);
+    assert.equal(stop, "end_turn");
+    assert.equal(siblingCompleted, true);
+    const toolMessages = session.messages.filter((message) => message.role === "tool");
+    assert.equal(toolMessages.find((message) => message.tool_call_id === "call_abort").content, "Error: internal timeout abort");
+    assert.equal(toolMessages.find((message) => message.tool_call_id === "call_ok").content, "sibling ok");
+    const hookedContent = toolMessages.find((message) => message.tool_call_id === "call_hooked").content;
+    assert.match(hookedContent, /hello world/);
+    assert.match(hookedContent, /Hook failed: hook internal abort/);
+    assert.equal(events.find((event) => event.type === "tool_call_update" && event.toolCallId === "call_hooked" && event.status !== "in_progress").status, "completed");
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});

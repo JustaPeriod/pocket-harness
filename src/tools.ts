@@ -10,7 +10,7 @@ import { StringDecoder } from "node:string_decoder";
 import * as vm from "node:vm";
 import * as zlib from "node:zlib";
 
-import { abortError, isAbortError, throwIfAborted } from "./abort.js";
+import { abortError, throwIfAborted } from "./abort.js";
 import { buildChildEnv } from "./config.js";
 import { loadSkill } from "./extensibility.js";
 import { compilePathGlob, walkGitIgnoredFiles } from "./gitignore.js";
@@ -2791,6 +2791,7 @@ async function runShellCommand(
     let stderrTruncated = false;
     let spawnError: Error | undefined;
     let abortFallback: NodeJS.Timeout | undefined;
+    let timeoutFallback: NodeJS.Timeout | undefined;
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
 
@@ -2802,19 +2803,68 @@ async function runShellCommand(
       stdio: ["ignore", "pipe", "pipe"],
     });
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      terminateProcessTree(child.pid);
-    }, timeoutMs);
+    const buildResult = (
+      code: number | null,
+      closeSignal: NodeJS.Signals | null,
+      terminationUnconfirmed = false,
+    ): ToolResult => {
+      const exitCode = code ?? (closeSignal ? 128 : null);
+      const stdoutText = stdoutTruncated ? stdout.slice(-20_000) : truncateMiddle(stdout, 20_000);
+      const stderrText = stderrTruncated ? stderr.slice(-20_000) : truncateMiddle(stderr, 20_000);
+      const lines: string[] = [];
+      if (timedOut) {
+        lines.push(
+          terminationUnconfirmed
+            ? `Error: Command timed out after ${timeoutMs} ms; termination could not be confirmed because output streams remained open.`
+            : `Error: Command timed out after ${timeoutMs} ms and was terminated.`,
+        );
+      } else if (aborted) {
+        lines.push("Error: Command cancelled and was terminated.");
+      } else if (spawnError !== undefined) {
+        lines.push(`Error: Could not start shell: ${spawnError.message}`);
+      }
+      lines.push(`exit code: ${exitCode === null ? "unknown" : exitCode}`);
+      lines.push(`stdout:\n${stdoutText || "(empty)"}${stdoutTruncated ? "\n(earlier stdout truncated)" : ""}`);
+      lines.push(`stderr:\n${stderrText || "(empty)"}${stderrTruncated ? "\n(earlier stderr truncated)" : ""}`);
+      const output = truncateMiddle(lines.join("\n"), MAX_MODEL_OUTPUT_CHARS);
+      const isError = timedOut || aborted || spawnError !== undefined || exitCode !== 0;
+      return {
+        output,
+        isError,
+        rawOutput: {
+          exitCode,
+          timedOut,
+          ...(terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
+          stdout: stdoutTruncated ? stdout.slice(-10_000) : truncateMiddle(stdout, 10_000),
+          stderr: stderrTruncated ? stderr.slice(-10_000) : truncateMiddle(stderr, 10_000),
+          ...(spawnError === undefined ? {} : { error: spawnError.message }),
+        },
+      };
+    };
 
     const finish = (result: ToolResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (abortFallback !== undefined) clearTimeout(abortFallback);
+      if (timeoutFallback !== undefined) clearTimeout(timeoutFallback);
       context.signal.removeEventListener("abort", onAbort);
       resolve({ result, timedOut });
     };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      terminateProcessTree(child.pid);
+      timeoutFallback = setTimeout(() => {
+        if (settled) return;
+        appendOutput("stdout", stdoutDecoder.end());
+        appendOutput("stderr", stderrDecoder.end());
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(buildResult(child.exitCode, child.signalCode, true));
+      }, 2000);
+      timeoutFallback.unref?.();
+    }, timeoutMs);
 
     const onAbort = () => {
       aborted = true;
@@ -2865,33 +2915,7 @@ async function runShellCommand(
       if (settled) return;
       appendOutput("stdout", stdoutDecoder.end());
       appendOutput("stderr", stderrDecoder.end());
-      const exitCode = code ?? (closeSignal ? 128 : null);
-      const stdoutText = stdoutTruncated ? stdout.slice(-20_000) : truncateMiddle(stdout, 20_000);
-      const stderrText = stderrTruncated ? stderr.slice(-20_000) : truncateMiddle(stderr, 20_000);
-      const lines: string[] = [];
-      if (timedOut) {
-        lines.push(`Error: Command timed out after ${timeoutMs} ms and was terminated.`);
-      } else if (aborted) {
-        lines.push("Error: Command cancelled and was terminated.");
-      } else if (spawnError !== undefined) {
-        lines.push(`Error: Could not start shell: ${spawnError.message}`);
-      }
-      lines.push(`exit code: ${exitCode === null ? "unknown" : exitCode}`);
-      lines.push(`stdout:\n${stdoutText || "(empty)"}${stdoutTruncated ? "\n(earlier stdout truncated)" : ""}`);
-      lines.push(`stderr:\n${stderrText || "(empty)"}${stderrTruncated ? "\n(earlier stderr truncated)" : ""}`);
-      const output = truncateMiddle(lines.join("\n"), MAX_MODEL_OUTPUT_CHARS);
-      const isError = timedOut || aborted || spawnError !== undefined || exitCode !== 0;
-      finish({
-        output,
-        isError,
-        rawOutput: {
-          exitCode,
-          timedOut,
-          stdout: stdoutTruncated ? stdout.slice(-10_000) : truncateMiddle(stdout, 10_000),
-          stderr: stderrTruncated ? stderr.slice(-10_000) : truncateMiddle(stderr, 10_000),
-          ...(spawnError === undefined ? {} : { error: spawnError.message }),
-        },
-      });
+      finish(buildResult(code, closeSignal));
     });
   });
 }
@@ -3420,7 +3444,7 @@ async function resolveSafeWebTarget(
   try {
     resolved = await lookupWithSignal(normalizedHost, userSignal, timeoutSignal, timeoutMs);
   } catch (error) {
-    if (userSignal.aborted || isAbortError(error)) throw abortError();
+    if (userSignal.aborted) throw abortError();
     if (timeoutSignal.aborted) throw new Error(`Web request timed out after ${timeoutMs} ms.`);
     throw new Error(`Could not resolve host "${host}": ${errorMessage(error)}`);
   }
@@ -4037,7 +4061,7 @@ export async function executeTool(
         throw new ToolInputError(`Unknown tool "${name}".`);
     }
   } catch (error) {
-    if (isAbortError(error) || context.signal.aborted) throw abortError();
+    if (context.signal.aborted) throw abortError();
     return readError(errorMessage(error));
   }
 }
