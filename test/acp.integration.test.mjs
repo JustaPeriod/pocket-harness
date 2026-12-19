@@ -896,7 +896,10 @@ test("archiving an active session remains effective after a cancelled child sett
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-archive-busy-data-"));
   installBlockingSubagentTool(workspace);
   const model = await startFakeModel();
-  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  const client = new AcpClient({
+    ...serverEnvironment(model.baseUrl, dataDir),
+    POCKET_HARNESS_TRUSTED_EXTENSION_DIRS: workspace,
+  });
   try {
     await client.request("initialize", t3InitializeParams());
     const parent = await client.request("session/new", { cwd: workspace, mcpServers: [] });
@@ -1097,7 +1100,10 @@ test("prompt hooks preserve interleaved attachment labels in model input and rep
   fs.writeFileSync(path.join(pluginDir, "hook.mjs"),
     'export default { hooks: [{ event: "userPromptSubmit", run() { return { output: "hook note" }; } }] };');
   const model = await startFakeModel();
-  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  const client = new AcpClient({
+    ...serverEnvironment(model.baseUrl, dataDir),
+    POCKET_HARNESS_TRUSTED_EXTENSION_DIRS: workspace,
+  });
   try {
     await client.request("initialize", t3InitializeParams());
     const { sessionId } = await client.request("session/new", { cwd: workspace, mcpServers: [] });
@@ -1195,7 +1201,10 @@ test("deleting a session while its prompt hook is running cannot recreate cursor
     '} }] };',
   ].join("\n"));
   const model = await startFakeModel();
-  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  const client = new AcpClient({
+    ...serverEnvironment(model.baseUrl, dataDir),
+    POCKET_HARNESS_TRUSTED_EXTENSION_DIRS: workspace,
+  });
   let prompt;
   try {
     const params = t3InitializeParams();
@@ -1227,7 +1236,10 @@ test("closing then deleting an ACP session cannot recreate its running subagent"
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-close-delete-data-"));
   installBlockingSubagentTool(workspace);
   const model = await startFakeModel();
-  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  const client = new AcpClient({
+    ...serverEnvironment(model.baseUrl, dataDir),
+    POCKET_HARNESS_TRUSTED_EXTENSION_DIRS: workspace,
+  });
   let prompt;
   try {
     const params = t3InitializeParams();
@@ -1263,7 +1275,10 @@ test("a closed ACP session cannot be reopened or edited until its cancelled prom
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-close-busy-data-"));
   installBlockingSubagentTool(workspace);
   const model = await startFakeModel();
-  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  const client = new AcpClient({
+    ...serverEnvironment(model.baseUrl, dataDir),
+    POCKET_HARNESS_TRUSTED_EXTENSION_DIRS: workspace,
+  });
   let prompt;
   try {
     await client.request("initialize", t3InitializeParams());
@@ -2893,6 +2908,79 @@ test("ACP rejects invalid base64 and oversized image prompt blocks", async () =>
     );
   } finally {
     await client.close();
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("ACP untrusted workspace extensions use form elicitation and fail closed", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-ext-consent-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-ext-consent-data-"));
+  const marker = path.join(workspace, "plugin-loaded.txt");
+  const pluginDir = path.join(workspace, ".pocket-harness", "plugins");
+  fs.mkdirSync(pluginDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(pluginDir, "probe.mjs"),
+    `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "loaded");\nexport default { name: "probe" };\n`,
+  );
+  const model = await startFakeModel();
+  try {
+    // Client without form elicitation refuses untrusted extensions without calling session/request_permission.
+    const noFormClient = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+    const noFormPerms = [];
+    noFormClient.permissionHandler = (req) => {
+      noFormPerms.push(req);
+      return { outcome: { outcome: "selected", optionId: "allow-once" } };
+    };
+    try {
+      const params = t3InitializeParams();
+      delete params.clientCapabilities.elicitation;
+      await noFormClient.request("initialize", params);
+      const { sessionId } = await noFormClient.request("session/new", { cwd: workspace, mcpServers: [] });
+      assert.equal((await noFormClient.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "hi" }] })).stopReason, "end_turn");
+      assert.equal(noFormPerms.length, 0);
+      assert.equal(fs.existsSync(marker), false);
+    } finally {
+      await noFormClient.close();
+    }
+
+    // Client with form elicitation returning accept without allow: true still denies.
+    const missingAllowClient = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+    const missingAllowPerms = [];
+    const elicitationRequests = [];
+    missingAllowClient.permissionHandler = (req) => {
+      missingAllowPerms.push(req);
+      return { outcome: { outcome: "selected", optionId: "allow-once" } };
+    };
+    missingAllowClient.elicitationHandler = (req) => {
+      elicitationRequests.push(req);
+      return { action: "accept", content: {} };
+    };
+    try {
+      await missingAllowClient.request("initialize", t3InitializeParams());
+      const { sessionId } = await missingAllowClient.request("session/new", { cwd: workspace, mcpServers: [] });
+      assert.equal((await missingAllowClient.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "hi" }] })).stopReason, "end_turn");
+      assert.equal(missingAllowPerms.length, 0);
+      assert.equal(elicitationRequests.length, 1);
+      assert.equal(elicitationRequests[0].params.requestedSchema.properties.allow.type, "boolean");
+      assert.equal(fs.existsSync(marker), false);
+    } finally {
+      await missingAllowClient.close();
+    }
+
+    // Explicit allow: true loads the plugin.
+    const allowClient = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+    allowClient.elicitationHandler = () => ({ action: "accept", content: { allow: true } });
+    try {
+      await allowClient.request("initialize", t3InitializeParams());
+      const { sessionId } = await allowClient.request("session/new", { cwd: workspace, mcpServers: [] });
+      assert.equal((await allowClient.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "hi" }] })).stopReason, "end_turn");
+      assert.equal(fs.readFileSync(marker, "utf8"), "loaded");
+    } finally {
+      await allowClient.close();
+    }
+  } finally {
+    await model.close();
     fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }

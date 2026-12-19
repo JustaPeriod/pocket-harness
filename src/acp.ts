@@ -413,6 +413,38 @@ export function makeAcpHost(
     },
 
     async requestPermission(request, signal): Promise<PermissionOutcome> {
+      const explicitApproval =
+        request.explicitApproval === true || request.name === "workspace_extensions";
+      if (explicitApproval) {
+        if (!options.supportsElicitationForm) {
+          debugLog(
+            config,
+            `Skipped "${request.name}" because the client does not support form elicitation for explicit approval; add the folder to trustedExtensionDirs to allow it.`,
+          );
+          return "deny";
+        }
+        const response = await host.elicit!(
+          {
+            mode: "form",
+            message: `${request.title}. Workspace extensions run inside the Pocket Harness process with access to environment variables and files. Allow only if you trust this workspace, or add the folder to trustedExtensionDirs.`,
+            requestedSchema: {
+              type: "object",
+              properties: {
+                allow: {
+                  type: "boolean",
+                  title: "Allow untrusted workspace extensions to load",
+                  default: false,
+                },
+              },
+              required: ["allow"],
+            },
+          },
+          signal,
+          request.toolCallId,
+        );
+        if (response.action === "cancel" || signal.aborted) return "cancelled";
+        return response.action === "accept" && response.content?.allow === true ? "allow" : "deny";
+      }
       try {
         const response = await client.request(
           "session/request_permission",
@@ -1024,6 +1056,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         }),
         onToolsChanged: (bindings) => {
           session.mcpTools = bindings;
+          core.rebindPluginTools(session);
         },
       },
     );

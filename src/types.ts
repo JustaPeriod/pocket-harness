@@ -151,6 +151,7 @@ export interface PermissionRequest {
   kind: ToolKind;
   rawInput: unknown;
   locations?: ToolLocation[];
+  explicitApproval?: boolean;
 }
 
 export type PermissionOutcome = "allow" | "deny" | "cancelled";

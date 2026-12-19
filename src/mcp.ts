@@ -424,6 +424,10 @@ abstract class McpConnectionBase {
     this.pending.clear();
   }
 
+  protected onPendingAborted(_id: number): void {
+    // Subclasses can abort transport work tied to a removed request.
+  }
+
   protected rejectPending(id: number, reason: Error): void {
     const pending = this.pending.get(id);
     if (pending === undefined) return;
@@ -635,6 +639,7 @@ abstract class McpConnectionBase {
       if (options.timeoutMs !== undefined) {
         timer = setTimeout(() => {
           if (!this.pending.delete(id)) return;
+          this.onPendingAborted(id);
           pending.reject(
             new Error(`MCP server "${this.name}" ${method} timed out after ${options.timeoutMs} ms.`),
           );
@@ -644,6 +649,7 @@ abstract class McpConnectionBase {
       if (options.signal !== undefined) {
         abortListener = () => {
           if (!this.pending.delete(id)) return;
+          this.onPendingAborted(id);
           this.notify("notifications/cancelled", {
             requestId: id,
             reason: "Cancelled by user",
@@ -656,6 +662,7 @@ abstract class McpConnectionBase {
         this.sendJson({ jsonrpc: "2.0", id, method, params });
       } catch (error) {
         if (this.pending.delete(id)) {
+          this.onPendingAborted(id);
           pending.reject(error instanceof Error ? error : new Error(String(error)));
         }
       }
@@ -1160,6 +1167,7 @@ class McpHttpConnection extends McpConnectionBase {
   private readonly configuredHeaders: Record<string, string>;
   private sessionId: string | undefined;
   private sendQueue: Promise<void> = Promise.resolve();
+  private readonly requestControllers = new Map<number, AbortController>();
 
   constructor(
     spec: McpHttpServerSpec,
@@ -1197,15 +1205,39 @@ class McpHttpConnection extends McpConnectionBase {
     }
   }
 
+  protected override onPendingAborted(id: number): void {
+    const controller = this.requestControllers.get(id);
+    if (controller !== undefined) {
+      this.requestControllers.delete(id);
+      controller.abort();
+    }
+  }
+
   protected sendJson(message: unknown): void {
     if (this.exited) throw new Error(`MCP server "${this.name}" is closed.`);
     const requestId = requestMessageId(message);
+    const requestController = requestId !== undefined ? new AbortController() : undefined;
+    if (requestId !== undefined && requestController !== undefined) {
+      this.requestControllers.set(requestId, requestController);
+    }
     const send = async (): Promise<void> => {
-      if (this.exited || (requestId !== undefined && !this.hasPendingRequest(requestId))) return;
+      if (
+        this.exited ||
+        (requestId !== undefined &&
+          (!this.hasPendingRequest(requestId) || requestController?.signal.aborted === true))
+      ) {
+        if (requestId !== undefined && this.requestControllers.get(requestId) === requestController) {
+          this.requestControllers.delete(requestId);
+        }
+        return;
+      }
       try {
-        await this.postMessage(message, requestId);
+        await this.postMessage(message, requestId, requestController);
       } catch (error: unknown) {
-        this.handlePostFailure(error, requestId);
+        if (requestId !== undefined && this.requestControllers.get(requestId) === requestController) {
+          this.requestControllers.delete(requestId);
+        }
+        this.handlePostFailure(error, requestId, requestController);
       }
     };
     // Replies and cancellations must not wait behind the request they unblock.
@@ -1222,20 +1254,32 @@ class McpHttpConnection extends McpConnectionBase {
     });
   }
 
-  private handlePostFailure(error: unknown, requestId: number | undefined): void {
-    if (this.closeController.signal.aborted) return;
+  private handlePostFailure(
+    error: unknown,
+    requestId: number | undefined,
+    requestController?: AbortController,
+  ): void {
+    if (this.closeController.signal.aborted || requestController?.signal.aborted) return;
     const reason = error instanceof Error ? error : new Error(String(error));
     this.log?.(`MCP server "${this.name}" HTTP write failed: ${errorMessage(reason)}`);
     if (requestId !== undefined) this.rejectPending(requestId, reason);
   }
 
-  private async postMessage(message: unknown, requestId: number | undefined): Promise<void> {
+  private async postMessage(
+    message: unknown,
+    requestId: number | undefined,
+    requestController?: AbortController,
+  ): Promise<void> {
+    const signal =
+      requestController !== undefined
+        ? AbortSignal.any([this.closeController.signal, requestController.signal])
+        : AbortSignal.any([this.closeController.signal, AbortSignal.timeout(HANDSHAKE_TIMEOUT_MS)]);
     const response = await fetch(this.url, {
       method: "POST",
       redirect: "manual",
       headers: this.buildHeaders("application/json, text/event-stream", true),
       body: JSON.stringify(message),
-      signal: this.closeController.signal,
+      signal,
     });
     if (!response.ok) {
       const detail = (await response.text().catch(() => "")).slice(0, 500);
@@ -1249,9 +1293,15 @@ class McpHttpConnection extends McpConnectionBase {
     }
     // A server can keep an SSE response open while awaiting a client callback.
     // Consume it independently so later POSTs can be sent as soon as headers arrive.
-    void this.consumePostResponse(response).catch((error: unknown) => {
-      this.handlePostFailure(error, requestId);
-    });
+    void this.consumePostResponse(response)
+      .catch((error: unknown) => {
+        this.handlePostFailure(error, requestId, requestController);
+      })
+      .finally(() => {
+        if (requestId !== undefined && this.requestControllers.get(requestId) === requestController) {
+          this.requestControllers.delete(requestId);
+        }
+      });
   }
 
   private async consumePostResponse(response: Response): Promise<void> {
@@ -1302,6 +1352,7 @@ class McpHttpConnection extends McpConnectionBase {
   }
 
   protected closeTransport(): void {
+    this.requestControllers.clear();
     // Aborting closeController stops active fetches.
   }
 }
@@ -1713,16 +1764,16 @@ function convertPromptResult(rawResult: unknown, name: string): McpCallOutcome {
   };
 }
 
-function sanitizeToolName(name: string): string {
+export function sanitizeToolName(name: string): string {
   const cleaned = name.replace(/[^A-Za-z0-9_-]/gu, "_");
   return cleaned.length > 0 ? cleaned : "tool";
 }
 
-function limitToolName(name: string): string {
+export function limitToolName(name: string): string {
   return name.length <= 64 ? name : name.slice(0, 64);
 }
 
-function uniqueModelToolName(base: string, reserved: ReadonlySet<string>): string {
+export function uniqueModelToolName(base: string, reserved: ReadonlySet<string>): string {
   let candidate = limitToolName(base);
   let suffix = 2;
   while (reserved.has(candidate)) {

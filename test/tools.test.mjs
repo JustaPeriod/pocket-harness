@@ -418,6 +418,38 @@ test("read_file stops early on huge files, search_files guards against catastrop
     await executeTool("edit_file", { path: "atomic.txt", old_string: "first", new_string: "second" }, context);
     assert.equal(fs.readFileSync(atomicTarget, "utf8"), "second\n");
     assert.equal(fs.readdirSync(root).some((name) => name.endsWith(".tmp")), false);
+
+    // Exact-limit search_files and glob must not report truncation.
+    const exactDir = path.join(root, "exact-limit");
+    fs.mkdirSync(exactDir, { recursive: true });
+    fs.writeFileSync(path.join(exactDir, "one.txt"), "needle\nnoise\n");
+    fs.writeFileSync(path.join(exactDir, "two.txt"), "needle\nmore noise\n");
+    fs.writeFileSync(path.join(exactDir, "zzz.log"), "no hit here\n");
+
+    const exactSearch = await executeTool("search_files", { pattern: "needle", path: "exact-limit", max_results: 2 }, context);
+    assert.equal(exactSearch.isError, false);
+    assert.equal(exactSearch.rawOutput.matches, 2);
+    assert.equal(exactSearch.rawOutput.truncated, false);
+    assert.doesNotMatch(exactSearch.output, /stopped at/);
+
+    const exactGlob = await executeTool("glob", { pattern: "*.txt", path: "exact-limit", limit: 2 }, context);
+    assert.equal(exactGlob.isError, false);
+    assert.equal(exactGlob.rawOutput.files.length, 2);
+    assert.equal(exactGlob.rawOutput.truncated, false);
+    assert.doesNotMatch(exactGlob.output, /stopped at/);
+
+    fs.writeFileSync(path.join(exactDir, "three.txt"), "needle\n");
+    const overSearch = await executeTool("search_files", { pattern: "needle", path: "exact-limit", max_results: 2 }, context);
+    assert.equal(overSearch.isError, false);
+    assert.equal(overSearch.rawOutput.matches, 2);
+    assert.equal(overSearch.rawOutput.truncated, true);
+    assert.match(overSearch.output, /stopped at 2 matches/);
+
+    const overGlob = await executeTool("glob", { pattern: "*.txt", path: "exact-limit", limit: 2 }, context);
+    assert.equal(overGlob.isError, false);
+    assert.equal(overGlob.rawOutput.files.length, 2);
+    assert.equal(overGlob.rawOutput.truncated, true);
+    assert.match(overGlob.output, /stopped at 2 matches/);
   } finally {
     removeDir(root);
     removeDir(dataDir);

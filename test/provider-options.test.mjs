@@ -1052,3 +1052,53 @@ test("streaming requests use an idle timeout instead of killing active long stre
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("large model catalogs preserve metadata for configured and allowed models past position 256", async () => {
+  const models = Array.from({ length: 300 }, (_, index) =>
+    index === 280
+      ? {
+          id: "target-model",
+          context_length: 999999,
+          max_output_tokens: 12345,
+          supported_reasoning_efforts: ["low", "high"],
+        }
+      : index === 295
+        ? { id: "allowed-late", context_length: 555555 }
+        : { id: `m-${index}`, context_length: 10000 },
+  );
+  const server = http.createServer((request, response) => {
+    if (request.url === "/v1/models") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ data: models }));
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  try {
+    const fullCatalog = new ModelCatalog(makeConfig(baseUrl, ".", { model: "target-model" }));
+    const loaded = await fullCatalog.ensureLoaded();
+    assert.equal(fullCatalog.hasLiveModels(), true);
+    assert.equal(loaded.length, 256);
+    assert.equal(loaded[0].id, "target-model");
+    assert.equal(loaded[0].contextLength, 999999);
+    assert.equal(loaded[0].maxOutputTokens, 12345);
+    assert.deepEqual(loaded[0].supportedEfforts, ["low", "high"]);
+
+    const restrictedCatalog = new ModelCatalog(
+      makeConfig(baseUrl, ".", {
+        model: "target-model",
+        availableModels: ["target-model", "allowed-late"],
+      }),
+    );
+    const restricted = await restrictedCatalog.ensureLoaded();
+    assert.equal(restricted.length, 2);
+    assert.equal(restricted[0].contextLength, 999999);
+    assert.equal(restricted[1].id, "allowed-late");
+    assert.equal(restricted[1].contextLength, 555555);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

@@ -109,6 +109,7 @@ export interface HarnessConfig {
   requestTimeoutMs: number;
   shellTimeoutMs: number;
   webSearchUrl: string;
+  allowLocalWebRequests?: boolean;
   dataDir: string;
   trustedExtensionDirs?: string[];
   fullAccess?: boolean;
@@ -808,6 +809,7 @@ export function loadConfig(): LoadedConfig {
       pickNumber("shellTimeoutMs", raw, issues, { integer: true, min: 1000 }) ?? 120_000,
     webSearchUrl:
       pickString("webSearchUrl", raw, issues) ?? "https://html.duckduckgo.com/html/?q={query}",
+    allowLocalWebRequests: pickBoolean("allowLocalWebRequests", raw, issues) ?? false,
     dataDir,
     trustedExtensionDirs: pickStringList("trustedExtensionDirs", raw, issues, []),
     fullAccess: pickBoolean("fullAccess", raw, issues) ?? false,
@@ -901,6 +903,7 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `requestTimeoutMs:   ${config.requestTimeoutMs}`,
     `shellTimeoutMs:     ${config.shellTimeoutMs}`,
     `webSearchUrl:       ${config.webSearchUrl}`,
+    `allowLocalWebRequests: ${config.allowLocalWebRequests === true}`,
     `apiKeyHeader:       ${config.apiKeyHeader}`,
     `apiKeyPrefix:       ${JSON.stringify(config.apiKeyPrefix)}`,
     `apiKeyQueryParam:   ${config.apiKeyQueryParam ?? "(unset)"}`,

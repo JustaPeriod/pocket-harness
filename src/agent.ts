@@ -63,9 +63,12 @@ import {
   type LlmResult,
   type LlmToolCall,
 } from "./llm.js";
+import { limitToolName, sanitizeToolName, uniqueModelToolName } from "./mcp.js";
 import { buildSystemPrompt } from "./prompt.js";
 import { SessionStore, type CacheUsage, type StoredCursor, type StoredSession, type TranscriptEntry } from "./sessionStore.js";
 import {
+  MAX_ACP_TEXT_CHARS,
+  MAX_MODEL_OUTPUT_CHARS,
   ShellJobManager,
   TOOL_DEFINITIONS,
   describeToolCall,
@@ -75,6 +78,7 @@ import {
   runHookCommand,
   toolKindForName,
   toolResultForAcp,
+  truncateMiddle,
 } from "./tools.js";
 import type {
   AgentEvent,
@@ -298,20 +302,53 @@ function hasMatchingToolHooks(session: AgentSession, toolName: string): boolean 
   );
 }
 
-function toolBatchKind(session: AgentSession, call: LlmToolCall): ToolBatchKind {
+function toolBatchKind(
+  session: AgentSession,
+  call: LlmToolCall,
+  bindings?: readonly McpToolBinding[],
+): ToolBatchKind {
   if (hasMatchingToolHooks(session, call.name)) {
     return "sequential";
   }
   if (call.name === "subagent") {
     return "subagent";
   }
-  const binding = [...session.mcpTools, ...(session.pluginTools ?? [])].find(
-    (entry) => entry.modelName === call.name,
-  );
+  const isBuiltinTool = TOOL_DEFINITIONS.some((tool) => tool.function.name === call.name);
+  const binding = isBuiltinTool
+    ? undefined
+    : (bindings ?? [...session.mcpTools, ...(session.pluginTools ?? [])]).find(
+        (entry) => entry.modelName === call.name,
+      );
   if (binding !== undefined) {
     return binding.readOnly === true && binding.requiresPermission !== true ? "read" : "sequential";
   }
   return PARALLEL_READ_BUILTIN_TOOLS.has(call.name) ? "read" : "sequential";
+}
+
+function fitRawOutputString(text: string): { output: string; truncated: true } {
+  let maxChars = MAX_ACP_TEXT_CHARS;
+  while (maxChars > 0) {
+    const candidate = { output: truncateMiddle(text, maxChars), truncated: true as const };
+    const encoded = JSON.stringify(candidate);
+    if (encoded.length <= MAX_ACP_TEXT_CHARS) return candidate;
+    const excess = encoded.length - MAX_ACP_TEXT_CHARS;
+    maxChars = Math.max(0, maxChars - Math.max(64, excess));
+  }
+  return { output: "", truncated: true };
+}
+
+function boundPluginRawOutput(rawOutput: unknown, fallbackText: string): unknown {
+  const value = rawOutput === undefined ? { output: fallbackText } : rawOutput;
+  try {
+    const serialized = JSON.stringify(value);
+    if (serialized === undefined) {
+      return boundPluginRawOutput({ output: fallbackText }, "");
+    }
+    if (serialized.length <= MAX_ACP_TEXT_CHARS) return value;
+    return fitRawOutputString(serialized);
+  } catch {
+    return fitRawOutputString(String(value));
+  }
 }
 
 function newId(prefix: string): string {
@@ -935,7 +972,8 @@ export class HarnessCore {
 
         throwIfAborted(signal);
         const requestConfig = this.sessionConfig(session);
-        const tools = this.sessionTools(session);
+        const stepBindings = this.sessionBindings(session);
+        const tools = this.sessionToolsFromBindings(session, stepBindings);
         const stepId = newId("msg");
         const thoughtId = newId("thought");
         let result: LlmResult | undefined;
@@ -1118,7 +1156,7 @@ export class HarnessCore {
         const returnedImages: Array<{ toolName: string; images: WireImage[] }> = [];
         const batches: Array<{ kind: ToolBatchKind; calls: LlmToolCall[] }> = [];
         for (const call of toolCalls) {
-          const kind = toolBatchKind(session, call);
+          const kind = toolBatchKind(session, call, stepBindings);
           const previous = batches.at(-1);
           if (kind !== "sequential" && previous?.kind === kind) {
             previous.calls.push(call);
@@ -1139,7 +1177,14 @@ export class HarnessCore {
           }
           const pendingImages: WireImage[] = [];
           try {
-            const output = await this.runToolCall(session, call, host, callSignal, pendingImages);
+            const output = await this.runToolCall(
+              session,
+              call,
+              host,
+              callSignal,
+              pendingImages,
+              stepBindings,
+            );
             return { output, images: pendingImages, cancelled: false };
           } catch (error) {
             if (error instanceof CancelledWithOutputError) {
@@ -1299,15 +1344,26 @@ export class HarnessCore {
     };
   }
 
-  private sessionTools(session: AgentSession): ToolDefinition[] {
+  private sessionBindings(session: AgentSession): McpToolBinding[] {
+    return [...session.mcpTools, ...(session.pluginTools ?? [])];
+  }
+
+  private sessionToolsFromBindings(
+    session: AgentSession,
+    allBindings: readonly McpToolBinding[],
+  ): ToolDefinition[] {
     const disabled = new Set(session.disabledTools ?? []);
     const builtins = TOOL_DEFINITIONS.filter((tool) => !disabled.has(tool.function.name));
-    const bindings = [...session.mcpTools, ...(session.pluginTools ?? [])].filter(
+    const bindings = allBindings.filter(
       (binding) =>
         !disabled.has(binding.modelName) &&
         !disabled.has(binding.mcpName),
     );
     return [...builtins, ...bindings.map((binding) => binding.definition)];
+  }
+
+  private sessionTools(session: AgentSession): ToolDefinition[] {
+    return this.sessionToolsFromBindings(session, this.sessionBindings(session));
   }
 
   private effectiveWindow(session: AgentSession): number {
@@ -1725,6 +1781,8 @@ export class HarnessCore {
       this.archiveMessages(session, toSummarize);
       session.messages = kept;
       this.clearProviderMeasurement(session);
+      const usedAfterCompact = Math.max(0, Math.round(this.localContextTokens(session, tools)));
+      session.contextUsedTokens = usedAfterCompact;
       try {
         this.persistSession(session, host);
       } catch (error) {
@@ -1744,7 +1802,7 @@ export class HarnessCore {
       await this.emitUsage(
         host,
         session,
-        this.localContextTokens(session, tools),
+        usedAfterCompact,
       );
       return signal.aborted ? "cancelled" : "end_turn";
     } catch (error) {
@@ -1880,16 +1938,31 @@ export class HarnessCore {
     };
   }
 
+  public rebindPluginTools(session: AgentSession): void {
+    if (session.loadedPluginTools === undefined) return;
+    session.pluginTools = this.bindPluginTools(session.loadedPluginTools, session);
+  }
+
   private bindPluginTools(
     tools: readonly PluginTool[],
     session: AgentSession,
   ): McpToolBinding[] {
+    const reserved = new Set<string>([
+      ...TOOL_DEFINITIONS.map((tool) => tool.function.name),
+      ...session.mcpTools.map((binding) => binding.modelName),
+    ]);
     return tools.map((tool) => {
+      let baseName = sanitizeToolName(tool.name);
+      if (reserved.has(limitToolName(baseName))) {
+        baseName = `plugin__${baseName}`;
+      }
+      const modelName = uniqueModelToolName(baseName, reserved);
+      reserved.add(modelName);
       const kind = tool.kind ?? "other";
       const requiresPermission =
-        tool.requiresPermission ?? (kind === "execute" || kind === "edit");
+        tool.requiresPermission ?? (kind !== "read" && kind !== "search");
       return {
-        modelName: tool.name,
+        modelName,
         serverName: "plugin",
         mcpName: tool.name,
         title: tool.title ?? tool.name,
@@ -1899,7 +1972,7 @@ export class HarnessCore {
         definition: {
           type: "function",
           function: {
-            name: tool.name,
+            name: modelName,
             description: tool.description,
             parameters: tool.parameters,
           },
@@ -1912,14 +1985,16 @@ export class HarnessCore {
             jobs: session.shellJobs,
           });
           const text = typeof outcome.output === "string" ? outcome.output : String(outcome.output ?? "");
+          const modelText = truncateMiddle(text, MAX_MODEL_OUTPUT_CHARS);
+          const acpText = truncateMiddle(text, MAX_ACP_TEXT_CHARS);
           return {
-            text,
+            text: modelText,
             isError: outcome.isError === true,
-            rawOutput: outcome.rawOutput ?? { output: text },
+            rawOutput: boundPluginRawOutput(outcome.rawOutput, modelText),
             acpContent: [
               {
                 type: "content",
-                content: { type: "text", text },
+                content: { type: "text", text: acpText },
               },
             ],
           };
@@ -1983,6 +2058,7 @@ export class HarnessCore {
               locations: [...sources.pluginFiles, ...sources.hookFiles].map((filePath) => ({
                 path: filePath,
               })),
+              explicitApproval: true,
             },
             signal,
           );
@@ -2541,8 +2617,11 @@ export class HarnessCore {
         minSavingsTokens: PRUNE_MIN_SAVING_TOKENS,
       });
     }
+    let usedAfterAutoCompact: number | undefined;
     if (compacted || pruned) {
       this.clearProviderMeasurement(session);
+      usedAfterAutoCompact = Math.max(0, Math.round(this.localContextTokens(session, tools)));
+      session.contextUsedTokens = usedAfterAutoCompact;
       try {
         this.persistSession(session, host);
       } catch (error) {
@@ -2552,7 +2631,7 @@ export class HarnessCore {
     }
     await transaction?.publish();
     if (compacted || pruned) {
-      await this.emitUsage(host, session, this.localContextTokens(session, tools));
+      await this.emitUsage(host, session, usedAfterAutoCompact!);
       if (!signal.aborted) this.maybeSchedulePrecompute(session, host, requestConfig, tools);
     }
   }
@@ -2647,8 +2726,11 @@ export class HarnessCore {
       await abortRecovery(error);
       throw error;
     }
+    let usedAfterRecovery: number | undefined;
     if (changed) {
       this.clearProviderMeasurement(session);
+      usedAfterRecovery = Math.max(0, Math.round(this.localContextTokens(session, tools)));
+      session.contextUsedTokens = usedAfterRecovery;
       try {
         this.persistSession(session, host);
       } catch (error) {
@@ -2658,7 +2740,7 @@ export class HarnessCore {
     }
     await transaction?.publish();
     if (changed) {
-      await this.emitUsage(host, session, this.localContextTokens(session, tools));
+      await this.emitUsage(host, session, usedAfterRecovery!);
       if (!signal.aborted) this.maybeSchedulePrecompute(session, host, requestConfig, tools);
     }
     return changed && this.localContextTokens(session, tools) < policy.windowSize;
@@ -3024,10 +3106,14 @@ export class HarnessCore {
     host: AgentHost,
     signal: AbortSignal,
     pendingImages: WireImage[],
+    stepBindings?: readonly McpToolBinding[],
   ): Promise<string> {
-    const mcpBinding = [...session.mcpTools, ...(session.pluginTools ?? [])].find(
-      (binding) => binding.modelName === call.name,
-    );
+    const isBuiltinTool = TOOL_DEFINITIONS.some((tool) => tool.function.name === call.name);
+    const mcpBinding = isBuiltinTool
+      ? undefined
+      : (stepBindings ?? this.sessionBindings(session)).find(
+          (binding) => binding.modelName === call.name,
+        );
     let args: Record<string, unknown>;
     try {
       args = parseToolArguments(call.arguments);

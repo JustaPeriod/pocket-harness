@@ -836,3 +836,89 @@ test("MCP omits invalid or oversized images and preserves Windows cmd argument c
     removeDir(cwd);
   }
 });
+
+test("cancelled HTTP MCP request whose headers never arrive does not block later requests", async () => {
+  const cwd = tempDir("mcp-http-stall");
+  let stalledClosed = false;
+  let postCount = 0;
+  const sockets = new Set();
+  const server = http.createServer(async (request, response) => {
+    if (request.method === "GET") {
+      response.writeHead(405);
+      response.end();
+      return;
+    }
+    let body = "";
+    for await (const chunk of request) body += chunk.toString();
+    const msg = JSON.parse(body);
+    if (msg.method === "initialize") {
+      response.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": "stall-sess" });
+      response.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "stall", version: "1.0.0" } },
+      }));
+      return;
+    }
+    if (msg.method === "notifications/initialized" || msg.method === "notifications/cancelled") {
+      response.writeHead(202);
+      response.end();
+      return;
+    }
+    if (msg.method === "tools/list") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { tools: [{ name: "ping", description: "Ping", inputSchema: { type: "object", properties: { mode: { type: "string" } } } }] },
+      }));
+      return;
+    }
+    if (msg.method === "tools/call") {
+      postCount += 1;
+      if (msg.params?.arguments?.mode === "stall") {
+        request.on("close", () => { stalledClosed = true; });
+        response.on("close", () => { stalledClosed = true; });
+        // Intentionally never send response headers.
+        return;
+      }
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { content: [{ type: "text", text: `ok:${msg.params?.arguments?.mode ?? ""}` }] },
+      }));
+    }
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/mcp`;
+  const manager = new McpManager();
+  try {
+    const bindings = await manager.connectSession(
+      "sess-stall",
+      [{ transport: "http", name: "stall", url: baseUrl, headers: [] }],
+      cwd,
+      {},
+    );
+    const ping = bindings.find((b) => b.mcpName === "ping");
+    assert.ok(ping);
+    const controller = new AbortController();
+    const stalledCall = ping.call({ mode: "stall" }, controller.signal);
+    assert.equal(await waitFor(() => postCount === 1), true);
+    controller.abort();
+    await assert.rejects(stalledCall, (error) => error.name === "AbortError");
+    assert.equal(await waitFor(() => stalledClosed), true, "stalled POST should be aborted");
+
+    const followUp = await ping.call({ mode: "after" }, AbortSignal.timeout(2000));
+    assert.equal(followUp.text, "ok:after");
+  } finally {
+    manager.closeAll();
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    removeDir(cwd);
+  }
+});

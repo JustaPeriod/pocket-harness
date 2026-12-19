@@ -522,6 +522,39 @@ test("compaction output cap is remembered per compaction model and cleared on ac
     assert.equal(session.compactionOutputCap, undefined);
     assert.equal(model.summarizerCalls.at(-1).model, "other/model");
     assert.equal(model.summarizerCalls.at(-1).max_tokens, 3125);
+
+    const lastUsage = [...events].reverse().find((event) => event.type === "usage_update");
+    assert.ok(lastUsage);
+    const reloaded = core.loadSession(session.id);
+    assert.equal(reloaded.contextUsedTokens, lastUsage.used);
+  } finally {
+    await model.close();
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("manual compaction persists updated post-compaction contextUsedTokens", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cusage-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cusage-data-"));
+  const model = await startCompactionAwareModel();
+  try {
+    const config = makeConfig({ baseUrl: model.baseUrl, dataDir });
+    const core = new HarnessCore(config, new SessionStore(dataDir));
+    const session = prepareSession(core, { workspace });
+    session.messages = Array.from({ length: 12 }, (_, index) => ({
+      role: index % 2 === 0 ? "user" : "assistant",
+      content: `Turn ${index} ${"detail ".repeat(120)}`,
+    }));
+    session.contextUsedTokens = 99_999;
+    core.persistSession(session);
+    const events = [];
+    await core.prompt(session, { text: "/compact" }, makeHost(events), new AbortController().signal);
+    const usageEvent = [...events].reverse().find((event) => event.type === "usage_update");
+    assert.ok(usageEvent);
+    assert.ok(usageEvent.used < 99_999);
+    const reloaded = core.loadSession(session.id);
+    assert.equal(reloaded.contextUsedTokens, usageEvent.used);
   } finally {
     await model.close();
     fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

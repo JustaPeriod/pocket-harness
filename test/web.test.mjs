@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import dns from "node:dns/promises";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
-import * as http from "node:http";
+import http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Readable } from "node:stream";
 
 import { describeToolCall, executeTool } from "../dist/tools.js";
 import { Workspace } from "../dist/workspace.js";
@@ -71,12 +74,14 @@ async function startWebServer() {
   };
 }
 
-function makeContext(workspace, webSearchUrl) {
+function makeContext(workspace, webSearchUrl, overrides = {}) {
   return {
     workspace,
     config: {
       webSearchUrl,
+      allowLocalWebRequests: true,
       shellTimeoutMs: 5000,
+      ...overrides,
     },
     signal: new AbortController().signal,
   };
@@ -298,6 +303,242 @@ test("web_search parses JSON APIs and generic HTML search result layouts", async
     assert.match(manyLtRes.output, /1\. LT Hit/);
     assert.ok(Date.now() - ltStartedAt < 1000, "repeated '<' chars in snippet should strip in linear time");
   } finally {
+    await new Promise((resolve) => server.close(resolve));
+    removeDir(root);
+  }
+});
+
+test("web_fetch and web_search block local, private, link-local, multicast, and redirected targets by default", async () => {
+  const root = tempDir("web-ssrf");
+  const server = await startWebServer();
+  const originalLookup = dns.lookup;
+  const originalRequest = http.request;
+  try {
+    const workspace = new Workspace(root);
+    const defaultContext = makeContext(workspace, `${server.baseUrl}/search?q={query}`, {
+      allowLocalWebRequests: false,
+    });
+    const omittedContext = {
+      workspace,
+      config: { webSearchUrl: `${server.baseUrl}/search?q={query}`, shellTimeoutMs: 5000 },
+      signal: new AbortController().signal,
+    };
+
+    const blockedUrls = [
+      `${server.baseUrl}/page`,
+      "http://localhost/page",
+      "http://localhost./page",
+      "http://sub.localhost/page",
+      "http://[::1]/page",
+      "http://[::ffff:127.0.0.1]/page",
+      "http://[::ffff:7f00:1]/page",
+      "http://[64:ff9b::127.0.0.1]/page",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://10.0.0.1/",
+      "http://172.16.0.1/",
+      "http://192.168.1.1/",
+      "http://100.64.0.1/",
+      "http://0.0.0.0/",
+      "http://224.0.0.1/",
+      "http://[fc00::1]/",
+      "http://[fe80::1]/",
+      "http://[ff02::1]/",
+    ];
+    for (const url of blockedUrls) {
+      const result = await executeTool("web_fetch", { url }, defaultContext);
+      assert.equal(result.isError, true, `expected ${url} to be blocked`);
+      assert.match(result.output, /Blocked web request/i, `unexpected error for ${url}: ${result.output}`);
+    }
+    const omittedFetch = await executeTool("web_fetch", { url: `${server.baseUrl}/page` }, omittedContext);
+    assert.equal(omittedFetch.isError, true);
+    assert.match(omittedFetch.output, /Blocked web request/i);
+
+    const blockedSearch = await executeTool("web_search", { query: "test" }, defaultContext);
+    assert.equal(blockedSearch.isError, true);
+    assert.match(blockedSearch.output, /Blocked web request/i);
+
+    const makeMockRequest = (statusCode, headers, body = "") => {
+      const req = new EventEmitter();
+      req.end = () => {
+        const res = Readable.from(body.length > 0 ? [Buffer.from(body)] : []);
+        res.statusCode = statusCode;
+        res.statusMessage = statusCode === 302 ? "Found" : "OK";
+        res.headers = headers;
+        process.nextTick(() => req.emit("response", res));
+      };
+      return req;
+    };
+
+    // Redirect hops must be rechecked.
+    const redirects = [
+      { target: `${server.baseUrl}/page`, pattern: /Blocked web request/i },
+      { target: "file:///etc/passwd", pattern: /http:\/\/ or https:\/\//i },
+      { target: "http://169.254.169.254/latest/meta-data/", pattern: /Blocked web request/i },
+    ];
+    for (const { target, pattern } of redirects) {
+      http.request = (options, cb) => {
+        assert.equal(options.hostname, "93.184.216.34");
+        const req = makeMockRequest(302, { location: target });
+        if (cb) req.on("response", cb);
+        return req;
+      };
+      const redirected = await executeTool("web_fetch", { url: "http://93.184.216.34/start" }, defaultContext);
+      assert.equal(redirected.isError, true, `expected redirect to ${target} to fail`);
+      assert.match(redirected.output, pattern);
+    }
+
+    // DNS rebinding: lookup runs once, and the request is pinned to that validated IP
+    // while keeping the original hostname.
+    let lookupCalls = 0;
+    let seenHostname = "";
+    let pinnedSingle = null;
+    let pinnedAll = null;
+    dns.lookup = async () => {
+      lookupCalls += 1;
+      return lookupCalls === 1
+        ? [{ address: "93.184.216.34", family: 4 }]
+        : [{ address: "127.0.0.1", family: 4 }];
+    };
+    http.request = (options, cb) => {
+      seenHostname = options.hostname;
+      options.lookup(options.hostname, {}, (_err, addr, family) => {
+        pinnedSingle = { addr, family };
+      });
+      options.lookup(options.hostname, { all: true }, (_err, list) => {
+        pinnedAll = list;
+      });
+      const req = makeMockRequest(200, { "content-type": "text/plain" }, "pinned ok");
+      if (cb) req.on("response", cb);
+      return req;
+    };
+    const pinnedRes = await executeTool("web_fetch", { url: "http://rebind.example/data" }, defaultContext);
+    assert.equal(pinnedRes.isError, false);
+    assert.match(pinnedRes.output, /pinned ok/);
+    assert.equal(lookupCalls, 1);
+    assert.equal(seenHostname, "rebind.example");
+    assert.deepEqual(pinnedSingle, { addr: "93.184.216.34", family: 4 });
+    assert.deepEqual(pinnedAll, [{ address: "93.184.216.34", family: 4 }]);
+
+    // Stalled DNS lookup honors cancellation and timeout_ms.
+    dns.lookup = () => new Promise(() => {});
+    const cancelController = new AbortController();
+    const cancelContext = {
+      ...defaultContext,
+      signal: cancelController.signal,
+    };
+    const cancelStart = Date.now();
+    setTimeout(() => cancelController.abort(), 50);
+    await assert.rejects(
+      executeTool("web_fetch", { url: "http://hang.example/" }, cancelContext),
+      (error) => error.name === "AbortError",
+    );
+    assert.ok(Date.now() - cancelStart < 1000, "cancelled DNS lookup should abort promptly");
+
+    const timeoutStart = Date.now();
+    const timedOut = await executeTool(
+      "web_fetch",
+      { url: "http://hang-timeout.example/", timeout_ms: 1000 },
+      defaultContext,
+    );
+    assert.equal(timedOut.isError, true);
+    assert.match(timedOut.output, /timed out after 1000 ms/i);
+    assert.ok(Date.now() - timeoutStart < 2000, "stalled DNS lookup should honor timeout_ms");
+  } finally {
+    dns.lookup = originalLookup;
+    http.request = originalRequest;
+    await server.close();
+    removeDir(root);
+  }
+});
+
+test("web_fetch stops promptly when a stalled gzip response is cancelled or times out", async () => {
+  const root = tempDir("web-gzip-stall");
+  const sockets = new Set();
+  const gzipServer = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain", "Content-Encoding": "gzip" });
+    // Send gzip header only, then stall the body.
+    res.write(Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03]));
+  });
+  gzipServer.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => gzipServer.listen(0, "127.0.0.1", resolve));
+  const gzipUrl = `http://127.0.0.1:${gzipServer.address().port}/stalled`;
+  try {
+    const workspace = new Workspace(root);
+    const baseCtx = makeContext(workspace, `${gzipUrl}?q={query}`, { allowLocalWebRequests: true });
+
+    const cancelController = new AbortController();
+    const cancelStart = Date.now();
+    setTimeout(() => cancelController.abort(), 50);
+    await assert.rejects(
+      executeTool("web_fetch", { url: gzipUrl }, { ...baseCtx, signal: cancelController.signal }),
+      (error) => error.name === "AbortError",
+    );
+    assert.ok(Date.now() - cancelStart < 1000, "cancelled gzip response should abort promptly");
+
+    const timeoutStart = Date.now();
+    const timedOut = await executeTool("web_fetch", { url: gzipUrl, timeout_ms: 1000 }, baseCtx);
+    assert.equal(timedOut.isError, true);
+    assert.match(timedOut.output, /timed out after 1000 ms/i);
+    assert.ok(Date.now() - timeoutStart < 2000, "stalled gzip response should honor timeout_ms");
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => gzipServer.close(resolve));
+    removeDir(root);
+  }
+});
+
+test("web_fetch closes sockets promptly on decompression failure and redirects", async () => {
+  const root = tempDir("web-close-cleanup");
+  const sockets = new Set();
+  let badGzipClosed = false;
+  let redirectClosed = false;
+  const server = http.createServer((req, res) => {
+    if (req.url === "/bad-gzip") {
+      req.socket.once("close", () => { badGzipClosed = true; });
+      res.writeHead(200, { "Content-Type": "text/plain", "Content-Encoding": "gzip" });
+      res.write(Buffer.from("not-valid-gzip-data"));
+      // Keep the response open.
+      return;
+    }
+    if (req.url === "/redirect") {
+      req.socket.once("close", () => { redirectClosed = true; });
+      res.writeHead(302, { Location: "http://127.0.0.1:9/blocked", Connection: "close" });
+      res.write("draining-body");
+      // Keep the response open after sending redirect headers.
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const waitClosed = async (predicate) => {
+    const deadline = Date.now() + 1000;
+    while (!predicate() && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return predicate();
+  };
+  try {
+    const workspace = new Workspace(root);
+    const ctx = makeContext(workspace, `${baseUrl}/search?q={query}`, { allowLocalWebRequests: true });
+    const badGzip = await executeTool("web_fetch", { url: `${baseUrl}/bad-gzip`, timeout_ms: 5000 }, ctx);
+    assert.equal(badGzip.isError, true);
+    assert.match(badGzip.output, /incorrect header check|could not read web response/i);
+    assert.equal(await waitClosed(() => badGzipClosed), true, "malformed gzip socket should close promptly");
+
+    const redirected = await executeTool("web_fetch", { url: `${baseUrl}/redirect`, timeout_ms: 5000 }, ctx);
+    assert.equal(redirected.isError, true);
+    assert.equal(await waitClosed(() => redirectClosed), true, "redirect socket should close promptly");
+  } finally {
+    for (const socket of sockets) socket.destroy();
     await new Promise((resolve) => server.close(resolve));
     removeDir(root);
   }

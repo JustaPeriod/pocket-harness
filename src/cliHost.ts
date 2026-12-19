@@ -208,12 +208,18 @@ export class CliHost implements AgentHost {
   ): Promise<PermissionOutcome> {
     return await this.runSerializedPrompt(async () => {
       this.ensureOutputLineClosed();
-      if (this.autoApprove) {
+      const explicitApproval =
+        request.explicitApproval === true || request.name === "workspace_extensions";
+      if (this.autoApprove && !explicitApproval) {
         process.stderr.write(`  [auto-approved] ${request.title}\n`);
         return "allow";
       }
       if (!this.isTty || this.rl === undefined) {
-        process.stderr.write(`  [denied: non-interactive] ${request.title}\n`);
+        process.stderr.write(
+          explicitApproval
+            ? `  [denied: explicit approval required; add folder to trustedExtensionDirs] ${request.title}\n`
+            : `  [denied: non-interactive] ${request.title}\n`,
+        );
         return "deny";
       }
       if (signal.aborted) return "cancelled";

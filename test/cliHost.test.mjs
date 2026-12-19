@@ -154,3 +154,42 @@ test("CLI host cancels an interactive question on abort and declines without a t
     process.stderr.write = originalWrite;
   }
 });
+
+test("CLI host does not auto-approve untrusted workspace extensions even with --yes", async () => {
+  const originalWrite = process.stderr.write.bind(process.stderr);
+  const stderrLines = [];
+  process.stderr.write = (chunk) => {
+    stderrLines.push(String(chunk));
+    return true;
+  };
+  try {
+    const extRequest = {
+      toolCallId: "ext_1",
+      name: "workspace_extensions",
+      title: "Load workspace 1 plugin in /tmp/repo",
+      kind: "execute",
+      rawInput: {},
+      explicitApproval: true,
+    };
+    const normalExec = {
+      toolCallId: "sh_1",
+      name: "shell",
+      title: "Run echo hi",
+      kind: "execute",
+      rawInput: { command: "echo hi" },
+    };
+
+    const nonInteractive = new CliHost("fake-model", true, { isTTY: false });
+    assert.equal(await nonInteractive.requestPermission(normalExec, new AbortController().signal), "allow");
+    assert.equal(await nonInteractive.requestPermission(extRequest, new AbortController().signal), "deny");
+    assert.ok(stderrLines.some((line) => line.includes("trustedExtensionDirs")));
+
+    const interactive = new CliHost("fake-model", true, { isTTY: true });
+    interactive.setReadline(fakeReadline(["n", "y"]));
+    assert.equal(await interactive.requestPermission(extRequest, new AbortController().signal), "deny");
+    assert.equal(await interactive.requestPermission(extRequest, new AbortController().signal), "allow");
+    assert.equal(await interactive.requestPermission(normalExec, new AbortController().signal), "allow");
+  } finally {
+    process.stderr.write = originalWrite;
+  }
+});

@@ -346,7 +346,6 @@ export class ModelCatalog implements CatalogLookup {
       if (model === undefined || seen.has(model.id)) continue;
       seen.add(model.id);
       models.push(model);
-      if (models.length >= this.maxModels) break;
     }
     if (models.length === 0) {
       const apiLabel = this.config.apiStyle === "responses" ? "responses" : "chat-completions";
