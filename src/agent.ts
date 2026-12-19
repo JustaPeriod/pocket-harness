@@ -54,6 +54,7 @@ import {
   LlmError,
   extractMaxOutputLimit,
   isContextOverflowError,
+  isExplicitPreviousResponseIdError,
   isPreviousResponseIdError,
   isModelUnavailableError,
   isOutputLimitError,
@@ -135,6 +136,7 @@ interface PrecomputeInFlight {
   historySummary: string | undefined;
   controller: AbortController;
   promise: Promise<string | undefined>;
+  waiters: number;
 }
 
 export interface SessionCheckpoint {
@@ -1038,11 +1040,14 @@ export class HarnessCore {
               isPreviousResponseIdError(error)
             ) {
               chainFallbackUsed = true;
+              const explicitRejection = isExplicitPreviousResponseIdError(error);
               host.debug?.(
-                `Responses previous_response_id was rejected; retrying with full history: ${errorMessage(error)}`,
+                explicitRejection
+                  ? `Responses previous_response_id was rejected; retrying with full history: ${errorMessage(error)}`
+                  : `Responses request was rejected generically; retrying once with full history without disabling chaining: ${errorMessage(error)}`,
               );
               session.providerResponseState = undefined;
-              session.responsesChainingDisabled = true;
+              if (explicitRejection) session.responsesChainingDisabled = true;
               this.persistSession(session, host);
               continue;
             }
@@ -1919,6 +1924,14 @@ export class HarnessCore {
     }
   }
 
+  public cancelPrecompute(session: AgentSession): void {
+    const inflight = session.precomputeInFlight;
+    if (inflight !== undefined && inflight.waiters === 0) {
+      session.precomputeInFlight = undefined;
+      inflight.controller.abort();
+    }
+  }
+
   public cancelBackgroundWork(session: AgentSession): void {
     this.resetPrecompute(session, true);
     session.shellJobs?.closeAll();
@@ -2441,19 +2454,35 @@ export class HarnessCore {
   }
 
   private awaitPrecompute(
+    session: AgentSession,
     inflight: PrecomputeInFlight,
     signal: AbortSignal,
   ): Promise<string | undefined> {
-    if (signal.aborted) return Promise.reject(abortError());
+    if (signal.aborted) {
+      if (inflight.waiters === 0 && session.precomputeInFlight === inflight) {
+        session.precomputeInFlight = undefined;
+        inflight.controller.abort();
+      }
+      return Promise.reject(abortError());
+    }
+    inflight.waiters += 1;
     return new Promise<string | undefined>((resolve, reject) => {
       let settled = false;
+      let cleaned = false;
       const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
         signal.removeEventListener("abort", onAbort);
+        inflight.waiters = Math.max(0, inflight.waiters - 1);
       };
       const onAbort = () => {
         if (settled) return;
         settled = true;
         cleanup();
+        if (inflight.waiters === 0 && session.precomputeInFlight === inflight) {
+          session.precomputeInFlight = undefined;
+          inflight.controller.abort();
+        }
         reject(abortError());
       };
       signal.addEventListener("abort", onAbort, { once: true });
@@ -2514,6 +2543,7 @@ export class HarnessCore {
       historySummary,
       controller,
       promise: Promise.resolve(undefined),
+      waiters: 0,
     };
     session.precomputeInFlight = state;
     state.promise = (async (): Promise<string | undefined> => {
@@ -2570,7 +2600,7 @@ export class HarnessCore {
         inflight !== undefined &&
         this.precomputeMatches(session, inflight.messages, inflight.fingerprints, inflight.historySummary, older)
       ) {
-        const precomputed = await this.awaitPrecompute(inflight, signal);
+        const precomputed = await this.awaitPrecompute(session, inflight, signal);
         if (precomputed !== undefined) summary = precomputed;
       }
     }

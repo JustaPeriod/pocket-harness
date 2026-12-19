@@ -7,7 +7,7 @@ import * as path from "node:path";
 
 import { HarnessCore } from "../dist/agent.js";
 import { ModelCatalog } from "../dist/catalog.js";
-import { LlmError, isPreviousResponseIdError, normalizeAudioMime, normalizeMimeType, streamChatCompletion, toTokenUsage } from "../dist/llm.js";
+import { LlmError, extractMaxOutputLimit, isContextOverflowError, isExplicitPreviousResponseIdError, isOutputLimitError, isPreviousResponseIdError, normalizeAudioMime, normalizeMimeType, streamChatCompletion, toTokenUsage } from "../dist/llm.js";
 import { SessionStore } from "../dist/sessionStore.js";
 
 function tempDir(name) {
@@ -599,6 +599,24 @@ test("previous response id errors are classified narrowly", () => {
     true,
   );
   assert.equal(
+    isExplicitPreviousResponseIdError(
+      new LlmError(
+        'Model request failed with HTTP 400: {"error":{"code":"previous_response_not_found","message":"Previous response not found."}}',
+        { status: 400, code: "previous_response_not_found" },
+      ),
+    ),
+    true,
+  );
+  assert.equal(
+    isExplicitPreviousResponseIdError(
+      new LlmError(
+        'Model request failed with HTTP 400: {"error":{"message":"The provider rejected this request (type: invalid_request_error).","type":"invalid_request_error"}}',
+        { status: 400, code: "invalid_request_error" },
+      ),
+    ),
+    false,
+  );
+  assert.equal(
     isPreviousResponseIdError(
       new LlmError("Invalid model parameter", { status: 400, code: "invalid_request_error" }),
     ),
@@ -1098,6 +1116,305 @@ test("large model catalogs preserve metadata for configured and allowed models p
     assert.equal(restricted[0].contextLength, 999999);
     assert.equal(restricted[1].id, "allowed-late");
     assert.equal(restricted[1].contextLength, 555555);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("generic provider rejection retries once with full history without permanently disabling chaining", async () => {
+  const workspace = tempDir("provider-generic-reject-ws");
+  const dataDir = tempDir("provider-generic-reject-data");
+  let rejectNextChain = true;
+  const server = await startRecordingServer(async (record, response) => {
+    if (record.body.previous_response_id !== undefined && rejectNextChain) {
+      rejectNextChain = false;
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          error: {
+            type: "invalid_request_error",
+            message: "The provider rejected this request (type: invalid_request_error).",
+          },
+        }),
+      );
+      return;
+    }
+    sendResponsesJson(response, {
+      id: `resp_${server.requests.length}`,
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: `Reply ${server.requests.length}` }],
+        },
+      ],
+      usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 },
+    });
+  });
+  try {
+    const config = makeConfig(server.baseUrl, dataDir, {
+      apiStyle: "responses",
+      responsesPreviousResponseId: true,
+    });
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore(config, store);
+    const session = core.newSession(workspace);
+    const debug = [];
+    const host = {
+      async emit() {},
+      async requestPermission() {
+        return "allow";
+      },
+      debug(message) {
+        debug.push(message);
+      },
+    };
+    const signal = new AbortController().signal;
+
+    assert.equal(await core.prompt(session, { text: "First" }, host, signal), "end_turn");
+    assert.equal(session.providerResponseState.responseId, "resp_1");
+
+    assert.equal(await core.prompt(session, { text: "Second" }, host, signal), "end_turn");
+    assert.equal(server.requests.length, 3);
+    assert.equal(server.requests[1].body.previous_response_id, "resp_1");
+    assert.equal(server.requests[2].body.previous_response_id, undefined);
+    assert.notEqual(session.responsesChainingDisabled, true);
+    assert.equal(session.providerResponseState.responseId, "resp_3");
+    assert.ok(debug.some((message) => message.includes("without disabling chaining")));
+
+    assert.equal(await core.prompt(session, { text: "Third" }, host, signal), "end_turn");
+    assert.equal(server.requests.length, 4);
+    assert.equal(server.requests[3].body.previous_response_id, "resp_3");
+  } finally {
+    await server.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("large error bodies past 4000 characters still parse structured codes and preserve diagnostics", async () => {
+  let mode = "json-overflow";
+  const server = http.createServer((_request, response) => {
+    if (mode === "json-overflow") {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          padding: "x".repeat(6_000),
+          error: {
+            code: "context_length_exceeded",
+            message: "Your input exceeds the context window of this model.",
+          },
+        }),
+      );
+      return;
+    }
+    if (mode === "json-output-limit") {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          padding: "y".repeat(6_000),
+          error: {
+            type: "invalid_request_error",
+            message: "max_tokens is too large: 8192. This model supports at most 4096 completion tokens.",
+          },
+        }),
+      );
+      return;
+    }
+    if (mode === "truncated-json") {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(
+        `{"padding":"${"z".repeat(5_000)}","error":{"code":"previous_response_not_found","message":"Previous response not found."}`,
+      );
+      return;
+    }
+    if (mode === "json-middle-overflow") {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          error: {
+            type: "invalid_request_error",
+            message: `${"a".repeat(6_000)} maximum context length exceeded ${"b".repeat(6_000)}`,
+          },
+        }),
+      );
+      return;
+    }
+    if (mode === "plain-middle-overflow") {
+      response.writeHead(400, { "Content-Type": "text/plain" });
+      response.end(`${"a".repeat(6_000)} maximum context length exceeded ${"b".repeat(6_000)}`);
+      return;
+    }
+    if (mode === "json-middle-output-limit") {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          error: {
+            type: "invalid_request_error",
+            message: `${"c".repeat(6_000)} max_tokens must be <= 4096 ${"d".repeat(6_000)}`,
+          },
+        }),
+      );
+      return;
+    }
+    if (mode === "json-middle-prev-response") {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          error: {
+            type: "invalid_request_error",
+            message: `${"e".repeat(6_000)} previous_response_id was not found ${"f".repeat(6_000)}`,
+          },
+        }),
+      );
+      return;
+    }
+    if (mode === "json-details-overflow") {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          padding: "q".repeat(6_000),
+          error: {
+            type: "invalid_request_error",
+            message: "The provider rejected this request (type: invalid_request_error).",
+            details: `${"m".repeat(5_000)} maximum context length exceeded ${"n".repeat(5_000)}`,
+          },
+        }),
+      );
+      return;
+    }
+    if (mode === "json-errors-array-overflow") {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          padding: "r".repeat(6_000),
+          error: {
+            type: "invalid_request_error",
+            message: "The provider rejected this request (type: invalid_request_error).",
+          },
+          errors: [
+            {
+              message: `${"s".repeat(5_000)} maximum context length exceeded ${"t".repeat(5_000)}`,
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    response.writeHead(400, { "Content-Type": "text/plain" });
+    response.end(`${"p".repeat(6_000)} maximum context length exceeded`);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  const callModel = () =>
+    streamChatCompletion(
+      makeConfig(baseUrl, ".", { requestTimeoutMs: 5_000 }),
+      [{ role: "user", content: "hi" }],
+      [],
+      new AbortController().signal,
+      () => {},
+    );
+  try {
+    let overflowError;
+    await assert.rejects(callModel, (error) => {
+      overflowError = error;
+      return true;
+    });
+    assert.equal(overflowError.code, "context_length_exceeded");
+    assert.equal(isContextOverflowError(overflowError), true);
+    assert.match(overflowError.message, /exceeds the context window/);
+    assert.ok(overflowError.message.length <= 4_100);
+
+    mode = "json-output-limit";
+    let outputError;
+    await assert.rejects(callModel, (error) => {
+      outputError = error;
+      return true;
+    });
+    assert.equal(isOutputLimitError(outputError), true);
+    assert.match(outputError.message, /at most 4096 completion tokens/);
+    assert.ok(outputError.message.length <= 4_100);
+
+    mode = "truncated-json";
+    let truncatedJsonError;
+    await assert.rejects(callModel, (error) => {
+      truncatedJsonError = error;
+      return true;
+    });
+    assert.equal(truncatedJsonError.code, "previous_response_not_found");
+    assert.equal(isExplicitPreviousResponseIdError(truncatedJsonError), true);
+    assert.match(truncatedJsonError.message, /Previous response not found/);
+
+    mode = "plain-text";
+    let plainError;
+    await assert.rejects(callModel, (error) => {
+      plainError = error;
+      return true;
+    });
+    assert.equal(isContextOverflowError(plainError), true);
+    assert.match(plainError.message, /maximum context length exceeded/);
+    assert.match(plainError.message, /\.\.\. \(truncated\) \.\.\./);
+    assert.ok(plainError.message.length <= 4_100);
+
+    mode = "json-middle-overflow";
+    let jsonMiddleOverflow;
+    await assert.rejects(callModel, (error) => {
+      jsonMiddleOverflow = error;
+      return true;
+    });
+    assert.equal(isContextOverflowError(jsonMiddleOverflow), true);
+    assert.doesNotMatch(jsonMiddleOverflow.message, /maximum context length exceeded/);
+    assert.ok(jsonMiddleOverflow.message.length <= 4_100);
+
+    mode = "plain-middle-overflow";
+    let plainMiddleOverflow;
+    await assert.rejects(callModel, (error) => {
+      plainMiddleOverflow = error;
+      return true;
+    });
+    assert.equal(isContextOverflowError(plainMiddleOverflow), true);
+    assert.doesNotMatch(plainMiddleOverflow.message, /maximum context length exceeded/);
+    assert.ok(plainMiddleOverflow.message.length <= 4_100);
+
+    mode = "json-middle-output-limit";
+    let jsonMiddleOutputLimit;
+    await assert.rejects(callModel, (error) => {
+      jsonMiddleOutputLimit = error;
+      return true;
+    });
+    assert.equal(isOutputLimitError(jsonMiddleOutputLimit), true);
+    assert.equal(extractMaxOutputLimit(jsonMiddleOutputLimit), 4096);
+    assert.ok(jsonMiddleOutputLimit.message.length <= 4_100);
+
+    mode = "json-middle-prev-response";
+    let jsonMiddlePrevResponse;
+    await assert.rejects(callModel, (error) => {
+      jsonMiddlePrevResponse = error;
+      return true;
+    });
+    assert.equal(isExplicitPreviousResponseIdError(jsonMiddlePrevResponse), true);
+    assert.ok(jsonMiddlePrevResponse.message.length <= 4_100);
+
+    mode = "json-details-overflow";
+    let jsonDetailsOverflow;
+    await assert.rejects(callModel, (error) => {
+      jsonDetailsOverflow = error;
+      return true;
+    });
+    assert.equal(isContextOverflowError(jsonDetailsOverflow), true);
+    assert.equal(isPreviousResponseIdError(jsonDetailsOverflow), false);
+    assert.ok(jsonDetailsOverflow.message.length <= 4_100);
+
+    mode = "json-errors-array-overflow";
+    let jsonErrorsArrayOverflow;
+    await assert.rejects(callModel, (error) => {
+      jsonErrorsArrayOverflow = error;
+      return true;
+    });
+    assert.equal(isContextOverflowError(jsonErrorsArrayOverflow), true);
+    assert.equal(isPreviousResponseIdError(jsonErrorsArrayOverflow), false);
+    assert.ok(jsonErrorsArrayOverflow.message.length <= 4_100);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

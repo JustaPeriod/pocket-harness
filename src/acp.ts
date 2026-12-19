@@ -1780,6 +1780,8 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       const sessionId = context.params.sessionId;
       debugLog(config, `session/cancel ${sessionId}`);
       activePrompts.get(sessionId)?.controller.abort();
+      const session = sessions.get(sessionId);
+      if (session !== undefined) core.cancelPrecompute(session);
       await sendSuggestionsCleared(sessionId, context.client, cancelSuggestions(sessionId));
     })
     .onRequest("_session/rewind", (params: unknown) => params, async (context) => {

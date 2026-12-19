@@ -1229,3 +1229,76 @@ test("text-only /compact streams deltas live while concurrent saves omit unfinis
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test("cancelling a waiting prompt aborts unshared precomputed compaction and respects shared waiters", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-precompute-cancel-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-precompute-cancel-data-"));
+  const server = http.createServer((_request, response) => {
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ index: 0, delta: { content: "unused" }, finish_reason: "stop" }] }));
+    response.end("data: [DONE]\n\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore(
+      makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, { apiStyle: "chat" }),
+      store,
+    );
+    const session = core.newSession(workspace);
+
+    const makeInFlight = () => {
+      const controller = new AbortController();
+      let resolveSummary;
+      const promise = new Promise((resolve) => { resolveSummary = resolve; });
+      const inflight = {
+        messages: [],
+        fingerprints: [],
+        historySummary: undefined,
+        controller,
+        promise,
+        waiters: 0,
+      };
+      session.precomputeInFlight = inflight;
+      return { inflight, controller, resolveSummary };
+    };
+
+    // Unawaited precompute is aborted by cancelPrecompute.
+    const unawaited = makeInFlight();
+    core.cancelPrecompute(session);
+    assert.equal(unawaited.controller.signal.aborted, true);
+    assert.equal(session.precomputeInFlight, undefined);
+
+    // Single waiter aborting cancels the underlying precompute controller.
+    const single = makeInFlight();
+    const singleController = new AbortController();
+    const singleWait = core.awaitPrecompute(session, single.inflight, singleController.signal);
+    assert.equal(single.inflight.waiters, 1);
+    core.cancelPrecompute(session);
+    assert.equal(single.controller.signal.aborted, false, "cancelPrecompute must not abort while a waiter is active");
+    singleController.abort();
+    await assert.rejects(singleWait, /abort/i);
+    assert.equal(single.controller.signal.aborted, true);
+    assert.equal(session.precomputeInFlight, undefined);
+
+    // Two waiters sharing an in-flight precompute: cancelling one keeps it alive for the other.
+    const shared = makeInFlight();
+    const waiterA = new AbortController();
+    const waiterB = new AbortController();
+    const waitA = core.awaitPrecompute(session, shared.inflight, waiterA.signal);
+    const waitB = core.awaitPrecompute(session, shared.inflight, waiterB.signal);
+    assert.equal(shared.inflight.waiters, 2);
+    waiterA.abort();
+    await assert.rejects(waitA, /abort/i);
+    assert.equal(shared.inflight.waiters, 1);
+    assert.equal(shared.controller.signal.aborted, false);
+    assert.equal(session.precomputeInFlight, shared.inflight);
+    shared.resolveSummary("shared summary");
+    assert.equal(await waitB, "shared summary");
+    assert.equal(shared.inflight.waiters, 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});

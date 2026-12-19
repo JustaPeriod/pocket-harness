@@ -16,6 +16,7 @@ export class LlmError extends Error {
   readonly code: string | undefined;
   readonly retryAfterMs: number | undefined;
   readonly retryable: boolean;
+  readonly classificationText: string | undefined;
 
   constructor(
     message: string,
@@ -24,6 +25,7 @@ export class LlmError extends Error {
       code?: string;
       retryAfterMs?: number;
       retryable?: boolean;
+      classificationText?: string;
     } = {},
   ) {
     super(message);
@@ -31,14 +33,19 @@ export class LlmError extends Error {
     this.code = options.code;
     this.retryAfterMs = options.retryAfterMs;
     this.retryable = options.retryable === true;
+    this.classificationText = options.classificationText;
   }
+}
+
+function errorClassificationMessage(error: LlmError): string {
+  return error.classificationText ?? error.message;
 }
 
 function matchesOutputLimit(error: LlmError): boolean {
   if (error.status !== undefined && error.status !== 400 && error.status !== 422) {
     return false;
   }
-  const text = `${error.code ?? ""} ${error.message}`;
+  const text = `${error.code ?? ""} ${errorClassificationMessage(error)}`;
   const mentionsOutput =
     /max[_ -]?(?:output[_ -]|completion[_ -])?tokens?|maximum (?:number of )?output tokens?|output[_ -]?tokens?[_ -]?limit|output[_ -]?tokens?|output limit|max output|completion[_ -]?tokens?/i.test(
       text,
@@ -65,7 +72,7 @@ export function isContextOverflowError(error: unknown): boolean {
   ) {
     return false;
   }
-  const text = `${error.code ?? ""} ${error.message}`;
+  const text = `${error.code ?? ""} ${errorClassificationMessage(error)}`;
   const mentionsContextOrPrompt =
     /context[_ -]?(?:length|window)|prompt (?:is )?too long|prompt[_ -]?tokens?|maximum context|exceeds?[^.]*context|request_too_large|input[^.]*too (?:large|long)|input length/i.test(
       text,
@@ -97,7 +104,7 @@ export function isOutputLimitError(error: unknown): boolean {
   return matchesOutputLimit(error);
 }
 
-export function isPreviousResponseIdError(error: unknown): boolean {
+export function isExplicitPreviousResponseIdError(error: unknown): boolean {
   if (!(error instanceof LlmError)) return false;
   if (
     error.status !== undefined &&
@@ -113,7 +120,8 @@ export function isPreviousResponseIdError(error: unknown): boolean {
   ) {
     return true;
   }
-  const text = `${code} ${error.message}`;
+  const message = errorClassificationMessage(error);
+  const text = `${code} ${message}`;
   if (
     /previous[_ ]?response(?:[_ ]?id)?/iu.test(text) &&
     /(?:not[_ ]?found|does not exist|doesn't exist|not exist|no such|expired|invalid|unknown|missing|stale|deleted|not stored|was not stored|cannot be found|could not be found|belongs to another|mismatch)/iu.test(
@@ -122,22 +130,31 @@ export function isPreviousResponseIdError(error: unknown): boolean {
   ) {
     return true;
   }
-  if (isGenericProviderRejectionError(error, code)) {
-    return true;
-  }
   if (
-    /\bprevious_response\./iu.test(error.message) &&
-    /\b(?:not found|expired|invalid|does not exist)\b/iu.test(error.message)
+    /\bprevious_response\./iu.test(message) &&
+    /\b(?:not found|expired|invalid|does not exist)\b/iu.test(message)
   ) {
     return true;
   }
   return false;
 }
 
+export function isPreviousResponseIdError(error: unknown): boolean {
+  if (isExplicitPreviousResponseIdError(error)) return true;
+  if (!(error instanceof LlmError)) return false;
+  if (
+    error.status !== undefined &&
+    ![400, 404, 409, 410, 422].includes(error.status)
+  ) {
+    return false;
+  }
+  return isGenericProviderRejectionError(error, error.code ?? "");
+}
+
 function isGenericProviderRejectionError(error: LlmError, code: string): boolean {
   if (
     !/\bthe provider rejected this request(?:\s*\(type:\s*invalid_request_error\))?\.?(?:["}]|\s*$)/iu.test(
-      error.message,
+      errorClassificationMessage(error),
     )
   ) {
     return false;
@@ -183,7 +200,7 @@ export function isModelUnavailableError(error: unknown): boolean {
   ) {
     return true;
   }
-  const text = `${error.code ?? ""} ${error.message}`;
+  const text = `${error.code ?? ""} ${errorClassificationMessage(error)}`;
   return /\b(?:unsupported|unknown|invalid|unavailable|missing)\s+model\b|\bmodel\b[^.]{0,80}\b(?:not found|not available|not supported|unsupported|does not exist|doesn't exist|not exist|unavailable|not allowed|unknown)\b|no such model|model_region_unavailable|model_temporarily_unavailable|unsupported_model/i.test(
     text,
   );
@@ -191,7 +208,7 @@ export function isModelUnavailableError(error: unknown): boolean {
 
 export function extractMaxOutputLimit(error: unknown): number | undefined {
   if (!(error instanceof LlmError)) return undefined;
-  const text = error.message;
+  const text = errorClassificationMessage(error);
   const patterns = [
     /(?:max_tokens|max_completion_tokens|max_output_tokens|max output tokens?|maximum (?:number of )?output tokens?|output token limit|output limit)[^0-9]{0,60}(\d[\d,]*)/iu,
     /(?:<=?|at most|maximum of|limit of|max(?:imum)? is|must be at most)[^0-9]{0,30}(\d[\d,]*)\s*(?:output\s+)?tokens?/iu,
@@ -646,7 +663,7 @@ function parseRetryAfter(value: string | null): number | undefined {
 
 function isRetryableError(error: unknown): boolean {
   if (!(error instanceof LlmError)) return false;
-  if (isQuotaOrBillingError(error.code, error.message)) return false;
+  if (isQuotaOrBillingError(error.code, errorClassificationMessage(error))) return false;
   if (error.retryable) return true;
   if (error.status === undefined) return false;
   return (
@@ -832,7 +849,7 @@ async function openModelResponse(
         timeoutSignal,
         config,
         idle,
-        4000,
+        MAX_ERROR_BODY_PARSE_CHARS,
         true,
       );
     } catch (error) {
@@ -847,36 +864,149 @@ async function openModelResponse(
         { status: response.status, retryable: true },
       );
     }
-    let code: string | undefined;
-    try {
-      const parsed: unknown = JSON.parse(text);
-      if (isRecord(parsed)) {
-        const errorRecord = parsed.error;
-        if (isRecord(errorRecord)) {
-          if (typeof errorRecord.code === "string") code = errorRecord.code;
-          else if (typeof errorRecord.type === "string") code = errorRecord.type;
-        }
-      }
-    } catch {
-      // The error body was not JSON.
-    }
+    const { message, code, classificationText } = parseHttpErrorBody(text, response.status);
     const retryAfterMs = parseRetryAfter(response.headers.get("retry-after"));
-    throw new LlmError(
-      `Model request failed with HTTP ${response.status}${text.trim().length > 0 ? `: ${text.trim()}` : ""}`,
-      {
-        status: response.status,
-        ...(code === undefined ? {} : { code }),
-        ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
-      },
-    );
+    throw new LlmError(message, {
+      status: response.status,
+      ...(code === undefined ? {} : { code }),
+      ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+      ...(classificationText === undefined ? {} : { classificationText }),
+    });
   }
   return response;
 }
 
 const MAX_RETRY_AFTER_MS = 60_000;
+const MAX_ERROR_MESSAGE_CHARS = 4_000;
+const MAX_ERROR_BODY_PARSE_CHARS = 256 * 1024;
 const MAX_SSE_BUFFER_CHARS = 4 * 1024 * 1024;
 const MAX_NON_STREAM_BODY_CHARS = 16 * 1024 * 1024;
 const MAX_TOOL_CALL_ENTRIES = 1_024;
+
+function truncatePreservingEnds(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const marker = "\n... (truncated) ...\n";
+  const available = Math.max(0, maxChars - marker.length);
+  const headChars = Math.ceil(available * 0.6);
+  const tailChars = Math.max(0, available - headChars);
+  return `${text.slice(0, headChars)}${marker}${tailChars > 0 ? text.slice(-tailChars) : ""}`;
+}
+
+function extractJsonStringField(text: string, field: string): string | undefined {
+  const pattern = new RegExp(`"${field}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`);
+  const match = pattern.exec(text);
+  if (match === null) return undefined;
+  try {
+    const decoded: unknown = JSON.parse(`"${match[1]}"`);
+    return typeof decoded === "string" && decoded.length > 0 ? decoded : undefined;
+  } catch {
+    return match[1]!.length > 0 ? match[1] : undefined;
+  }
+}
+
+function parseHttpErrorBody(
+  rawText: string,
+  status: number,
+): { message: string; code?: string; classificationText?: string } {
+  const trimmed = rawText.trim();
+  const prefix = `Model request failed with HTTP ${status}`;
+  if (trimmed.length === 0) return { message: prefix };
+
+  let code: string | undefined;
+  let detailMessage: string | undefined;
+  let hasParam = false;
+  let paramValue: string | boolean | undefined;
+  let hasDetails = false;
+
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (isRecord(parsed)) {
+      const errorRecord = isRecord(parsed.error) ? parsed.error : undefined;
+      const source = errorRecord ?? parsed;
+      if (typeof errorRecord?.code === "string" && errorRecord.code.length > 0) code = errorRecord.code;
+      else if (typeof errorRecord?.type === "string" && errorRecord.type.length > 0) code = errorRecord.type;
+      else if (typeof parsed.code === "string" && parsed.code.length > 0) code = parsed.code;
+      else if (typeof parsed.type === "string" && parsed.type.length > 0) code = parsed.type;
+
+      if (typeof errorRecord?.message === "string" && errorRecord.message.length > 0) {
+        detailMessage = errorRecord.message;
+      } else if (typeof parsed.message === "string" && parsed.message.length > 0) {
+        detailMessage = parsed.message;
+      }
+
+      if (source.param !== undefined && source.param !== null) {
+        hasParam = true;
+        paramValue = typeof source.param === "string" ? source.param.slice(0, 200) : true;
+      }
+      if (source.details !== undefined && source.details !== null) {
+        hasDetails = true;
+      }
+    }
+  } catch {
+    // Error body was not valid JSON (or was truncated at MAX_ERROR_BODY_PARSE_CHARS).
+    if (trimmed.startsWith("{")) {
+      const errorKeyMatch = /"error"\s*:\s*\{/u.exec(trimmed);
+      const primary = errorKeyMatch !== null ? trimmed.slice(errorKeyMatch.index) : trimmed;
+      code =
+        extractJsonStringField(primary, "code") ??
+        extractJsonStringField(primary, "type") ??
+        (primary !== trimmed
+          ? (extractJsonStringField(trimmed, "code") ?? extractJsonStringField(trimmed, "type"))
+          : undefined);
+      detailMessage =
+        extractJsonStringField(primary, "message") ??
+        (primary !== trimmed ? extractJsonStringField(trimmed, "message") : undefined);
+      const paramField = extractJsonStringField(primary, "param");
+      if (paramField !== undefined) {
+        hasParam = true;
+        paramValue = paramField.slice(0, 200);
+      } else if (/"param"\s*:\s*(?!null\b|undefined\b)[^\s,}\]]/u.test(primary)) {
+        hasParam = true;
+        paramValue = true;
+      }
+      if (/"details"\s*:\s*(?!null\b|undefined\b)[^\s,}\]]/u.test(primary)) {
+        hasDetails = true;
+      }
+    }
+  }
+
+  if (trimmed.length <= MAX_ERROR_MESSAGE_CHARS) {
+    return {
+      message: `${prefix}: ${trimmed}`,
+      ...(code === undefined ? {} : { code }),
+    };
+  }
+
+  const classificationText = trimmed.slice(0, MAX_ERROR_BODY_PARSE_CHARS);
+
+  if (detailMessage !== undefined || code !== undefined || hasParam || hasDetails) {
+    const buildCompact = (msgLimit: number): string => {
+      const summary: Record<string, unknown> = {};
+      if (code !== undefined) summary.code = code.slice(0, 200);
+      if (detailMessage !== undefined) {
+        summary.message = truncatePreservingEnds(detailMessage, msgLimit);
+      }
+      if (hasParam) summary.param = paramValue;
+      if (hasDetails) summary.details = true;
+      return JSON.stringify({ error: summary });
+    };
+    let compact = buildCompact(2_800);
+    if (compact.length > MAX_ERROR_MESSAGE_CHARS) compact = buildCompact(1_600);
+    if (compact.length > MAX_ERROR_MESSAGE_CHARS) compact = buildCompact(800);
+    if (compact.length > MAX_ERROR_MESSAGE_CHARS) compact = truncatePreservingEnds(compact, MAX_ERROR_MESSAGE_CHARS);
+    return {
+      message: `${prefix}: ${compact}`,
+      ...(code === undefined ? {} : { code }),
+      classificationText,
+    };
+  }
+
+  return {
+    message: `${prefix}: ${truncatePreservingEnds(trimmed, MAX_ERROR_MESSAGE_CHARS)}`,
+    ...(code === undefined ? {} : { code }),
+    classificationText,
+  };
+}
 
 interface IdleTimeout {
   signal: AbortSignal;
