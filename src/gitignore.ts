@@ -1,11 +1,17 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+export interface GitIgnoreWalkState {
+  truncated: boolean;
+  visitedFiles?: number;
+  unreadableDirs?: number;
+}
+
 export interface GitIgnoreWalkOptions {
   root: string;
   maxFiles?: number;
   signal?: AbortSignal;
-  state?: { truncated: boolean };
+  state?: GitIgnoreWalkState;
 }
 
 export interface WorkspaceFileEntry {
@@ -203,17 +209,29 @@ function parseIgnoreFile(text: string, base: string): IgnoreRule[] {
   return rules;
 }
 
-async function readIgnoreFile(filePath: string, base: string): Promise<IgnoreRule[]> {
+function isMissingIgnoreFileError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+async function readIgnoreFile(
+  filePath: string,
+  base: string,
+): Promise<{ rules: IgnoreRule[]; unreadable: boolean }> {
   try {
     const text = await fs.promises.readFile(filePath, "utf8");
-    return parseIgnoreFile(text, base);
+    return { rules: parseIgnoreFile(text, base), unreadable: false };
   } catch (error) {
     if (error instanceof GlobLimitError) throw error;
-    return [];
+    if (isMissingIgnoreFileError(error)) return { rules: [], unreadable: false };
+    return { rules: [], unreadable: true };
   }
 }
 
-async function readRulesForDirectory(directory: string, base: string): Promise<IgnoreRule[]> {
+async function readRulesForDirectory(
+  directory: string,
+  base: string,
+): Promise<{ rules: IgnoreRule[]; unreadable: boolean }> {
   // .gitignore in the directory has precedence over .git/info/exclude.
   return await readIgnoreFile(path.join(directory, ".gitignore"), base);
 }
@@ -265,10 +283,25 @@ export async function* walkGitIgnoredFiles(
   const segments =
     relativeStartDirectory.length === 0 ? [] : relativeStartDirectory.split(path.sep).filter(Boolean);
 
-  let rules: IgnoreRule[] = [
-    ...(await readIgnoreFile(path.join(root, ".git", "info", "exclude"), "")),
-    ...(await readRulesForDirectory(root, "")),
-  ];
+  if (options.state !== undefined) {
+    options.state.visitedFiles = 0;
+    options.state.unreadableDirs = 0;
+  }
+
+  const recordUnreadable = (): void => {
+    if (options.state !== undefined) {
+      options.state.unreadableDirs = (options.state.unreadableDirs ?? 0) + 1;
+    }
+  };
+
+  const gitExclude = await readIgnoreFile(path.join(root, ".git", "info", "exclude"), "");
+  const rootIgnore = await readRulesForDirectory(root, "");
+  if (gitExclude.unreadable || rootIgnore.unreadable) {
+    recordUnreadable();
+    return;
+  }
+
+  let rules: IgnoreRule[] = [...gitExclude.rules, ...rootIgnore.rules];
   let currentDirectory = root;
   for (const segment of segments) {
     const nextDirectory = path.join(currentDirectory, segment);
@@ -278,7 +311,12 @@ export async function* walkGitIgnoredFiles(
         : toPosix(path.relative(root, nextDirectory));
     if (isIgnored(rules, relativeDirectory, true)) return;
     currentDirectory = nextDirectory;
-    rules = [...rules, ...(await readRulesForDirectory(currentDirectory, relativeDirectory))];
+    const segmentIgnore = await readRulesForDirectory(currentDirectory, relativeDirectory);
+    if (segmentIgnore.unreadable) {
+      recordUnreadable();
+      return;
+    }
+    rules = [...rules, ...segmentIgnore.rules];
   }
 
   const maxFiles = options.maxFiles ?? Number.POSITIVE_INFINITY;
@@ -295,6 +333,7 @@ export async function* walkGitIgnoredFiles(
     try {
       entries = await fs.promises.readdir(directory, { withFileTypes: true });
     } catch {
+      recordUnreadable();
       return;
     }
     entries.sort((left, right) => left.name.localeCompare(right.name));
@@ -309,14 +348,17 @@ export async function* walkGitIgnoredFiles(
       if (entry.isDirectory()) {
         if (entry.name === ".git") continue;
         if (isIgnored(activeRules, relativePath, true)) continue;
-        const childRules = [
-          ...activeRules,
-          ...(await readRulesForDirectory(fullPath, relativePath)),
-        ];
+        const dirIgnore = await readRulesForDirectory(fullPath, relativePath);
+        if (dirIgnore.unreadable) {
+          recordUnreadable();
+          continue;
+        }
+        const childRules = [...activeRules, ...dirIgnore.rules];
         yield* visit(fullPath, relativePath, childRules);
       } else if (entry.isFile()) {
         if (isIgnored(activeRules, relativePath, false)) continue;
         yielded += 1;
+        if (options.state !== undefined) options.state.visitedFiles = yielded;
         yield { absolutePath: fullPath, relativePath };
       }
     }
@@ -328,6 +370,12 @@ export async function* walkGitIgnoredFiles(
   }
   const relativeFile = toPosix(path.relative(root, start));
   if (!isIgnored(rules, relativeFile, false)) {
+    if (yielded >= maxFiles) {
+      if (options.state !== undefined) options.state.truncated = true;
+      return;
+    }
+    yielded += 1;
+    if (options.state !== undefined) options.state.visitedFiles = yielded;
     yield { absolutePath: start, relativePath: relativeFile };
   }
 }
