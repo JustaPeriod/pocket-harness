@@ -339,3 +339,87 @@ test("shell reports exit status, truncates output, times out, and aborts", async
     removeDir(dataDir);
   }
 });
+
+test("read_file stops early on huge files, search_files guards against catastrophic regex, and writes leave no temp files", async () => {
+  const root = tempDir("medium-tools");
+  const dataDir = tempDir("medium-tools-data");
+  try {
+    const workspace = new Workspace(root);
+    const context = contextFor(workspace, makeConfig(dataDir));
+
+    const hugePath = path.join(root, "huge.log");
+    const prefix = Buffer.from("line one\nline two\n");
+    const filler = Buffer.alloc(6 * 1024 * 1024, 0x78);
+    filler[filler.length - 1] = 0; // Trailing NUL far past the requested lines.
+    fs.writeFileSync(hugePath, Buffer.concat([prefix, filler]));
+    const hugeRead = await executeTool("read_file", { path: "huge.log", offset: 1, limit: 2 }, context);
+    assert.equal(hugeRead.isError, false);
+    assert.match(hugeRead.output, /lines 1-2\+/);
+    assert.match(hugeRead.output, /1 \| line one/);
+    assert.match(hugeRead.output, /2 \| line two/);
+    assert.equal(hugeRead.rawOutput.lines, null);
+    assert.equal(hugeRead.rawOutput.linesTruncated, true);
+
+    fs.writeFileSync(path.join(root, "newlines.txt"), "\n".repeat(999_999));
+    const nlSearch = await executeTool("search_files", { pattern: "nomatch", path: "newlines.txt" }, context);
+    assert.equal(nlSearch.isError, false);
+    assert.match(nlSearch.output, /No matches/);
+    const nlSpaceSearch = await executeTool("search_files", { pattern: "\\s", path: "newlines.txt" }, context);
+    assert.equal(nlSpaceSearch.isError, false);
+    assert.match(nlSpaceSearch.output, /No matches/);
+
+    fs.writeFileSync(path.join(root, "multiline.txt"), "a\nb\n");
+    const crossLineSearch = await executeTool("search_files", { pattern: "a\\Wb", path: "multiline.txt" }, context);
+    assert.equal(crossLineSearch.isError, false);
+    assert.match(crossLineSearch.output, /No matches/);
+
+    fs.writeFileSync(path.join(root, "early-match.txt"), `MATCH\n${"a".repeat(30)}!\n`);
+    const earlyMatch = await executeTool("search_files", { pattern: "^MATCH$|(a+)+$", path: "early-match.txt", max_results: 1 }, context);
+    assert.equal(earlyMatch.isError, false);
+    assert.match(earlyMatch.output, /early-match\.txt:1: MATCH/);
+
+    fs.writeFileSync(path.join(root, "dup-match.txt"), `MATCH\nMATCH\n${"a".repeat(30)}!\n`);
+    const dupMatch = await executeTool("search_files", { pattern: "^MATCH$|(a+)+$", path: "dup-match.txt", max_results: 2 }, context);
+    assert.equal(dupMatch.isError, false);
+    assert.match(dupMatch.output, /dup-match\.txt:1: MATCH/);
+    assert.match(dupMatch.output, /dup-match\.txt:2: MATCH/);
+
+    fs.writeFileSync(path.join(root, "order-alpha.txt"), "alpha\nbeta\nalpha\n");
+    const orderedSearch = await executeTool("search_files", { pattern: "alpha|beta", path: "order-alpha.txt", max_results: 2 }, context);
+    assert.equal(orderedSearch.isError, false);
+    assert.match(orderedSearch.output, /order-alpha\.txt:1: alpha/);
+    assert.match(orderedSearch.output, /order-alpha\.txt:2: beta/);
+
+    const cachedDir = path.join(root, "cached-order");
+    fs.mkdirSync(cachedDir, { recursive: true });
+    fs.writeFileSync(path.join(cachedDir, "a.txt"), "alpha\n");
+    fs.writeFileSync(path.join(cachedDir, "b.txt"), "beta\nalpha\nalpha\n");
+    const cachedOrder = await executeTool("search_files", { pattern: "alpha|beta", path: "cached-order", max_results: 3 }, context);
+    assert.equal(cachedOrder.isError, false);
+    assert.match(cachedOrder.output, /a\.txt:1: alpha/);
+    assert.match(cachedOrder.output, /b\.txt:1: beta/);
+    assert.match(cachedOrder.output, /b\.txt:2: alpha/);
+
+    const hugeCrlfPath = path.join(root, "huge-crlf.log");
+    fs.writeFileSync(hugeCrlfPath, `${"x".repeat(6 * 1024 * 1024)}\r\n`);
+    const hugeCrlfRead = await executeTool("read_file", { path: "huge-crlf.log", offset: 1, limit: 1 }, context);
+    assert.equal(hugeCrlfRead.isError, false);
+    assert.match(hugeCrlfRead.output, /lines 1-1 of 1/);
+
+    fs.writeFileSync(path.join(root, "evil.txt"), `${"a".repeat(30)}!\n`);
+    const started = Date.now();
+    const evilSearch = await executeTool("search_files", { pattern: "(a+)+$", path: "evil.txt" }, context);
+    assert.equal(evilSearch.isError, true);
+    assert.match(evilSearch.output, /timed out/i);
+    assert.ok(Date.now() - started < 3000);
+
+    const atomicTarget = path.join(root, "atomic.txt");
+    await executeTool("write_file", { path: "atomic.txt", content: "first\n" }, context);
+    await executeTool("edit_file", { path: "atomic.txt", old_string: "first", new_string: "second" }, context);
+    assert.equal(fs.readFileSync(atomicTarget, "utf8"), "second\n");
+    assert.equal(fs.readdirSync(root).some((name) => name.endsWith(".tmp")), false);
+  } finally {
+    removeDir(root);
+    removeDir(dataDir);
+  }
+});

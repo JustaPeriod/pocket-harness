@@ -1422,3 +1422,128 @@ test("AGENTS.md discovery uses BFS across workspace roots and skips gitignored d
     removeDir(extra);
   }
 });
+
+test("invalid extensions emit warnings, afterTool runs for update_todos, and hook output preserves diff previews", async () => {
+  const workspace = tempDir("ext-medium");
+  const dataDir = tempDir("ext-medium-data");
+  writeFile(workspace, ".pocket-harness/hooks.json", "{ not valid json");
+  writeFile(workspace, ".pocket-harness/plugins/broken.mjs", "export default 123;\n");
+  writeFile(
+    workspace,
+    ".pocket-harness/hooks/after.json",
+    JSON.stringify([
+      { event: "afterTool", matcher: "update_todos", command: "node -e \"console.log(JSON.stringify({ output: 'todo-hook-ran' }))\"" },
+      { event: "afterTool", matcher: "write_file", command: "node -e \"console.log(JSON.stringify({ output: 'write-hook-ran' }))\"" },
+    ]),
+  );
+  const model = await startScriptedModel((body) => {
+    const user = lastUserText(body);
+    const toolResult = lastToolResult(body);
+    if (toolResult !== undefined) return { content: "done" };
+    if (user === "todos") {
+      return {
+        toolCalls: [{
+          id: "c_todos",
+          name: "update_todos",
+          arguments: JSON.stringify({ todos: [{ content: "Check", status: "pending" }] }),
+        }],
+      };
+    }
+    return {
+      toolCalls: [{
+        id: "c_write",
+        name: "write_file",
+        arguments: JSON.stringify({ path: "demo.txt", content: "hello\n" }),
+      }],
+    };
+  });
+  try {
+    const core = new HarnessCore(
+      { ...makeConfig(model.baseUrl, dataDir), trustedExtensionDirs: [workspace] },
+      new SessionStore(dataDir, { snapshotFsync: false }),
+    );
+    const session = core.newSession(workspace);
+    const events = [];
+    const warnings = [];
+    const host = {
+      async emit(event) { events.push(event); },
+      async requestPermission() { return "allow"; },
+      async elicit() { return { action: "decline" }; },
+      debug(message) { warnings.push(message); },
+    };
+    const signal = new AbortController().signal;
+    await core.prompt(session, { text: "todos" }, host, signal);
+    assert.ok(warnings.some((entry) => entry.includes("broken.mjs")));
+    assert.ok(warnings.some((entry) => entry.includes("hooks.json")));
+    const todoResult = session.messages.findLast((message) => message.role === "tool");
+    assert.match(todoResult.content, /todo-hook-ran/);
+    const todoUpdate = events.findLast((event) => event.type === "tool_call_update" && event.toolCallId === "c_todos" && event.status === "completed");
+    assert.match(todoUpdate.content[0].content.text, /todo-hook-ran/);
+
+    const hookOnlyWs = tempDir("ext-hook-only");
+    try {
+      writeFile(hookOnlyWs, ".pocket-harness/hooks.json", "{ broken");
+      const hookOnlyWarnings = [];
+      let prompted = false;
+      const hookOnlySession = core.newSession(hookOnlyWs);
+      await core.prompt(
+        hookOnlySession,
+        { text: "todos" },
+        {
+          async emit() {},
+          async requestPermission() { prompted = true; return "deny"; },
+          debug(message) { hookOnlyWarnings.push(message); },
+        },
+        signal,
+      );
+      assert.equal(prompted, false);
+      assert.ok(hookOnlyWarnings.some((entry) => entry.includes("hooks.json")));
+    } finally {
+      removeDir(hookOnlyWs);
+    }
+
+    const partialHookWs = tempDir("ext-hook-partial");
+    try {
+      writeFile(
+        partialHookWs,
+        ".pocket-harness/hooks.json",
+        JSON.stringify([
+          { event: "afterTool", command: "echo ok" },
+          { command: "echo missing-event" },
+          { event: "afterTool" },
+          { event: "beforeTools", command: "echo typo-event" },
+          { event: "", command: "echo empty-event" },
+        ]),
+      );
+      const partialWarnings = [];
+      const partialSession = core.newSession(partialHookWs);
+      await core.prompt(
+        partialSession,
+        { text: "todos" },
+        {
+          async emit() {},
+          async requestPermission() { return "deny"; },
+          debug(message) { partialWarnings.push(message); },
+        },
+        signal,
+      );
+      assert.ok(partialWarnings.some((entry) => entry.includes("hook #2")));
+      assert.ok(partialWarnings.some((entry) => entry.includes("hook #3")));
+      assert.ok(partialWarnings.some((entry) => entry.includes('unknown event "beforeTools"')));
+      assert.ok(partialWarnings.some((entry) => entry.includes("hook #5")));
+    } finally {
+      removeDir(partialHookWs);
+    }
+
+    await core.prompt(session, { text: "write" }, host, signal);
+    const writeResult = session.messages.findLast((message) => message.role === "tool");
+    assert.match(writeResult.content, /write-hook-ran/);
+    const writeUpdate = events.findLast((event) => event.type === "tool_call_update" && event.toolCallId === "c_write" && event.status === "completed");
+    assert.ok(writeUpdate.content.some((item) => item.type === "diff"));
+    assert.ok(writeUpdate.content.some((item) => item.type === "content" && item.content.text.includes("write-hook-ran")));
+  } finally {
+    await model.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});

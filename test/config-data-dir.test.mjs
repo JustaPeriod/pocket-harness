@@ -29,6 +29,11 @@ test("JSON dataDir is honored, validated, and overridden by the environment", ()
     assert.equal(run({ POCKET_HARNESS_DATA_DIR: path.join(root, "override") }).config.dataDir, path.join(root, "override"));
     fs.writeFileSync(path.join(root, "config.json"), JSON.stringify({ dataDir: 123 }));
     assert.ok(run().issues.some((issue) => issue.includes("POCKET_HARNESS_DATA_DIR must be a string")));
+
+    const trusted = run({ POCKET_HARNESS_TRUSTED_EXTENSION_DIRS: JSON.stringify([path.join(root, "one"), path.join(root, "two")]) });
+    assert.deepEqual(trusted.config.trustedExtensionDirs, [path.join(root, "one"), path.join(root, "two")]);
+    const badTrusted = run({ POCKET_HARNESS_TRUSTED_EXTENSION_DIRS: "[not valid json" });
+    assert.ok(badTrusted.issues.some((issue) => issue.includes("POCKET_HARNESS_TRUSTED_EXTENSION_DIRS")));
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }

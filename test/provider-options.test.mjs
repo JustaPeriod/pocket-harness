@@ -919,3 +919,136 @@ test("extraHeaders override auth headers case-insensitively and chat omits Respo
     await server.close();
   }
 });
+
+test("streaming requests use an idle timeout instead of killing active long streams, and catalog retries after cooldown", async () => {
+  let modelsAttempts = 0;
+  const server = http.createServer(async (request, response) => {
+    if (request.url === "/v1/models") {
+      modelsAttempts += 1;
+      if (modelsAttempts === 1) {
+        response.writeHead(503, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ error: { message: "booting" } }));
+        return;
+      }
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ data: [{ id: "live-model", name: "Live Model" }] }));
+      return;
+    }
+    const body = await readRequestBody(request);
+    if (body?.messages?.[0]?.content === "slow-error") {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.write('{"error":{"message":');
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      response.write('"slow ');
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      response.end('bad request"}}');
+      return;
+    }
+    if (body?.messages?.[0]?.content === "slow-json") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.write('{"choices":[{"finish_reason":"stop","message":{"role":"assistant",');
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      response.write('"content":"chunked ');
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      response.end('json"}}]}');
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ index: 0, delta: { content: "one " } }] }));
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    response.write(sse({ choices: [{ index: 0, delta: { content: "two " } }] }));
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    response.write(sse({ choices: [{ index: 0, delta: { content: "three" } }] }));
+    response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+    response.end("data: [DONE]\n\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  const realNow = Date.now;
+  try {
+    const result = await streamChatCompletion(
+      makeConfig(baseUrl, ".", { requestTimeoutMs: 400 }),
+      [{ role: "user", content: "stream" }],
+      [],
+      new AbortController().signal,
+      () => {},
+    );
+    assert.equal(result.content, "one two three");
+
+    assert.equal(
+      isPreviousResponseIdError(
+        new LlmError("The provider rejected this request", { status: 400, code: "context_length_exceeded" }),
+      ),
+      false,
+    );
+    assert.equal(
+      isPreviousResponseIdError(
+        new LlmError("The provider rejected this request: maximum context length exceeded", { status: 400, code: "invalid_request_error" }),
+      ),
+      false,
+    );
+    assert.equal(
+      isPreviousResponseIdError(
+        new LlmError("The provider rejected this request: invalid tool schema", { status: 400, code: "invalid_request_error" }),
+      ),
+      false,
+    );
+    assert.equal(
+      isPreviousResponseIdError(
+        new LlmError('HTTP 400: {"error":{"message":"The provider rejected this request","param":"tools","details":"invalid tool schema"}}', { status: 400, code: "invalid_request_error" }),
+      ),
+      false,
+    );
+    assert.equal(
+      isPreviousResponseIdError(
+        new LlmError('HTTP 400: {"error":{"message":"The provider rejected this request","param":null}}', { status: 400, code: "invalid_request_error" }),
+      ),
+      true,
+    );
+    await assert.rejects(
+      streamChatCompletion(
+        makeConfig(baseUrl, ".", { requestTimeoutMs: 250 }),
+        [{ role: "user", content: "slow-error" }],
+        [],
+        new AbortController().signal,
+        () => {},
+      ),
+      /slow bad request/,
+    );
+
+    const slowJsonResult = await streamChatCompletion(
+      makeConfig(baseUrl, ".", { requestTimeoutMs: 250 }),
+      [{ role: "user", content: "slow-json" }],
+      [],
+      new AbortController().signal,
+      () => {},
+    );
+    assert.equal(slowJsonResult.content, "chunked json");
+
+    const slowCallbackResult = await streamChatCompletion(
+      makeConfig(baseUrl, ".", { requestTimeoutMs: 250 }),
+      [{ role: "user", content: "stream" }],
+      [],
+      new AbortController().signal,
+      async () => {
+        await new Promise((resolve) => setTimeout(resolve, 320));
+      },
+    );
+    assert.equal(slowCallbackResult.content, "one two three");
+
+    const catalog = new ModelCatalog(makeConfig(baseUrl, "."));
+    await catalog.ensureLoaded();
+    assert.equal(catalog.hasLiveModels(), false);
+    const nowValue = realNow();
+    Date.now = () => nowValue + 11_000;
+    const immediateFallback = await catalog.ensureLoaded();
+    assert.ok(immediateFallback.some((model) => model.id === "fake-model"));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const recovered = await catalog.ensureLoaded();
+    assert.equal(catalog.hasLiveModels(), true);
+    assert.ok(recovered.some((model) => model.id === "live-model"));
+  } finally {
+    Date.now = realNow;
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

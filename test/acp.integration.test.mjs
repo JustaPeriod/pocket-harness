@@ -2857,3 +2857,43 @@ test("truncated and refused turns with persisted assistant text do not publish a
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test("ACP rejects invalid base64 and oversized image prompt blocks", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-acp-img-validate-ws-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-acp-img-validate-data-"));
+  const client = connectInProcessAcp({
+    baseUrl: "http://127.0.0.1:9/v1",
+    apiKey: "test-key",
+    model: "fake-model",
+    apiStyle: "chat",
+    reasoningEffort: "off",
+    requestRetries: 0,
+    requestRetryDelayMs: 1,
+    requestTimeoutMs: 5000,
+    shellTimeoutMs: 5000,
+    maxSteps: 4,
+    dataDir,
+  });
+  try {
+    await client.request("initialize", t3InitializeParams());
+    const { sessionId } = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    await assert.rejects(
+      client.request("session/prompt", {
+        sessionId,
+        prompt: [{ type: "image", mimeType: "image/png", data: "not-valid-base64!" }],
+      }),
+      /base64/i,
+    );
+    await assert.rejects(
+      client.request("session/prompt", {
+        sessionId,
+        prompt: [{ type: "image", mimeType: "image/png", data: "A".repeat(28 * 1024 * 1024) }],
+      }),
+      /byte limit/i,
+    );
+  } finally {
+    await client.close();
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});

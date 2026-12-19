@@ -369,6 +369,7 @@ async function runOneShot(
   await applyCatalogMetadata(core, session);
   const host = new CliHost(session.model, options.autoApprove, {
     ...(process.stdin.isTTY === undefined ? {} : { isTTY: process.stdin.isTTY }),
+    debug: loaded.config.debug,
   });
   const controller = new AbortController();
   const onSigint = () => controller.abort();
@@ -408,12 +409,18 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
     options.resume === undefined
       ? core.newSession(options.cwd)
       : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit, loaded.config.fullAccess === true);
+  if (core.catalog instanceof ModelCatalog) {
+    core.catalog.setUpdatedListener((models) => {
+      applyModelMetadata(session, core.config, models);
+    });
+  }
   await applyCatalogMetadata(core, session);
   let pendingImages: Array<{ name: string; image: WireImage }> = options.images.map((imagePath) =>
     readImageAttachment(imagePath),
   );
   const host = new CliHost(session.model, options.autoApprove, {
     ...(process.stdin.isTTY === undefined ? {} : { isTTY: process.stdin.isTTY }),
+    debug: loaded.config.debug,
   });
   let rl!: readline.Interface;
   let activeController: AbortController | undefined;
@@ -598,6 +605,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       }
     }
   } finally {
+    if (core.catalog instanceof ModelCatalog) core.catalog.dispose();
     core.cancelBackgroundWork(session);
     rl.close();
   }

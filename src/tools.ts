@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import * as vm from "node:vm";
 
 import { abortError, isAbortError, throwIfAborted } from "./abort.js";
 import { loadSkill } from "./extensibility.js";
@@ -25,6 +26,8 @@ const MAX_SEARCH_MATCHES = 300;
 const DEFAULT_SEARCH_MATCHES = 80;
 const MAX_SEARCH_FILE_BYTES = 1_000_000;
 const MAX_SEARCH_VISITED_FILES = 5000;
+const SEARCH_FILE_TIMEOUT_MS = 500;
+const MAX_LINE_COUNT_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_DIFF_CHARS = 200_000;
 const MAX_EDIT_FILE_BYTES = 20_000_000;
 
@@ -1053,6 +1056,8 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   throwIfAborted(context.signal);
   const stat = await fs.promises.stat(filePath);
   if (stat.isDirectory()) throw new Error(`${display} is a directory. Use list_dir instead.`);
+  const stopAfterWindow = stat.size > MAX_LINE_COUNT_FILE_BYTES;
+  let stoppedEarly = false;
   let totalLines = 0;
   const selected: Array<{ lineNumber: number; text: string; clipped: boolean }> = [];
   let selectedChars = 0;
@@ -1087,6 +1092,10 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
         pendingCR = false;
         if (char === "\n") continue;
       }
+      if (stopAfterWindow && totalLines >= offset - 1 + limit) {
+        stoppedEarly = true;
+        return;
+      }
       if (char === "\n") {
         finishLine();
         continue;
@@ -1110,7 +1119,7 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   const decoder = new StringDecoder("utf8");
   let position = 0;
   try {
-    while (true) {
+    while (!stoppedEarly) {
       throwIfAborted(context.signal);
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
       if (bytesRead <= 0) break;
@@ -1119,12 +1128,14 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
       if (isBinary(slice)) throw new Error(`${display} looks like a binary file.`);
       consumeText(decoder.write(slice));
     }
-    const tail = decoder.end();
-    if (tail.length > 0) consumeText(tail);
+    if (!stoppedEarly) {
+      const tail = decoder.end();
+      if (tail.length > 0) consumeText(tail);
+    }
   } finally {
     await handle.close();
   }
-  if (lineHasChars || currentLine.length > 0 || currentLineClipped) finishLine();
+  if (!stoppedEarly && (lineHasChars || currentLine.length > 0 || currentLineClipped)) finishLine();
   if (totalLines === 0) {
     return { output: `${display}: empty file (0 lines)`, isError: false, rawOutput: { path: filePath, lines: 0 } };
   }
@@ -1173,11 +1184,19 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   if (outputLimitLine !== undefined) {
     chunks.push(`... (output limit reached at line ${outputLimitLine})`);
   }
-  const header = `${display} (lines ${offset}-${lastShown} of ${totalLines})`;
+  const header = stoppedEarly
+    ? `${display} (lines ${offset}-${lastShown}+; file exceeds ${Math.round(MAX_LINE_COUNT_FILE_BYTES / (1024 * 1024))} MB, stopped early)`
+    : `${display} (lines ${offset}-${lastShown} of ${totalLines})`;
   return {
     output: `${header}\n${chunks.join("\n")}`,
     isError: false,
-    rawOutput: { path: filePath, lines: totalLines, offset, endLine: lastShown },
+    rawOutput: {
+      path: filePath,
+      lines: stoppedEarly ? null : totalLines,
+      ...(stoppedEarly ? { linesTruncated: true } : {}),
+      offset,
+      endLine: lastShown,
+    },
   };
 }
 
@@ -1246,12 +1265,24 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     min: 1,
     max: MAX_SEARCH_MATCHES,
   }) ?? DEFAULT_SEARCH_MATCHES;
-  let regex: RegExp;
+  const flags = caseSensitive ? "" : "i";
+  const searchContext = vm.createContext({
+    pattern,
+    flags,
+    unique: [] as string[],
+    lineIds: [] as number[],
+    cached: [] as Array<boolean | undefined>,
+    remaining: maxResults,
+  });
+  const searchInit = new vm.Script("var __re = new RegExp(pattern, flags);");
   try {
-    regex = new RegExp(pattern, caseSensitive ? "" : "i");
+    searchInit.runInContext(searchContext, { timeout: SEARCH_FILE_TIMEOUT_MS });
   } catch (error) {
     throw new Error(`Invalid regular expression: ${errorMessage(error)}`);
   }
+  const searchOrderedScript = new vm.Script(
+    "var __res = cached.slice(); var __hits = 0; for (var __i = 0; __i < lineIds.length; __i++) { var __id = lineIds[__i]; var __m = __res[__id]; if (__m === undefined) { __m = __re.test(unique[__id]); __res[__id] = __m; } if (__m) { __hits++; if (__hits >= remaining) break; } } __res;",
+  );
   const searchPath = context.workspace.resolve(inputPath, "read");
   const displayRoot = context.workspace.display(searchPath);
   const stat = await fs.promises.stat(searchPath);
@@ -1262,29 +1293,114 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   const matches: string[] = [];
   let truncated = false;
   const walkState = { truncated: false };
+  const lineMatchCache = new Map<string, boolean>();
+  let lineMatchCacheChars = 0;
+  const MAX_CACHE_CHARS = 2 * 1024 * 1024;
+  const MAX_CACHED_LINE_CHARS = 4_096;
+  const CHUNK_LINES = 500;
+
+  const rememberLineMatch = (line: string, matched: boolean): void => {
+    if (line.length > MAX_CACHED_LINE_CHARS) return;
+    if (lineMatchCacheChars + line.length > MAX_CACHE_CHARS) return;
+    if (lineMatchCache.has(line)) return;
+    lineMatchCache.set(line, matched);
+    lineMatchCacheChars += line.length;
+  };
 
   const searchOneFile = async (filePath: string): Promise<void> => {
     if (matches.length >= maxResults || truncated) return;
     throwIfAborted(context.signal);
+    let buffer: Buffer;
     try {
       const fileStat = await fs.promises.stat(filePath);
       if (!fileStat.isFile() || fileStat.size > MAX_SEARCH_FILE_BYTES) return;
-      const buffer = await fs.promises.readFile(filePath);
-      if (isBinary(buffer)) return;
-      const lines = buffer.toString("utf8").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-      for (let index = 0; index < lines.length; index++) {
-        const line = lines[index]!;
-        if (!regex.test(line)) continue;
-        const trimmed = line.length > 260 ? `${line.slice(0, 257)}...` : line;
-        const relative = context.workspace.display(filePath);
-        matches.push(`${relative}:${index + 1}: ${trimmed.trimEnd()}`);
-        if (matches.length >= maxResults) {
-          truncated = true;
-          return;
-        }
-      }
+      buffer = await fs.promises.readFile(filePath);
     } catch {
       // Unreadable files are skipped; the requested scope may include transient or protected paths.
+      return;
+    }
+    if (isBinary(buffer)) return;
+    const lines = buffer.toString("utf8").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    const hitIndices: number[] = [];
+    const needed = maxResults - matches.length;
+    let remainingBudgetMs = SEARCH_FILE_TIMEOUT_MS;
+
+    for (let start = 0; start < lines.length && hitIndices.length < needed; start += CHUNK_LINES) {
+      throwIfAborted(context.signal);
+      if (start > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+      const end = Math.min(lines.length, start + CHUNK_LINES);
+      const unique: string[] = [];
+      const cached: Array<boolean | undefined> = [];
+      const idByLine = new Map<string, number>();
+      const lineIds: number[] = [];
+      let needsVm = false;
+      for (let i = start; i < end; i++) {
+        const line = lines[i]!;
+        let id = idByLine.get(line);
+        if (id === undefined) {
+          id = unique.length;
+          idByLine.set(line, id);
+          unique.push(line);
+          const known = lineMatchCache.get(line);
+          cached.push(known);
+          if (known === undefined) needsVm = true;
+        }
+        lineIds.push(id);
+      }
+
+      let resolved = cached;
+      if (needsVm) {
+        if (remainingBudgetMs <= 0) {
+          throw new Error(
+            `Search pattern /${pattern}/ timed out while scanning ${context.workspace.display(filePath)}. Simplify the regular expression and try again.`,
+          );
+        }
+        searchContext.unique = unique;
+        searchContext.lineIds = lineIds;
+        searchContext.cached = cached;
+        searchContext.remaining = needed - hitIndices.length;
+        const started = Date.now();
+        try {
+          resolved = searchOrderedScript.runInContext(searchContext, {
+            timeout: Math.max(1, Math.ceil(remainingBudgetMs)),
+          }) as Array<boolean | undefined>;
+        } catch (error) {
+          if ((error as { code?: unknown } | undefined)?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
+            throw new Error(
+              `Search pattern /${pattern}/ timed out while scanning ${context.workspace.display(filePath)}. Simplify the regular expression and try again.`,
+            );
+          }
+          throw error;
+        } finally {
+          searchContext.unique = [];
+          searchContext.lineIds = [];
+          searchContext.cached = [];
+        }
+        remainingBudgetMs -= Date.now() - started;
+        for (let id = 0; id < unique.length; id++) {
+          const matched = resolved[id];
+          if (matched !== undefined) rememberLineMatch(unique[id]!, matched);
+        }
+      }
+
+      for (let offset = 0; offset < lineIds.length; offset++) {
+        const matched = resolved[lineIds[offset]!];
+        if (matched === undefined) break;
+        if (matched) {
+          hitIndices.push(start + offset);
+          if (hitIndices.length >= needed) break;
+        }
+      }
+    }
+    for (const index of hitIndices) {
+      const line = lines[index]!;
+      const trimmed = line.length > 260 ? `${line.slice(0, 257)}...` : line;
+      const relative = context.workspace.display(filePath);
+      matches.push(`${relative}:${index + 1}: ${trimmed.trimEnd()}`);
+      if (matches.length >= maxResults) {
+        truncated = true;
+        return;
+      }
     }
   };
 
@@ -1390,6 +1506,43 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
   };
 }
 
+async function writeTextFileAtomic(
+  filePath: string,
+  content: string,
+  existed: boolean,
+): Promise<void> {
+  const directory = path.dirname(filePath);
+  await fs.promises.mkdir(directory, { recursive: true });
+  const tempPath = path.join(
+    directory,
+    `.${path.basename(filePath)}.${process.pid}.${NodeCrypto.randomUUID()}.tmp`,
+  );
+  const existingMode =
+    existed && process.platform !== "win32"
+      ? (await fs.promises.stat(filePath)).mode & 0o7777
+      : undefined;
+  let renamed = false;
+  try {
+    await fs.promises.writeFile(tempPath, content, {
+      encoding: "utf8",
+      ...(existingMode === undefined ? {} : { mode: existingMode }),
+    });
+    if (existingMode !== undefined) await fs.promises.chmod(tempPath, existingMode);
+    await fs.promises.rename(tempPath, filePath);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try {
+        await fs.promises.unlink(tempPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          // Best-effort temp cleanup.
+        }
+      }
+    }
+  }
+}
+
 async function toolWriteFile(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
   const inputPath = requiredString(args, "path");
   const content = requiredString(args, "content");
@@ -1402,8 +1555,7 @@ async function toolWriteFile(args: Record<string, unknown>, context: ToolContext
   });
   if (existingStat?.isDirectory()) throw new Error(`${display} is a directory.`);
   const oldText = existingStat === null ? null : await readTextFileIfPresent(filePath);
-  await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.promises.writeFile(filePath, content, "utf8");
+  await writeTextFileAtomic(filePath, content, existingStat !== null);
   const bytes = Buffer.byteLength(content, "utf8");
   const diffContent = makeDiffContent(filePath, oldText, content);
   return {
@@ -1456,7 +1608,7 @@ async function toolEditFile(args: Record<string, unknown>, context: ToolContext)
     const at = positions[0]!;
     newText = `${oldText.slice(0, at)}${newString}${oldText.slice(at + oldString.length)}`;
   }
-  await fs.promises.writeFile(filePath, newText, "utf8");
+  await writeTextFileAtomic(filePath, newText, true);
   const replacements = replaceAll ? positions.length : 1;
   const diffContent = makeDiffContent(filePath, oldText, newText);
   return {

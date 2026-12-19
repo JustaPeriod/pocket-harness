@@ -705,3 +705,100 @@ test("MCP calls serialize when callbacks are enabled for exact attribution and r
     removeDir(cwd);
   }
 });
+
+test("MCP omits invalid or oversized images and preserves Windows cmd argument characters", async () => {
+  const cwd = tempDir("mcp-medium");
+  const serverPath = path.join(cwd, "bad-image-server.mjs");
+  fs.writeFileSync(
+    serverPath,
+    [
+      'import readline from "node:readline";',
+      'const rl = readline.createInterface({ input: process.stdin });',
+      'const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");',
+      'rl.on("line", (line) => {',
+      '  const msg = JSON.parse(line);',
+      '  if (msg.method === "initialize") {',
+      '    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {}, resources: {}, prompts: {} }, serverInfo: { name: "bad-img", version: "1.0.0" } } });',
+      '  } else if (msg.method === "tools/list") {',
+      '    send({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "get_img", description: "Return bad image", inputSchema: { type: "object", properties: {} } }] } });',
+      '  } else if (msg.method === "tools/call") {',
+      '    send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "image", mimeType: "image/png", data: "not-valid-base64!" }] } });',
+      '  } else if (msg.method === "resources/read") {',
+      '    send({ jsonrpc: "2.0", id: msg.id, result: { contents: [{ uri: "file:///bad.png", mimeType: "Image/PNG", blob: "not-valid-base64!" }] } });',
+      '  } else if (msg.method === "prompts/get") {',
+      '    send({ jsonrpc: "2.0", id: msg.id, result: { messages: [{ role: "user", content: { type: "image", mimeType: "image/png", data: "not-valid-base64!" } }, { role: "user", content: { type: "resource", resource: { uri: "file:///bad2.png", mimeType: "Image/PNG", blob: "bad-resource-blob!" } } }] } });',
+      '  }',
+      '});',
+    ].join("\n"),
+  );
+  const manager = new McpManager();
+  try {
+    const bindings = await manager.connectSession(
+      "sess-bad-img",
+      [{ name: "bad-img", command: process.execPath, args: [serverPath], env: [] }],
+      cwd,
+      {},
+    );
+    const outcome = await bindings[0].call({}, new AbortController().signal);
+    assert.equal(outcome.images, undefined);
+    assert.match(outcome.text, /invalid base64/i);
+
+    const readRes = bindings.find((b) => b.mcpName === "mcp_read_resource");
+    const resOutcome = await readRes.call({ uri: "file:///bad.png" }, new AbortController().signal);
+    assert.equal(resOutcome.images, undefined);
+    assert.equal(JSON.stringify(resOutcome.rawOutput).includes("not-valid-base64!"), false);
+
+    const getPrompt = bindings.find((b) => b.mcpName === "mcp_get_prompt");
+    const promptOutcome = await getPrompt.call({ name: "p" }, new AbortController().signal);
+    assert.equal(promptOutcome.images, undefined);
+    assert.equal(JSON.stringify(promptOutcome.rawOutput).includes("not-valid-base64!"), false);
+    assert.equal(JSON.stringify(promptOutcome.rawOutput).includes("bad-resource-blob!"), false);
+
+    if (process.platform === "win32") {
+      const cmdDir = path.join(cwd, "dir=1");
+      fs.mkdirSync(cmdDir, { recursive: true });
+      const cmdPath = path.join(cmdDir, "echo-args.cmd");
+      const argvServer = path.join(cwd, "argv-server.mjs");
+      fs.writeFileSync(
+        argvServer,
+        [
+          'import readline from "node:readline";',
+          'const argv = process.argv.slice(2);',
+          'const rl = readline.createInterface({ input: process.stdin });',
+          'const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");',
+          'rl.on("line", (line) => {',
+          '  const msg = JSON.parse(line);',
+          '  if (msg.method === "initialize") {',
+          '    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "argv", version: "1.0.0" } } });',
+          '  } else if (msg.method === "tools/list") {',
+          '    send({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo_argv", description: "argv", inputSchema: { type: "object", properties: {} } }] } });',
+          '  } else if (msg.method === "tools/call") {',
+          '    send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify(argv) }] } });',
+          '  }',
+          '});',
+        ].join("\n"),
+      );
+      fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${argvServer}" %*\r\n`);
+      const prevSecret = process.env.POCKET_TEST_CMD_SECRET;
+      process.env.POCKET_TEST_CMD_SECRET = "LEAKED";
+      try {
+        const tricky = ["a&b|c<d>e", "%POCKET_TEST_CMD_SECRET%", "x\"y", "hello world", "k=v\ttab"];
+        const cmdBindings = await manager.connectSession(
+          "sess-cmd-escape",
+          [{ name: "cmd-esc", command: cmdPath, args: tricky, env: [] }],
+          cwd,
+          {},
+        );
+        const cmdOutcome = await cmdBindings[0].call({}, new AbortController().signal);
+        assert.deepEqual(JSON.parse(cmdOutcome.text), tricky);
+      } finally {
+        if (prevSecret === undefined) delete process.env.POCKET_TEST_CMD_SECRET;
+        else process.env.POCKET_TEST_CMD_SECRET = prevSecret;
+      }
+    }
+  } finally {
+    manager.closeAll();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    removeDir(cwd);
+  }
+});

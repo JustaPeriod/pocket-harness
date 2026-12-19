@@ -152,18 +152,36 @@ export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
 
+function estimateAttachmentTokens(
+  part: Extract<WireContentPart, { type: "image" | "audio" | "file" }>,
+  scale: number,
+): number {
+  if (part.type === "image") return 1_500;
+  const decodedBytes = Math.floor((part.data.length * 3) / 4);
+  if (part.type === "audio") {
+    return Math.ceil(Math.max(1_500, Math.ceil(decodedBytes / 500)) * scale);
+  }
+  const mime = part.mimeType.split(";", 1)[0]!.trim().toLowerCase();
+  const isTextLike =
+    mime.startsWith("text/") ||
+    mime === "application/json" ||
+    mime === "application/xml";
+  const bytesPerToken = isTextLike ? 4 : 16;
+  return Math.ceil(Math.max(1_500, Math.ceil(decodedBytes / bytesPerToken)) * scale);
+}
+
 export function estimateMessageTokens(message: WireMessage, tokenScale = 1): number {
   const scale = Number.isFinite(tokenScale) && tokenScale > 0 ? tokenScale : 1;
   let chars = 16;
   if (typeof message.content === "string") {
     chars += message.content.length;
   } else if (Array.isArray(message.content)) {
-    let images = 0;
+    let attachmentTokens = 0;
     for (const part of message.content) {
       if (part.type === "text") chars += part.text.length;
-      else images += 1;
+      else attachmentTokens += estimateAttachmentTokens(part, scale);
     }
-    return Math.ceil((chars / 4) * scale) + images * 1_500 + 4;
+    return Math.ceil((chars / 4) * scale) + attachmentTokens + 4;
   }
   if (message.tool_calls !== undefined) {
     for (const call of message.tool_calls) {

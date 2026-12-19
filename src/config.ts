@@ -606,6 +606,18 @@ function pickStringList(
 ): string[] {
   const fromEnv = envValue(envName(key));
   if (fromEnv !== undefined) {
+    if (fromEnv.startsWith("[")) {
+      try {
+        const parsed: unknown = JSON.parse(fromEnv);
+        if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
+          return parsed.map((entry) => entry.trim()).filter((entry) => entry.length > 0);
+        }
+      } catch {
+        // Fall through to report an invalid list value.
+      }
+      issues.push(`${envName(key)} must be a comma-separated string or JSON array of strings.`);
+      return defaultValue;
+    }
     return fromEnv
       .split(",")
       .map((entry) => entry.trim())

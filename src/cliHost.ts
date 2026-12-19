@@ -38,12 +38,14 @@ function extractChoices(property: Record<string, unknown>): Choice[] {
 
 export interface CliHostOptions {
   isTTY?: boolean;
+  debug?: boolean;
 }
 
 export class CliHost implements AgentHost {
   private lastOutputEndedWithNewline = true;
   private readonly toolTitles = new Map<string, string>();
   private readonly isTty: boolean;
+  private readonly debugEnabled: boolean;
   private rl: readline.Interface | undefined;
   private onQuestionAborted: (() => void) | undefined;
   private promptQueue: Promise<void> = Promise.resolve();
@@ -63,6 +65,7 @@ export class CliHost implements AgentHost {
     options: CliHostOptions = {},
   ) {
     this.isTty = options.isTTY ?? process.stdin.isTTY === true;
+    this.debugEnabled = options.debug ?? false;
   }
 
   setReadline(rl: readline.Interface | undefined, onQuestionAborted?: () => void): void {
@@ -324,6 +327,7 @@ export class CliHost implements AgentHost {
   }
 
   debug(message: string): void {
+    if (!this.debugEnabled) return;
     process.stderr.write(`[debug] ${message}\n`);
   }
 }

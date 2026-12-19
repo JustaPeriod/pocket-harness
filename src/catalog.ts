@@ -28,6 +28,7 @@ export interface CatalogModel {
 
 const MAX_ADVERTISED_MODELS = 256;
 const CATALOG_TIMEOUT_MS = 15_000;
+const CATALOG_FAILURE_RETRY_COOLDOWN_MS = 10_000;
 
 function supportsApi(record: Record<string, unknown>, apiStyle: ApiStyle): boolean {
   const endpoints = record.supported_endpoints;
@@ -202,6 +203,22 @@ export class ModelCatalog implements CatalogLookup {
   private models: CatalogModel[] | undefined;
   private pending: Promise<CatalogModel[]> | undefined;
   private live = false;
+  private lastFailureAt = 0;
+  private retryTimer: NodeJS.Timeout | undefined;
+  private disposed = false;
+  private updatedListener: ((models: CatalogModel[]) => void) | undefined;
+
+  setUpdatedListener(listener: (models: CatalogModel[]) => void): void {
+    this.updatedListener = listener;
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.retryTimer !== undefined) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+  }
 
   constructor(
     private readonly config: HarnessConfig,
@@ -337,25 +354,49 @@ export class ModelCatalog implements CatalogLookup {
     return this.normalizeModels(models);
   }
 
-  async ensureLoaded(): Promise<CatalogModel[]> {
-    if (this.models !== undefined) return this.models;
+  private startRefresh(): Promise<CatalogModel[]> {
     if (this.pending === undefined) {
+      if (this.retryTimer !== undefined) {
+        clearTimeout(this.retryTimer);
+        this.retryTimer = undefined;
+      }
       this.pending = this.fetchModels()
         .then((models) => {
+          const recovered = !this.live && this.models !== undefined;
           this.models = models;
           this.live = true;
+          this.lastFailureAt = 0;
           this.pending = undefined;
+          if (recovered && !this.disposed) this.updatedListener?.(models);
           return models;
         })
         .catch((error: unknown) => {
           this.pending = undefined;
+          this.lastFailureAt = Date.now();
           const message = error instanceof Error ? error.message : String(error);
           this.log?.(`Could not load the model catalog: ${message}. Using the configured model only.`);
           this.models = this.fallbackModels();
           this.live = false;
+          if (!this.disposed && this.updatedListener !== undefined) {
+            this.retryTimer = setTimeout(() => {
+              this.retryTimer = undefined;
+              if (!this.disposed && !this.live) void this.startRefresh();
+            }, CATALOG_FAILURE_RETRY_COOLDOWN_MS);
+            this.retryTimer.unref?.();
+          }
           return this.models;
         });
     }
     return this.pending;
+  }
+
+  async ensureLoaded(): Promise<CatalogModel[]> {
+    if (this.models !== undefined) {
+      if (!this.live && Date.now() - this.lastFailureAt >= CATALOG_FAILURE_RETRY_COOLDOWN_MS) {
+        void this.startRefresh();
+      }
+      return this.models;
+    }
+    return this.startRefresh();
   }
 }

@@ -101,6 +101,13 @@ export class HarnessError extends Error {
   override readonly name = "HarnessError";
 }
 
+class CancelledWithOutputError extends Error {
+  override readonly name = "CancelledWithOutputError";
+  constructor(readonly output: string) {
+    super("Cancelled");
+  }
+}
+
 class MediaCompactionError extends Error {
   override readonly name = "MediaCompactionError";
   constructor(error: unknown) {
@@ -1135,6 +1142,9 @@ export class HarnessCore {
             const output = await this.runToolCall(session, call, host, callSignal, pendingImages);
             return { output, images: pendingImages, cancelled: false };
           } catch (error) {
+            if (error instanceof CancelledWithOutputError) {
+              return { output: error.output, images: [], cancelled: true };
+            }
             if (callSignal.aborted || isAbortError(error)) {
               return {
                 output: "Error: Cancelled by the user before this tool completed.",
@@ -1919,7 +1929,13 @@ export class HarnessCore {
     signal: AbortSignal,
   ): Promise<void> {
     if (session.extensionsLoaded !== true) {
-      const sources = discoverExtensionSources(session.workspace.roots);
+      const warnExtension = (message: string): void => {
+        host.debug?.(message);
+        if (!this.config.debug) {
+          process.stderr.write(`[pocket-harness] Warning: ${message}\n`);
+        }
+      };
+      const sources = discoverExtensionSources(session.workspace.roots, warnExtension);
       if (sources.hookFiles.length === 0 && sources.pluginFiles.length === 0) {
         session.extensionsLoaded = true;
         session.hooks = [];
@@ -1992,8 +2008,8 @@ export class HarnessCore {
       }
 
       session.extensionsLoaded = true;
-      const hooks = loadHookDefinitionsFromFiles(sources.hookFiles);
-      const loaded = await loadPluginsFromFiles(sources.pluginFiles);
+      const hooks = loadHookDefinitionsFromFiles(sources.hookFiles, warnExtension);
+      const loaded = await loadPluginsFromFiles(sources.pluginFiles, warnExtension);
       hooks.push(...loaded.hooks);
       session.hooks = hooks;
       session.loadedPluginTools = loaded.tools;
@@ -2781,7 +2797,7 @@ export class HarnessCore {
     call: LlmToolCall,
     args: Record<string, unknown>,
     host: AgentHost,
-  ): Promise<string> {
+  ): Promise<{ output: string; status: "completed" | "failed"; rawOutput?: unknown }> {
     const rawTodos = Array.isArray(args.todos) ? args.todos : [];
     const todos: PlanItem[] = rawTodos.map((entry) => {
       const record = isPlainRecord(entry) ? entry : {};
@@ -2801,15 +2817,8 @@ export class HarnessCore {
     });
     await host.emit({ type: "plan_update", todos });
     const output = `Updated todo list with ${todos.length} item(s).`;
-    await host.emit({
-      type: "tool_call_update",
-      toolCallId: call.id,
-      status: "completed",
-      content: textUpdate(output),
-      rawOutput: { todos },
-    });
     this.persistSession(session, host);
-    return output;
+    return { output, status: "completed", rawOutput: { todos } };
   }
 
   private async runSubagentToolCall(
@@ -2818,7 +2827,7 @@ export class HarnessCore {
     args: Record<string, unknown>,
     host: AgentHost,
     signal: AbortSignal,
-  ): Promise<string> {
+  ): Promise<{ output: string; status: "completed" | "failed"; rawOutput?: unknown }> {
     const description = typeof args.description === "string" ? args.description.trim() : "";
     const promptText = typeof args.prompt === "string" ? args.prompt.trim() : "";
     await host.emit({
@@ -2884,14 +2893,11 @@ export class HarnessCore {
       const lastAssistant = [...child.transcript].reverse().find((entry) => entry.role === "assistant");
       const resultText = lastAssistant?.text.trim() || "(subagent returned no final text)";
       const output = `Subagent ${child.id} finished:\n\n${resultText}`;
-      await host.emit({
-        type: "tool_call_update",
-        toolCallId: call.id,
+      return {
+        output,
         status: "completed",
-        content: textUpdate(output),
         rawOutput: { session_id: child.id, stop_reason: stop, result: resultText },
-      });
-      return output;
+      };
     } catch (error) {
       if (exposedChild !== undefined && !childFinished) {
         await exposedChild.finish(signal.aborted || isAbortError(error) ? "cancelled" : "error");
@@ -2908,13 +2914,7 @@ export class HarnessCore {
       }
       const message = errorMessage(error);
       const output = `Error: Subagent failed: ${message}`;
-      await host.emit({
-        type: "tool_call_update",
-        toolCallId: call.id,
-        status: "failed",
-        content: textUpdate(output),
-      });
-      return output;
+      return { output, status: "failed" };
     } finally {
       if (activeChild !== undefined) {
         session.activeSubagents?.delete(activeChild);
@@ -2928,7 +2928,7 @@ export class HarnessCore {
     args: Record<string, unknown>,
     host: AgentHost,
     signal: AbortSignal,
-  ): Promise<string> {
+  ): Promise<{ output: string; status: "completed" | "failed"; rawOutput?: unknown }> {
     const input = parseAskUserArgs(args);
     const answerSchema =
       input.choices === undefined
@@ -2954,13 +2954,7 @@ export class HarnessCore {
     });
     if (host.elicit === undefined) {
       const message = "Interactive questions are not available in this client.";
-      await host.emit({
-        type: "tool_call_update",
-        toolCallId: call.id,
-        status: "failed",
-        content: textUpdate(`Error: ${message}`),
-      });
-      return `Error: ${message}`;
+      return { output: `Error: ${message}`, status: "failed" };
     }
     try {
       throwIfAborted(signal);
@@ -2976,34 +2970,28 @@ export class HarnessCore {
         } else {
           output = "The user accepted the question but did not provide an answer.";
         }
-        await host.emit({
-          type: "tool_call_update",
-          toolCallId: call.id,
+        return {
+          output,
           status: "completed",
-          content: textUpdate(output),
           rawOutput: {
             action: outcome.action,
             ...(outcome.content === undefined ? {} : { content: outcome.content }),
           },
-        });
-        return output;
+        };
       }
       const declined = outcome.action === "decline";
       const message = declined
         ? "The user declined to answer the question."
         : "The user cancelled the question.";
       const output = `Error: ${message}`;
-      await host.emit({
-        type: "tool_call_update",
-        toolCallId: call.id,
+      return {
+        output,
         status: "failed",
-        content: textUpdate(output),
         rawOutput: {
           action: outcome.action,
           ...(outcome.content === undefined ? {} : { content: outcome.content }),
         },
-      });
-      return output;
+      };
     } catch (error) {
       if (signal.aborted || isAbortError(error)) {
         await host.emit({
@@ -3015,13 +3003,7 @@ export class HarnessCore {
         throw abortError();
       }
       const message = errorMessage(error);
-      await host.emit({
-        type: "tool_call_update",
-        toolCallId: call.id,
-        status: "failed",
-        content: textUpdate(`Error: ${message}`),
-      });
-      return `Error: ${message}`;
+      return { output: `Error: ${message}`, status: "failed" };
     }
   }
 
@@ -3142,14 +3124,66 @@ export class HarnessCore {
       ...(locations === undefined ? {} : { locations }),
     });
 
-    if (descriptor.name === "ask_user") {
-      return await this.runAskUserToolCall(call, args, host, signal);
-    }
-    if (descriptor.name === "update_todos") {
-      return await this.runTodoToolCall(session, call, args, host);
-    }
-    if (descriptor.name === "subagent") {
-      return await this.runSubagentToolCall(session, call, args, host, signal);
+    if (
+      descriptor.name === "ask_user" ||
+      descriptor.name === "update_todos" ||
+      descriptor.name === "subagent"
+    ) {
+      const outcome =
+        descriptor.name === "ask_user"
+          ? await this.runAskUserToolCall(call, args, host, signal)
+          : descriptor.name === "update_todos"
+            ? await this.runTodoToolCall(session, call, args, host)
+            : await this.runSubagentToolCall(session, call, args, host, signal);
+      let afterHook: HookOutcome;
+      try {
+        afterHook = await this.runHooks(
+          session,
+          "afterTool",
+          { tool_name: descriptor.name, tool_input: args, tool_output: outcome.output },
+          signal,
+        );
+      } catch (error) {
+        if (signal.aborted || isAbortError(error)) {
+          const note = [beforeHook.output, "[afterTool hook cancelled]"]
+            .filter((entry) => entry.trim().length > 0)
+            .join("\n\n");
+          const preservedOutput = `${outcome.output}\n\n${note}`;
+          await host.emit({
+            type: "tool_call_update",
+            toolCallId: call.id,
+            status: outcome.status,
+            content: textUpdate(preservedOutput),
+            ...(outcome.rawOutput === undefined ? {} : { rawOutput: outcome.rawOutput }),
+          });
+          throw new CancelledWithOutputError(preservedOutput);
+        }
+        const message = errorMessage(error);
+        const note = [beforeHook.output, `[afterTool hook failed: ${message}]`]
+          .filter((entry) => entry.trim().length > 0)
+          .join("\n\n");
+        const preservedOutput = `${outcome.output}\n\n${note}`;
+        await host.emit({
+          type: "tool_call_update",
+          toolCallId: call.id,
+          status: outcome.status,
+          content: textUpdate(preservedOutput),
+          ...(outcome.rawOutput === undefined ? {} : { rawOutput: outcome.rawOutput }),
+        });
+        return preservedOutput;
+      }
+      const extras = [beforeHook.output, afterHook.output || afterHook.reason || ""]
+        .filter((entry) => entry.trim().length > 0)
+        .join("\n\n");
+      const finalOutput = extras.length > 0 ? `${outcome.output}\n\n${extras}` : outcome.output;
+      await host.emit({
+        type: "tool_call_update",
+        toolCallId: call.id,
+        status: outcome.status,
+        content: textUpdate(finalOutput),
+        ...(outcome.rawOutput === undefined ? {} : { rawOutput: outcome.rawOutput }),
+      });
+      return finalOutput;
     }
 
     const permissionRequest: PermissionRequest = {
@@ -3221,7 +3255,10 @@ export class HarnessCore {
         result = {
           ...result,
           output: `${result.output}\n\n${extras}`,
-          acpContent: undefined,
+          acpContent:
+            result.acpContent === undefined
+              ? undefined
+              : [...result.acpContent, { type: "content", content: { type: "text", text: extras } }],
         };
       }
       const status = result.isError ? "failed" : "completed";

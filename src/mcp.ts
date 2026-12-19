@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 import { abortError } from "./abort.js";
+import { isValidAttachmentData } from "./sessionStore.js";
 import { TOOL_DEFINITIONS, truncateMiddle } from "./tools.js";
 import type {
   ElicitationRequest,
@@ -24,6 +25,19 @@ const MAX_MCP_PAGES = 20;
 const MAX_MODEL_TOOL_TEXT = 48_000;
 const MAX_ACP_TEXT = 24_000;
 const MAX_SSE_BUFFER_CHARS = 4_000_000;
+const MAX_MCP_IMAGE_BYTES = 20 * 1024 * 1024;
+
+function checkMcpImage(data: string, mimeType: string): string | undefined {
+  if (!isValidAttachmentData(data)) {
+    return `[image omitted: invalid base64 data (${mimeType})]`;
+  }
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  const bytes = Math.max(0, Math.floor((data.length * 3) / 4) - padding);
+  if (bytes > MAX_MCP_IMAGE_BYTES) {
+    return `[image omitted: ${mimeType} exceeds the ${MAX_MCP_IMAGE_BYTES} byte limit (${bytes} bytes)]`;
+  }
+  return undefined;
+}
 
 export interface McpRoot {
   uri: string;
@@ -205,10 +219,26 @@ function resolveWindowsExecutable(command: string): string {
   return command;
 }
 
+const CMD_META_CHARS = /([()[\]%!^"`<>&|;, =*?\t])/gu;
+
+function assertSafeCmdText(value: string, label: string): void {
+  if (/[\r\n\0]/u.test(value)) {
+    throw new Error(`MCP server ${label} cannot contain line breaks or NUL bytes.`);
+  }
+}
+
+function escapeCmdCommand(command: string): string {
+  assertSafeCmdText(command, "command");
+  return command.replace(CMD_META_CHARS, "^$1");
+}
+
 function quoteCmdArgument(argument: string): string {
-  if (argument.length === 0) return '""';
-  if (!/[\s"&|<>^%!()]/u.test(argument)) return argument;
-  return `"${argument.replace(/"/gu, '""')}"`;
+  assertSafeCmdText(argument, "argument");
+  let escaped = argument.replace(/(\\*)"/gu, "$1$1\\\"").replace(/(\\+)$/u, "$1$1");
+  escaped = `"${escaped}"`;
+  // Escape once for the outer cmd.exe /c call and once for the batch file's %* re-parse.
+  escaped = escaped.replace(CMD_META_CHARS, "^$1").replace(CMD_META_CHARS, "^$1");
+  return escaped;
 }
 
 function terminateProcessTree(pid: number | undefined): void {
@@ -249,8 +279,11 @@ function spawnMcpProcess(
   if (process.platform === "win32") {
     const executable = resolveWindowsExecutable(spec.command);
     if (/\.(cmd|bat)$/iu.test(executable)) {
-      const commandLine = [executable, ...spec.args].map(quoteCmdArgument).join(" ");
-      return spawn(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", commandLine], options);
+      const commandLine = `"${[escapeCmdCommand(executable), ...spec.args.map(quoteCmdArgument)].join(" ")}"`;
+      return spawn(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", commandLine], {
+        ...options,
+        windowsVerbatimArguments: true,
+      });
     }
     return spawn(executable, spec.args, options);
   }
@@ -1438,12 +1471,18 @@ function convertMcpCallResult(rawResult: unknown, toolName: string): McpCallOutc
       });
     } else if (block.type === "image" && typeof block.data === "string") {
       const mimeType = typeof block.mimeType === "string" ? block.mimeType : "image/png";
-      textParts.push(`[image returned: ${mimeType}]`);
-      images.push({ mimeType, data: block.data });
-      acpContent.push({
-        type: "content",
-        content: { type: "image", data: block.data, mimeType },
-      });
+      const omitted = checkMcpImage(block.data, mimeType);
+      if (omitted !== undefined) {
+        textParts.push(omitted);
+        acpContent.push({ type: "content", content: { type: "text", text: omitted } });
+      } else {
+        textParts.push(`[image returned: ${mimeType}]`);
+        images.push({ mimeType, data: block.data });
+        acpContent.push({
+          type: "content",
+          content: { type: "image", data: block.data, mimeType },
+        });
+      }
     } else if (block.type === "audio") {
       const mimeType = typeof block.mimeType === "string" ? block.mimeType : "audio";
       textParts.push(`[audio returned: ${mimeType}]`);
@@ -1522,11 +1561,17 @@ function convertResourceReadResult(rawResult: unknown, uri: string): McpCallOutc
   const textParts: string[] = [];
   const acpContent: ToolContent[] = [];
   const images: WireImage[] = [];
+  const sanitizedContents: unknown[] = [];
+  let sanitized = false;
   for (const block of contents) {
-    if (!isRecord(block)) continue;
+    if (!isRecord(block)) {
+      sanitizedContents.push(block);
+      continue;
+    }
     const blockUri = typeof block.uri === "string" ? block.uri : uri;
     const mimeType = typeof block.mimeType === "string" ? block.mimeType : undefined;
     if (typeof block.text === "string") {
+      sanitizedContents.push(block);
       const text = `[Resource: ${blockUri}${mimeType === undefined ? "" : ` (${mimeType})`}]\n${block.text}`;
       textParts.push(text);
       acpContent.push({
@@ -1534,18 +1579,30 @@ function convertResourceReadResult(rawResult: unknown, uri: string): McpCallOutc
         content: { type: "text", text: truncateMiddle(text, MAX_ACP_TEXT) },
       });
     } else if (typeof block.blob === "string") {
-      if (mimeType !== undefined && mimeType.startsWith("image/")) {
-        images.push({ mimeType, data: block.blob });
-        const note = `[Image resource: ${blockUri} (${mimeType})]`;
-        textParts.push(note);
-        acpContent.push({
-          type: "content",
-          content: { type: "image", mimeType, data: block.blob },
-        });
+      if (mimeType !== undefined && mimeType.toLowerCase().startsWith("image/")) {
+        const omitted = checkMcpImage(block.blob, mimeType);
+        if (omitted !== undefined) {
+          sanitized = true;
+          sanitizedContents.push({ uri: blockUri, mimeType, text: omitted });
+          textParts.push(omitted);
+          acpContent.push({ type: "content", content: { type: "text", text: omitted } });
+        } else {
+          sanitizedContents.push(block);
+          images.push({ mimeType, data: block.blob });
+          const note = `[Image resource: ${blockUri} (${mimeType})]`;
+          textParts.push(note);
+          acpContent.push({
+            type: "content",
+            content: { type: "image", mimeType, data: block.blob },
+          });
+        }
       } else {
+        sanitizedContents.push(block);
         const label = mimeType ?? "binary";
         textParts.push(`[Binary resource: ${blockUri} (${label}, ${block.blob.length} base64 chars)]`);
       }
+    } else {
+      sanitizedContents.push(block);
     }
   }
   if (textParts.length === 0) textParts.push(`Resource ${uri} returned no content.`);
@@ -1553,7 +1610,7 @@ function convertResourceReadResult(rawResult: unknown, uri: string): McpCallOutc
   return {
     text: truncateMiddle(text, MAX_MODEL_TOOL_TEXT),
     isError: false,
-    rawOutput: result,
+    rawOutput: sanitized ? { ...result, contents: sanitizedContents } : result,
     acpContent:
       acpContent.length > 0
         ? acpContent
@@ -1572,32 +1629,78 @@ function convertPromptResult(rawResult: unknown, name: string): McpCallOutcome {
   const messages = Array.isArray(result.messages) ? result.messages : [];
   const parts: string[] = [`Prompt ${name}:`];
   const images: WireImage[] = [];
+  const sanitizedMessages: unknown[] = [];
+  let sanitized = false;
   for (const message of messages) {
-    if (!isRecord(message)) continue;
+    if (!isRecord(message)) {
+      sanitizedMessages.push(message);
+      continue;
+    }
     const role = typeof message.role === "string" ? message.role : "user";
     const content = message.content;
     if (typeof content === "string") {
+      sanitizedMessages.push(message);
       parts.push(`${role}:\n${content}`);
       continue;
     }
-    if (!isRecord(content)) continue;
+    if (!isRecord(content)) {
+      sanitizedMessages.push(message);
+      continue;
+    }
     if (content.type === "text" && typeof content.text === "string") {
+      sanitizedMessages.push(message);
       parts.push(`${role}:\n${content.text}`);
     } else if (content.type === "image" && typeof content.data === "string") {
       const mimeType = typeof content.mimeType === "string" ? content.mimeType : "image/png";
-      images.push({ mimeType, data: content.data });
-      parts.push(`${role}:\n[image: ${mimeType}]`);
+      const omitted = checkMcpImage(content.data, mimeType);
+      if (omitted !== undefined) {
+        sanitized = true;
+        sanitizedMessages.push({ ...message, content: { type: "text", text: omitted } });
+        parts.push(`${role}:\n${omitted}`);
+      } else {
+        sanitizedMessages.push(message);
+        images.push({ mimeType, data: content.data });
+        parts.push(`${role}:\n[image: ${mimeType}]`);
+      }
     } else if (content.type === "resource" && isRecord(content.resource)) {
       const resource = content.resource;
       const uri = typeof resource.uri === "string" ? resource.uri : "resource";
-      if (typeof resource.text === "string") parts.push(`${role}:\n[Resource: ${uri}]\n${resource.text}`);
+      if (typeof resource.text === "string") {
+        sanitizedMessages.push(message);
+        parts.push(`${role}:\n[Resource: ${uri}]\n${resource.text}`);
+      } else if (
+        typeof resource.blob === "string" &&
+        typeof resource.mimeType === "string" &&
+        resource.mimeType.toLowerCase().startsWith("image/")
+      ) {
+        const omitted = checkMcpImage(resource.blob, resource.mimeType);
+        if (omitted !== undefined) {
+          sanitized = true;
+          sanitizedMessages.push({
+            ...message,
+            content: {
+              type: "resource",
+              resource: { uri, mimeType: resource.mimeType, text: omitted },
+            },
+          });
+          parts.push(`${role}:\n${omitted}`);
+        } else {
+          sanitizedMessages.push(message);
+          images.push({ mimeType: resource.mimeType, data: resource.blob });
+          parts.push(`${role}:\n[image: ${resource.mimeType}]`);
+        }
+      } else {
+        sanitizedMessages.push(message);
+      }
+    } else {
+      sanitizedMessages.push(message);
     }
   }
   const text = parts.join("\n\n");
   return {
     text: truncateMiddle(text, MAX_MODEL_TOOL_TEXT),
     isError: false,
-    rawOutput: result,
+    rawOutput: sanitized ? { ...result, messages: sanitizedMessages } : result,
     acpContent: [
       {
         type: "content",

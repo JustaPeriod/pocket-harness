@@ -121,6 +121,18 @@ test("CLI host cancels an interactive question on abort and declines without a t
       ),
       { action: "decline" },
     );
+
+    const written = [];
+    process.stderr.write = (chunk) => {
+      written.push(String(chunk));
+      return true;
+    };
+    const quiet = new CliHost("fake-model", false, { isTTY: false });
+    quiet.debug("hidden");
+    assert.equal(written.length, 0);
+    const verbose = new CliHost("fake-model", false, { isTTY: false, debug: true });
+    verbose.debug("shown");
+    assert.deepEqual(written, ["[debug] shown\n"]);
   } finally {
     process.stderr.write = originalWrite;
   }

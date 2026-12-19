@@ -287,3 +287,28 @@ test("archived image payloads are bounded per image and per session", () => {
   assert.equal(trimArchivedMessages(defaults, 2), true);
   assert.deepEqual(defaults, [2, 3]);
 });
+
+test("estimateMessageTokens scales audio and file attachments by decoded size", () => {
+  const imageMsg = {
+    role: "user",
+    content: [{ type: "image", mimeType: "image/png", data: "A".repeat(400_000) }],
+  };
+  const largeAudio = {
+    role: "user",
+    content: [{ type: "audio", mimeType: "audio/wav", data: "A".repeat(4_000_000) }],
+  };
+  const largePdf = {
+    role: "user",
+    content: [{ type: "file", mimeType: "application/pdf", data: "A".repeat(400_000), uri: "file:///a.pdf", filename: "a.pdf" }],
+  };
+  const largeTextFile = {
+    role: "user",
+    content: [{ type: "file", mimeType: "text/csv", data: "A".repeat(400_000), uri: "file:///a.csv", filename: "a.csv" }],
+  };
+  assert.ok(estimateMessageTokens(imageMsg) < 2_000);
+  assert.ok(estimateMessageTokens(largeAudio) > 5_000);
+  assert.ok(estimateMessageTokens(largePdf) > 15_000);
+  assert.ok(estimateMessageTokens(largeTextFile) > estimateMessageTokens(largePdf));
+  assert.ok(estimateMessageTokens(largePdf, 2) > estimateMessageTokens(largePdf, 1));
+  assert.ok(estimateMessageTokens(largeAudio, 2) > estimateMessageTokens(largeAudio, 1));
+});

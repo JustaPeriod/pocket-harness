@@ -56,6 +56,23 @@ function asLocations(locations: ToolLocation[]): acp.ToolCallLocation[] {
   return locations as unknown as acp.ToolCallLocation[];
 }
 
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+
+function base64DecodedBytes(data: string): number {
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((data.length * 3) / 4) - padding);
+}
+
+function validateImageAttachment(data: string, mimeType: string): void {
+  validateAttachmentData(data, mimeType);
+  if (base64DecodedBytes(data) > MAX_IMAGE_BYTES) {
+    throw acp.RequestError.invalidParams(
+      { mimeType },
+      `Image attachment exceeds the ${MAX_IMAGE_BYTES} byte limit.`,
+    );
+  }
+}
+
 function promptToContent(blocks: acp.ContentBlock[], apiStyle: HarnessConfig["apiStyle"]): PromptContent {
   const parts: WireContentPart[] = [];
   const addText = (text: string): void => { parts.push({ type: "text", text }); };
@@ -81,6 +98,7 @@ function promptToContent(blocks: acp.ContentBlock[], apiStyle: HarnessConfig["ap
             "Image content must include base64 data and a mimeType.",
           );
         }
+        validateImageAttachment(block.data, block.mimeType);
         parts.push({ type: "image", data: block.data, mimeType: block.mimeType });
         break;
       }
@@ -102,6 +120,7 @@ function promptToContent(blocks: acp.ContentBlock[], apiStyle: HarnessConfig["ap
           const mime = resource.mimeType ?? (resource.uri.toLowerCase().split(/[?#]/u)[0]?.endsWith(".pdf") ? "application/pdf" : "application/octet-stream");
           const normalizedMime = normalizeMimeType(mime);
           if (normalizedMime.startsWith("image/")) {
+            validateImageAttachment(resource.blob, mime);
             parts.push({ type: "image", mimeType: mime, data: resource.blob });
           } else if (normalizedMime.startsWith("audio/")) {
             addAudio(resource.blob, mime, resource.uri);
@@ -800,6 +819,23 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   const mcpManager = new McpManager((message) => debugLog(config, message));
   void catalog.ensureLoaded();
   const sessions = new Map<string, AgentSession>();
+  let activeClient: acp.AgentContext | undefined;
+  catalog.setUpdatedListener((models) => {
+    const client = activeClient;
+    if (client === undefined) return;
+    for (const session of sessions.values()) {
+      applyModelMetadata(session, config, models);
+      void client.notify("session/update", {
+        sessionId: session.id,
+        update: {
+          sessionUpdate: "config_option_update",
+          configOptions: configOptionsForSession(models, session),
+        },
+      } as never).catch((error: unknown) => {
+        debugLog(config, `Could not publish refreshed catalog options: ${errorMessage(error)}`);
+      });
+    }
+  });
   const cursorDeliveries = new Map<string, AcpCursorDelivery>();
   const mcpActiveSessions = new Set<string>();
   // Keep the session as well as its controller until the prompt has actually
@@ -1215,6 +1251,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     })
     .onRequest("session/new", async (context) => {
       const { cwd, additionalDirectories, systemPrompt } = context.params;
+      activeClient = context.client;
       debugLog(config, `session/new cwd=${cwd}`);
       const clientPrompt = parseClientSystemPrompt(systemPrompt);
       const additional = optionalStringArray(additionalDirectories, "additionalDirectories");
@@ -1250,6 +1287,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     })
     .onRequest("session/load", async (context) => withSessionTransition(context.params.sessionId, async () => {
       const { sessionId, cwd, additionalDirectories, systemPrompt } = context.params;
+      activeClient = context.client;
       debugLog(config, `session/load ${sessionId}`);
       const clientPrompt = parseClientSystemPrompt(systemPrompt);
       const additional = optionalStringArray(additionalDirectories, "additionalDirectories");
@@ -1347,6 +1385,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     }))
     .onRequest("session/resume", async (context) => withSessionTransition(context.params.sessionId, async () => {
       const { sessionId, cwd, additionalDirectories, systemPrompt } = context.params;
+      activeClient = context.client;
       debugLog(config, `session/resume ${sessionId}`);
       const clientPrompt = parseClientSystemPrompt(systemPrompt);
       const additional = optionalStringArray(additionalDirectories, "additionalDirectories");
@@ -1731,6 +1770,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   return {
     app,
     close: () => {
+      catalog.dispose();
       for (const controller of suggestionJobs.values()) controller.abort();
       suggestionJobs.clear();
       visibleSuggestions.clear();

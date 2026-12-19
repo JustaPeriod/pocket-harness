@@ -92,7 +92,7 @@ export function isPreviousResponseIdError(error: unknown): boolean {
   ) {
     return true;
   }
-  if (/provider rejected this request/iu.test(error.message)) {
+  if (isGenericProviderRejectionError(error, code)) {
     return true;
   }
   if (
@@ -102,6 +102,42 @@ export function isPreviousResponseIdError(error: unknown): boolean {
     return true;
   }
   return false;
+}
+
+function isGenericProviderRejectionError(error: LlmError, code: string): boolean {
+  if (
+    !/\bthe provider rejected this request(?:\s*\(type:\s*invalid_request_error\))?\.?(?:["}]|\s*$)/iu.test(
+      error.message,
+    )
+  ) {
+    return false;
+  }
+  if (code !== "" && code !== "invalid_request_error") return false;
+  if (
+    isContextOverflowError(error) ||
+    isOutputLimitError(error) ||
+    isModelUnavailableError(error)
+  ) {
+    return false;
+  }
+  const jsonStart = error.message.indexOf("{");
+  if (jsonStart >= 0) {
+    try {
+      const parsed: unknown = JSON.parse(error.message.slice(jsonStart));
+      if (isRecord(parsed)) {
+        const errorRecord = isRecord(parsed.error) ? parsed.error : parsed;
+        if (
+          (errorRecord.param !== undefined && errorRecord.param !== null) ||
+          (errorRecord.details !== undefined && errorRecord.details !== null)
+        ) {
+          return false;
+        }
+      }
+    } catch {
+      // Ignore non-JSON trailing text.
+    }
+  }
+  return true;
 }
 
 export function isModelUnavailableError(error: unknown): boolean {
@@ -188,6 +224,42 @@ interface StreamAccumulator {
   model?: string;
   responseId?: string;
   outputItems?: unknown[];
+  totalAccumulatedChars?: number;
+}
+
+function recordAccumulatedChars(accumulator: StreamAccumulator, deltaChars: number): void {
+  const next = (accumulator.totalAccumulatedChars ?? 0) + deltaChars;
+  if (next > MAX_NON_STREAM_BODY_CHARS) {
+    throw new LlmError(`Model stream exceeded the ${MAX_NON_STREAM_BODY_CHARS} character accumulation limit.`);
+  }
+  accumulator.totalAccumulatedChars = next;
+}
+
+function getOrCreateCallEntry(accumulator: StreamAccumulator, index: number): PartialToolCall {
+  let entry = accumulator.calls.get(index);
+  if (entry === undefined) {
+    if (accumulator.calls.size >= MAX_TOOL_CALL_ENTRIES) {
+      throw new LlmError(`Model stream exceeded the maximum of ${MAX_TOOL_CALL_ENTRIES} tool calls.`);
+    }
+    recordAccumulatedChars(accumulator, 64);
+    entry = { id: "", name: "", arguments: "" };
+    accumulator.calls.set(index, entry);
+  }
+  return entry;
+}
+
+function registerCallItemId(
+  accumulator: StreamAccumulator,
+  callsByItemId: Map<string, number>,
+  id: unknown,
+  outputIndex: number,
+): void {
+  if (typeof id !== "string" || id.length === 0 || callsByItemId.has(id)) return;
+  if (callsByItemId.size >= MAX_TOOL_CALL_ENTRIES * 2) {
+    throw new LlmError(`Model stream exceeded the maximum of ${MAX_TOOL_CALL_ENTRIES * 2} tool call IDs.`);
+  }
+  recordAccumulatedChars(accumulator, id.length + 64);
+  callsByItemId.set(id, outputIndex);
 }
 
 function errorMessage(error: unknown): string {
@@ -332,21 +404,22 @@ async function applyToolCallDeltas(
       typeof record.index === "number" && Number.isInteger(record.index)
         ? record.index
         : position;
-    let entry = accumulator.calls.get(index);
-    if (entry === undefined) {
-      entry = { id: "", name: "", arguments: "" };
-      accumulator.calls.set(index, entry);
-    }
+    const entry = getOrCreateCallEntry(accumulator, index);
     if (typeof record.id === "string" && record.id.length > 0) {
+      if (record.id.length > entry.id.length) {
+        recordAccumulatedChars(accumulator, record.id.length - entry.id.length);
+      }
       entry.id = record.id;
     }
     const fn = record.function;
     if (fn !== null && typeof fn === "object") {
       const fnRecord = fn as Record<string, unknown>;
       if (typeof fnRecord.name === "string") {
+        recordAccumulatedChars(accumulator, fnRecord.name.length);
         entry.name += fnRecord.name;
       }
       if (typeof fnRecord.arguments === "string") {
+        recordAccumulatedChars(accumulator, fnRecord.arguments.length);
         entry.arguments += fnRecord.arguments;
       }
     }
@@ -397,10 +470,12 @@ async function processChatStreamPayload(
           ? deltaRecord.reasoning
           : "";
     if (reasoning.length > 0) {
+      recordAccumulatedChars(accumulator, reasoning.length);
       await onDelta({ type: "thought", text: reasoning });
     }
     const text = normalizeTextContent(deltaRecord.content);
     if (text.length > 0) {
+      recordAccumulatedChars(accumulator, text.length);
       accumulator.content += text;
       await onDelta({ type: "text", text });
     }
@@ -417,10 +492,12 @@ async function processChatStreamPayload(
           ? messageRecord.reasoning
           : "";
     if (reasoning.length > 0) {
+      recordAccumulatedChars(accumulator, reasoning.length);
       await onDelta({ type: "thought", text: reasoning });
     }
     const text = normalizeTextContent(messageRecord.content);
     if (text.length > 0) {
+      recordAccumulatedChars(accumulator, text.length);
       accumulator.content += text;
       await onDelta({ type: "text", text });
     }
@@ -625,8 +702,9 @@ async function openModelResponse(
   path: string,
   body: Record<string, unknown>,
   signal: AbortSignal,
-  timeoutSignal: AbortSignal,
+  idle: IdleTimeout,
 ): Promise<Response> {
+  const timeoutSignal = idle.signal;
   const requestSignal = AbortSignal.any([signal, timeoutSignal]);
   const url = providerUrl(config, path);
   let response: Response;
@@ -647,11 +725,20 @@ async function openModelResponse(
     if (isAbortError(error)) throw abortError();
     throw new LlmError(`Model request failed: ${errorMessage(error)}`, { retryable: true });
   }
+  idle.touch();
 
   if (!response.ok) {
     let text: string;
     try {
-      text = (await response.text()).slice(0, 4000);
+      text = await readResponseTextWithIdleTimeout(
+        response,
+        signal,
+        timeoutSignal,
+        config,
+        idle,
+        4000,
+        true,
+      );
     } catch (error) {
       if (signal.aborted) throw abortError();
       if (timeoutSignal.aborted) {
@@ -691,18 +778,110 @@ async function openModelResponse(
   return response;
 }
 
+const MAX_RETRY_AFTER_MS = 60_000;
+const MAX_SSE_BUFFER_CHARS = 4 * 1024 * 1024;
+const MAX_NON_STREAM_BODY_CHARS = 16 * 1024 * 1024;
+const MAX_TOOL_CALL_ENTRIES = 1_024;
+
+interface IdleTimeout {
+  signal: AbortSignal;
+  touch(): void;
+  pause(): void;
+  dispose(): void;
+}
+
+function createIdleTimeout(timeoutMs: number): IdleTimeout {
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  let disposed = false;
+  const clear = (): void => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+  const reset = (): void => {
+    if (disposed || controller.signal.aborted) return;
+    clear();
+    timer = setTimeout(() => {
+      controller.abort();
+    }, timeoutMs);
+    timer.unref?.();
+  };
+  reset();
+  return {
+    signal: controller.signal,
+    touch: reset,
+    pause: clear,
+    dispose: () => {
+      disposed = true;
+      clear();
+    },
+  };
+}
+
+async function readResponseTextWithIdleTimeout(
+  response: Response,
+  signal: AbortSignal,
+  timeoutSignal: AbortSignal,
+  config: HarnessConfig,
+  idle: IdleTimeout,
+  maxChars?: number,
+  truncateAtLimit = false,
+): Promise<string> {
+  if (response.body === null) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      idle.touch();
+      text += decoder.decode(value, { stream: true });
+      if (maxChars !== undefined && (truncateAtLimit ? text.length >= maxChars : text.length > maxChars)) {
+        if (truncateAtLimit) {
+          text = text.slice(0, maxChars);
+          try { await reader.cancel(); } catch { /* Already closed. */ }
+          return text;
+        }
+        try { await reader.cancel(); } catch { /* Already closed. */ }
+        throw new LlmError(`Model response exceeded the ${maxChars} character limit.`);
+      }
+    }
+    text += decoder.decode();
+    if (maxChars !== undefined && text.length > maxChars) {
+      if (truncateAtLimit) return text.slice(0, maxChars);
+      throw new LlmError(`Model response exceeded the ${maxChars} character limit.`);
+    }
+    return text;
+  } catch (error) {
+    if (signal.aborted) throw abortError();
+    if (timeoutSignal.aborted) {
+      throw new LlmError(`Model request timed out after ${config.requestTimeoutMs} ms.`, {
+        retryable: true,
+      });
+    }
+    if (error instanceof LlmError) throw error;
+    if (isAbortError(error)) throw abortError();
+    throw new LlmError(`Model request failed: ${errorMessage(error)}`, { retryable: true });
+  }
+}
+
 async function readSse(
   response: Response,
   signal: AbortSignal,
   timeoutSignal: AbortSignal,
   config: HarnessConfig,
   onData: (data: string) => Promise<boolean | void>,
+  idle?: IdleTimeout,
 ): Promise<boolean> {
   if (response.body === null) throw new LlmError("Model response had an empty body.");
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   let eventData: string[] = [];
+  let eventDataChars = 0;
   let done = false;
   let doneMarker = false;
 
@@ -710,13 +889,20 @@ async function readSse(
     if (eventData.length === 0) return;
     const data = eventData.join("\n");
     eventData = [];
+    eventDataChars = 0;
     if (data.trim().length === 0) return;
     if (data.trim() === "[DONE]") {
       done = true;
       doneMarker = true;
       return;
     }
-    const stop = await onData(data);
+    idle?.pause();
+    let stop: boolean | void;
+    try {
+      stop = await onData(data);
+    } finally {
+      idle?.touch();
+    }
     if (stop === true) done = true;
   };
 
@@ -728,17 +914,30 @@ async function readSse(
     }
     if (line.startsWith(":")) return;
     if (line.startsWith("data:")) {
-      eventData.push(line.slice(5).trimStart());
+      const piece = line.slice(5).trimStart();
+      eventDataChars += piece.length + 1;
+      if (eventDataChars > MAX_SSE_BUFFER_CHARS) {
+        throw new LlmError("Model stream exceeded the maximum event buffer size.");
+      }
+      eventData.push(piece);
       return;
     }
     // Named events and other SSE fields are carried in the JSON payload itself.
   };
 
+  let streamEnded = false;
   try {
     while (!done) {
-      const { value, done: streamDone } = await reader.read();
-      if (streamDone) break;
+      const { value, done: readDone } = await reader.read();
+      if (readDone) {
+        streamEnded = true;
+        break;
+      }
+      idle?.touch();
       buffer += decoder.decode(value, { stream: true });
+      if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+        throw new LlmError("Model stream exceeded the maximum line buffer size.");
+      }
       while (!done) {
         const newlineAt = buffer.indexOf("\n");
         if (newlineAt < 0) break;
@@ -752,13 +951,6 @@ async function readSse(
       for (const line of buffer.split(/\r?\n/u)) await handleLine(line);
     }
     if (!done) await flush();
-    if (done) {
-      try {
-        await reader.cancel();
-      } catch {
-        // The stream may already be closed.
-      }
-    }
     return doneMarker;
   } catch (error) {
     if (signal.aborted) throw abortError();
@@ -770,6 +962,14 @@ async function readSse(
     if (error instanceof LlmError) throw error;
     if (isAbortError(error)) throw abortError();
     throw new LlmError(`Model request failed: ${errorMessage(error)}`, { retryable: true });
+  } finally {
+    if (!streamEnded) {
+      try {
+        await reader.cancel();
+      } catch {
+        // The stream may already be closed.
+      }
+    }
   }
 }
 
@@ -932,47 +1132,67 @@ async function runChatOnce(
   signal: AbortSignal,
   onDelta: (delta: LlmDelta) => void | Promise<void>,
 ): Promise<LlmResult> {
-  const timeoutSignal = AbortSignal.timeout(config.requestTimeoutMs);
-  const response = await openModelResponse(
-    config,
-    "/chat/completions",
-    buildChatBody(config, messages, tools),
-    signal,
-    timeoutSignal,
-  );
-  const accumulator: StreamAccumulator = { content: "", calls: new Map(), finishReason: null };
-  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-  if (!contentType.includes("text/event-stream")) {
-    try {
-      const text = await response.text();
-      const payload = parseJsonPayload(text);
-      await processChatStreamPayload(payload, accumulator, onDelta);
-      return finalizeResult(accumulator);
-    } catch (error) {
-      if (signal.aborted) throw abortError();
-      if (timeoutSignal.aborted) {
-        throw new LlmError(`Model request timed out after ${config.requestTimeoutMs} ms.`, {
-          retryable: true,
-        });
+  const idle = createIdleTimeout(config.requestTimeoutMs);
+  const timeoutSignal = idle.signal;
+  try {
+    const response = await openModelResponse(
+      config,
+      "/chat/completions",
+      buildChatBody(config, messages, tools),
+      signal,
+      idle,
+    );
+    idle.touch();
+    const accumulator: StreamAccumulator = { content: "", calls: new Map(), finishReason: null };
+    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+    if (!contentType.includes("text/event-stream")) {
+      try {
+        const text = await readResponseTextWithIdleTimeout(
+          response,
+          signal,
+          timeoutSignal,
+          config,
+          idle,
+          MAX_NON_STREAM_BODY_CHARS,
+        );
+        const payload = parseJsonPayload(text);
+        await processChatStreamPayload(payload, accumulator, onDelta);
+        return finalizeResult(accumulator);
+      } catch (error) {
+        if (signal.aborted) throw abortError();
+        if (timeoutSignal.aborted) {
+          throw new LlmError(`Model request timed out after ${config.requestTimeoutMs} ms.`, {
+            retryable: true,
+          });
+        }
+        throw error;
       }
-      throw error;
     }
-  }
-  const doneMarker = await readSse(response, signal, timeoutSignal, config, async (data) => {
-    let payload: unknown;
-    try {
-      payload = JSON.parse(data);
-    } catch (error) {
-      throw new LlmError(`Model stream sent invalid JSON: ${errorMessage(error)}`);
+    const doneMarker = await readSse(
+      response,
+      signal,
+      timeoutSignal,
+      config,
+      async (data) => {
+        let payload: unknown;
+        try {
+          payload = JSON.parse(data);
+        } catch (error) {
+          throw new LlmError(`Model stream sent invalid JSON: ${errorMessage(error)}`);
+        }
+        await processChatStreamPayload(payload, accumulator, onDelta);
+      },
+      idle,
+    );
+    if (accumulator.finishReason === null && !doneMarker) {
+      throw new LlmError("Model stream ended before a completion marker was received.", {
+        retryable: true,
+      });
     }
-    await processChatStreamPayload(payload, accumulator, onDelta);
-  });
-  if (accumulator.finishReason === null && !doneMarker) {
-    throw new LlmError("Model stream ended before a completion marker was received.", {
-      retryable: true,
-    });
+    return finalizeResult(accumulator);
+  } finally {
+    idle.dispose();
   }
-  return finalizeResult(accumulator);
 }
 
 function responsesInputContent(content: WireMessage["content"]): unknown {
@@ -1174,6 +1394,9 @@ function applyCompletedResponsesOutput(
     }
     const finalText = messages.join("");
     if (finalText.length > 0) accumulator.content = finalText;
+    if (calls.length > MAX_TOOL_CALL_ENTRIES) {
+      throw new LlmError(`Model response exceeded the maximum of ${MAX_TOOL_CALL_ENTRIES} tool calls.`);
+    }
     if (calls.length > 0) {
       accumulator.calls = new Map(
         calls.map((call, index) => [index, { ...call }] as const),
@@ -1202,49 +1425,55 @@ async function processResponsesStreamEvent(
   callsByItemId: Map<string, number>,
   nextCallIndex: { value: number },
   onDelta: (delta: LlmDelta) => void | Promise<void>,
-): Promise<void> {
-  if (!isRecord(payload)) return;
+): Promise<boolean> {
+  if (!isRecord(payload)) return false;
   const type = typeof payload.type === "string" ? payload.type : "";
   if (type === "response.output_text.delta") {
     if (typeof payload.delta === "string" && payload.delta.length > 0) {
+      recordAccumulatedChars(accumulator, payload.delta.length);
       accumulator.content += payload.delta;
       await onDelta({ type: "text", text: payload.delta });
     }
-    return;
+    return false;
   }
   if (type === "response.refusal.delta" || type === "response.refusal.done") {
     accumulator.finishReason = "content_filter";
-    return;
+    return false;
   }
   if (
     type === "response.reasoning_summary_text.delta" ||
     type === "response.reasoning_text.delta"
   ) {
     if (typeof payload.delta === "string" && payload.delta.length > 0) {
+      recordAccumulatedChars(accumulator, payload.delta.length);
       await onDelta({ type: "thought", text: payload.delta });
     }
-    return;
+    return false;
   }
   if (type === "response.output_item.added") {
     const item = isRecord(payload.item) ? payload.item : undefined;
     if (item !== undefined && item.type === "function_call") {
       const outputIndex =
         typeof payload.output_index === "number" ? payload.output_index : nextCallIndex.value++;
-      const entry: PartialToolCall = {
-        id:
-          typeof item.call_id === "string"
-            ? item.call_id
-            : typeof item.id === "string"
-              ? item.id
-              : "",
-        name: typeof item.name === "string" ? item.name : "",
-        arguments: typeof item.arguments === "string" ? item.arguments : "",
-      };
-      accumulator.calls.set(outputIndex, entry);
-      if (typeof item.id === "string") callsByItemId.set(item.id, outputIndex);
-      if (typeof item.call_id === "string") callsByItemId.set(item.call_id, outputIndex);
+      const entry = getOrCreateCallEntry(accumulator, outputIndex);
+      const nextId =
+        typeof item.call_id === "string"
+          ? item.call_id
+          : typeof item.id === "string"
+            ? item.id
+            : "";
+      const nextName = typeof item.name === "string" ? item.name : "";
+      const nextArgs = typeof item.arguments === "string" ? item.arguments : "";
+      if (nextId.length > entry.id.length) recordAccumulatedChars(accumulator, nextId.length - entry.id.length);
+      if (nextName.length > entry.name.length) recordAccumulatedChars(accumulator, nextName.length - entry.name.length);
+      if (nextArgs.length > entry.arguments.length) recordAccumulatedChars(accumulator, nextArgs.length - entry.arguments.length);
+      entry.id = nextId;
+      entry.name = nextName;
+      entry.arguments = nextArgs;
+      registerCallItemId(accumulator, callsByItemId, item.id, outputIndex);
+      registerCallItemId(accumulator, callsByItemId, item.call_id, outputIndex);
     }
-    return;
+    return false;
   }
   if (type === "response.function_call_arguments.delta") {
     const outputIndex =
@@ -1254,14 +1483,11 @@ async function processResponsesStreamEvent(
           ? payload.output_index
           : undefined;
     if (outputIndex !== undefined && typeof payload.delta === "string") {
-      let entry = accumulator.calls.get(outputIndex);
-      if (entry === undefined) {
-        entry = { id: "", name: "", arguments: "" };
-        accumulator.calls.set(outputIndex, entry);
-      }
+      recordAccumulatedChars(accumulator, payload.delta.length);
+      const entry = getOrCreateCallEntry(accumulator, outputIndex);
       entry.arguments += payload.delta;
     }
-    return;
+    return false;
   }
   if (type === "response.function_call_arguments.done") {
     const outputIndex =
@@ -1271,14 +1497,13 @@ async function processResponsesStreamEvent(
           ? payload.output_index
           : undefined;
     if (outputIndex !== undefined && typeof payload.arguments === "string") {
-      let entry = accumulator.calls.get(outputIndex);
-      if (entry === undefined) {
-        entry = { id: "", name: "", arguments: "" };
-        accumulator.calls.set(outputIndex, entry);
+      const entry = getOrCreateCallEntry(accumulator, outputIndex);
+      if (payload.arguments.length > entry.arguments.length) {
+        recordAccumulatedChars(accumulator, payload.arguments.length - entry.arguments.length);
       }
       entry.arguments = payload.arguments;
     }
-    return;
+    return false;
   }
   if (type === "response.output_item.done") {
     const item = isRecord(payload.item) ? payload.item : undefined;
@@ -1292,46 +1517,55 @@ async function processResponsesStreamEvent(
           : typeof item.id === "string" && callsByItemId.has(item.id)
             ? callsByItemId.get(item.id)!
             : nextCallIndex.value++;
-      const entry: PartialToolCall = {
-        id:
-          typeof item.call_id === "string"
-            ? item.call_id
-            : accumulator.calls.get(outputIndex)?.id ??
-              (typeof item.id === "string" ? item.id : ""),
-        name: typeof item.name === "string" ? item.name : accumulator.calls.get(outputIndex)?.name ?? "",
-        arguments:
-          typeof item.arguments === "string"
-            ? item.arguments
-            : accumulator.calls.get(outputIndex)?.arguments ?? "",
-      };
-      accumulator.calls.set(outputIndex, entry);
-      if (typeof item.id === "string") callsByItemId.set(item.id, outputIndex);
-      if (typeof item.call_id === "string") callsByItemId.set(item.call_id, outputIndex);
+      const entry = getOrCreateCallEntry(accumulator, outputIndex);
+      const nextId =
+        typeof item.call_id === "string"
+          ? item.call_id
+          : entry.id ||
+            (typeof item.id === "string" ? item.id : "");
+      const nextName = typeof item.name === "string" ? item.name : entry.name;
+      const nextArgs = typeof item.arguments === "string" ? item.arguments : entry.arguments;
+      if (nextId.length > entry.id.length) {
+        recordAccumulatedChars(accumulator, nextId.length - entry.id.length);
+      }
+      if (nextName.length > entry.name.length) {
+        recordAccumulatedChars(accumulator, nextName.length - entry.name.length);
+      }
+      if (nextArgs.length > entry.arguments.length) {
+        recordAccumulatedChars(accumulator, nextArgs.length - entry.arguments.length);
+      }
+      entry.id = nextId;
+      entry.name = nextName;
+      entry.arguments = nextArgs;
+      registerCallItemId(accumulator, callsByItemId, item.id, outputIndex);
+      registerCallItemId(accumulator, callsByItemId, item.call_id, outputIndex);
     }
-    return;
+    return false;
   }
   if (type === "response.completed") {
     if (isRecord(payload.response)) {
       const streamedText = accumulator.content;
       await applyCompletedResponsesOutput(payload.response, accumulator, onDelta);
       if (accumulator.content.startsWith(streamedText) && accumulator.content.length > streamedText.length) {
+        recordAccumulatedChars(accumulator, accumulator.content.length - streamedText.length);
         await onDelta({ type: "text", text: accumulator.content.slice(streamedText.length) });
       }
     } else {
       accumulator.finishReason = accumulator.finishReason ?? "stop";
     }
-    return;
+    return true;
   }
   if (type === "response.incomplete") {
     if (isRecord(payload.response)) {
       const streamedText = accumulator.content;
       await applyCompletedResponsesOutput(payload.response, accumulator, onDelta);
       if (accumulator.content.startsWith(streamedText) && accumulator.content.length > streamedText.length) {
+        recordAccumulatedChars(accumulator, accumulator.content.length - streamedText.length);
         await onDelta({ type: "text", text: accumulator.content.slice(streamedText.length) });
       }
     }
     accumulator.finishReason = "length";
-    return;
+    return true;
   }
   if (type === "response.failed") {
     const response = isRecord(payload.response) ? payload.response : undefined;
@@ -1353,6 +1587,7 @@ async function processResponsesStreamEvent(
       ...(code === undefined ? {} : { code }),
     });
   }
+  return false;
 }
 
 async function runResponsesOnce(
@@ -1362,60 +1597,80 @@ async function runResponsesOnce(
   signal: AbortSignal,
   onDelta: (delta: LlmDelta) => void | Promise<void>,
 ): Promise<LlmResult> {
-  const timeoutSignal = AbortSignal.timeout(config.requestTimeoutMs);
-  const response = await openModelResponse(
-    config,
-    "/responses",
-    buildResponsesBody(config, messages, tools),
-    signal,
-    timeoutSignal,
-  );
-  const accumulator: StreamAccumulator = { content: "", calls: new Map(), finishReason: null };
-  const callsByItemId = new Map<string, number>();
-  const nextCallIndex = { value: 0 };
-  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-  if (!contentType.includes("text/event-stream")) {
-    try {
-      const text = await response.text();
-      const payload = parseJsonPayload(text);
-      const responseObject = isRecord(payload) && isRecord(payload.response) ? payload.response : payload;
-      if (!isRecord(responseObject)) throw new LlmError("Model response was not an object.");
-      await applyCompletedResponsesOutput(responseObject, accumulator, onDelta, {
-        emitFinalText: true,
-        emitFinalThought: true,
-      });
-      return finalizeResult(accumulator);
-    } catch (error) {
-      if (signal.aborted) throw abortError();
-      if (timeoutSignal.aborted) {
-        throw new LlmError(`Model request timed out after ${config.requestTimeoutMs} ms.`, {
-          retryable: true,
-        });
-      }
-      throw error;
-    }
-  }
-  const doneMarker = await readSse(response, signal, timeoutSignal, config, async (data) => {
-    let payload: unknown;
-    try {
-      payload = JSON.parse(data);
-    } catch (error) {
-      throw new LlmError(`Model stream sent invalid JSON: ${errorMessage(error)}`);
-    }
-    await processResponsesStreamEvent(
-      payload,
-      accumulator,
-      callsByItemId,
-      nextCallIndex,
-      onDelta,
+  const idle = createIdleTimeout(config.requestTimeoutMs);
+  const timeoutSignal = idle.signal;
+  try {
+    const response = await openModelResponse(
+      config,
+      "/responses",
+      buildResponsesBody(config, messages, tools),
+      signal,
+      idle,
     );
-  });
-  if (accumulator.finishReason === null && !doneMarker) {
-    throw new LlmError("Model stream ended before a completion marker was received.", {
-      retryable: true,
-    });
+    idle.touch();
+    const accumulator: StreamAccumulator = { content: "", calls: new Map(), finishReason: null };
+    const callsByItemId = new Map<string, number>();
+    const nextCallIndex = { value: 0 };
+    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+    if (!contentType.includes("text/event-stream")) {
+      try {
+        const text = await readResponseTextWithIdleTimeout(
+          response,
+          signal,
+          timeoutSignal,
+          config,
+          idle,
+          MAX_NON_STREAM_BODY_CHARS,
+        );
+        const payload = parseJsonPayload(text);
+        const responseObject = isRecord(payload) && isRecord(payload.response) ? payload.response : payload;
+        if (!isRecord(responseObject)) throw new LlmError("Model response was not an object.");
+        await applyCompletedResponsesOutput(responseObject, accumulator, onDelta, {
+          emitFinalText: true,
+          emitFinalThought: true,
+        });
+        return finalizeResult(accumulator);
+      } catch (error) {
+        if (signal.aborted) throw abortError();
+        if (timeoutSignal.aborted) {
+          throw new LlmError(`Model request timed out after ${config.requestTimeoutMs} ms.`, {
+            retryable: true,
+          });
+        }
+        throw error;
+      }
+    }
+    const doneMarker = await readSse(
+      response,
+      signal,
+      timeoutSignal,
+      config,
+      async (data) => {
+        let payload: unknown;
+        try {
+          payload = JSON.parse(data);
+        } catch (error) {
+          throw new LlmError(`Model stream sent invalid JSON: ${errorMessage(error)}`);
+        }
+        return await processResponsesStreamEvent(
+          payload,
+          accumulator,
+          callsByItemId,
+          nextCallIndex,
+          onDelta,
+        );
+      },
+      idle,
+    );
+    if (accumulator.finishReason === null && !doneMarker) {
+      throw new LlmError("Model stream ended before a completion marker was received.", {
+        retryable: true,
+      });
+    }
+    return finalizeResult(accumulator);
+  } finally {
+    idle.dispose();
   }
-  return finalizeResult(accumulator);
 }
 
 export async function streamChatCompletion(
@@ -1443,7 +1698,7 @@ export async function streamChatCompletion(
       if (attempt >= retries || emitted || !isRetryableError(error)) throw error;
       const waitMs =
         error instanceof LlmError && error.retryAfterMs !== undefined
-          ? Math.max(0, error.retryAfterMs)
+          ? Math.min(MAX_RETRY_AFTER_MS, Math.max(0, error.retryAfterMs))
           : Math.min(8000, baseDelay * 2 ** attempt);
       await delay(waitMs, signal);
     }
