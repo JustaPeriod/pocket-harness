@@ -95,6 +95,7 @@ const DEFAULT_LOCK_STALE_MS = 30_000;
 const DEFAULT_JOURNAL_MAX_BYTES = 256 * 1024;
 const DEFAULT_JOURNAL_MAX_RECORDS = 200;
 const LOCK_POLL_MS = 25;
+const MAX_SESSION_IMAGE_BYTES = 20 * 1024 * 1024;
 export const DEFAULT_MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const DEFAULT_MAX_SESSION_ATTACHMENT_BYTES = 128 * 1024 * 1024;
 const ATTACHMENT_REF_PREFIX = "__pocket_attachment_v1__:";
@@ -115,15 +116,26 @@ function decodeAttachmentData(data: string): Buffer {
   return Buffer.from(data, "base64");
 }
 
-/** Transform only prompt audio/file parts, leaving arbitrary tool payloads alone. */
+/** Transform prompt media, leaving arbitrary tool payloads alone. */
 function mapSessionAttachments<T>(value: T, transform: (data: string) => string): T {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
   const record = value as Record<string, unknown>;
   const mapPart = (part: unknown): unknown => {
     if (part === null || typeof part !== "object" || Array.isArray(part)) return part;
     const item = part as Record<string, unknown>;
-    if ((item.type !== "audio" && item.type !== "file") || typeof item.data !== "string") return part;
+    if ((item.type !== "audio" && item.type !== "file" && item.type !== "image") || typeof item.data !== "string") return part;
     return { ...item, data: transform(item.data) };
+  };
+  const mapEvent = (event: unknown, depth = 0): unknown => {
+    if (depth > 20 || event === null || typeof event !== "object" || Array.isArray(event)) return event;
+    const record = event as Record<string, unknown>;
+    if (record.type === "subagent_event") return { ...record, event: mapEvent(record.event, depth + 1) };
+    if (record.type !== "tool_call_update" || !Array.isArray(record.content)) return event;
+    return { ...record, content: record.content.map((block: unknown) => {
+      if (block === null || typeof block !== "object" || Array.isArray(block)) return block;
+      const toolContent = block as Record<string, unknown>;
+      return toolContent.type === "content" ? { ...toolContent, content: mapPart(toolContent.content) } : block;
+    }) };
   };
   const result = { ...record };
   for (const field of ["messages", "archivedMessages"] as const) {
@@ -138,7 +150,17 @@ function mapSessionAttachments<T>(value: T, transform: (data: string) => string)
     result.transcript = record.transcript.map((entry: unknown) => {
       if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return entry;
       const item = entry as Record<string, unknown>;
-      return Array.isArray(item.parts) ? { ...item, parts: item.parts.map(mapPart) } : entry;
+      const mappedEvent = mapEvent(item.event);
+      return {
+        ...item,
+        ...(mappedEvent === item.event ? {} : { event: mappedEvent }),
+        ...(Array.isArray(item.parts) ? { parts: item.parts.map(mapPart) } : {}),
+        ...(Array.isArray(item.images) ? { images: item.images.map((image: unknown) => {
+          if (image === null || typeof image !== "object" || Array.isArray(image)) return image;
+          const record = image as Record<string, unknown>;
+          return typeof record.data === "string" ? { ...record, data: transform(record.data) } : image;
+        }) } : {}),
+      };
     });
   }
   return result as T;
@@ -162,6 +184,30 @@ interface JournalRecord {
   meta?: Record<string, unknown>;
   removed?: string[];
   arrays?: Partial<Record<ArrayField, JournalArrayPatch>>;
+}
+
+interface CursorManifest {
+  __pocketHarnessCursor: 1;
+  data: Record<string, unknown>;
+  arrays: Partial<Record<ArrayField, string[]>>;
+}
+
+function parseCursorManifest(value: unknown): CursorManifest | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (record.__pocketHarnessCursor !== 1) return undefined;
+  if (record.data === null || typeof record.data !== "object" || Array.isArray(record.data) ||
+      record.arrays === null || typeof record.arrays !== "object" || Array.isArray(record.arrays)) {
+    throw new Error("Invalid cursor checkpoint manifest.");
+  }
+  const arrays = record.arrays as Record<string, unknown>;
+  for (const field of ARRAY_FIELDS) {
+    if (arrays[field] !== undefined &&
+        (!Array.isArray(arrays[field]) || !(arrays[field] as unknown[]).every((hash) => typeof hash === "string" && /^[a-f0-9]{64}$/u.test(hash)))) {
+      throw new Error("Invalid cursor checkpoint chunk reference.");
+    }
+  }
+  return record as unknown as CursorManifest;
 }
 
 function isValidJournalRecord(value: unknown): value is JournalRecord {
@@ -467,7 +513,7 @@ function parseSummaryFile(
 }
 
 class LargeStringFingerprintCache {
-  private readonly entries = new Map<string, string>();
+  private readonly entries = new Map<string, { fingerprint?: string; attachment?: { hash: string; bytes: number } }>();
   private chars = 0;
   private readonly maxChars = 192 * 1024 * 1024;
 
@@ -476,15 +522,22 @@ class LargeStringFingerprintCache {
     this.chars = 0;
   }
 
-  fingerprint(value: string): string {
+  private get(value: string): { fingerprint?: string; attachment?: { hash: string; bytes: number } } | undefined {
     const cached = this.entries.get(value);
     if (cached !== undefined) {
       this.entries.delete(value);
       this.entries.set(value, cached);
-      return cached;
     }
-    // UTF-16 preserves distinct unpaired surrogates in JSON strings.
-    const hash = NodeCrypto.createHash("sha256").update(value, "utf16le").digest("hex");
+    return cached;
+  }
+
+  private put(value: string, entry: { fingerprint?: string; attachment?: { hash: string; bytes: number } }): void {
+    if (value.length < 65_536 || value.length > this.maxChars) return;
+    if (this.entries.has(value)) {
+      this.entries.delete(value);
+      this.entries.set(value, entry);
+      return;
+    }
     if (value.length <= this.maxChars) {
       while (this.chars + value.length > this.maxChars) {
         const oldest = this.entries.keys().next().value as string | undefined;
@@ -492,9 +545,28 @@ class LargeStringFingerprintCache {
         this.entries.delete(oldest);
         this.chars -= oldest.length;
       }
-      this.entries.set(value, hash);
+      this.entries.set(value, entry);
       this.chars += value.length;
     }
+  }
+
+  attachment(value: string): { hash: string; bytes: number } | undefined {
+    return this.get(value)?.attachment;
+  }
+
+  rememberAttachment(value: string, hash: string, bytes: number): void {
+    const entry = this.get(value) ?? {};
+    entry.attachment = { hash, bytes };
+    this.put(value, entry);
+  }
+
+  fingerprint(value: string): string {
+    const entry = this.get(value) ?? {};
+    if (entry.fingerprint !== undefined) return entry.fingerprint;
+    // UTF-16 preserves distinct unpaired surrogates in JSON strings.
+    const hash = NodeCrypto.createHash("sha256").update(value, "utf16le").digest("hex");
+    entry.fingerprint = hash;
+    this.put(value, entry);
     return hash;
   }
 }
@@ -806,6 +878,7 @@ export class SessionStore {
   private readonly maxSessionAttachmentBytes: number;
   private readonly cache = new Map<string, SessionCacheEntry>();
   private readonly largeStrings = new LargeStringFingerprintCache();
+  private readonly cursorReferences = new Map<string, { signature: string; references: string[]; chunks: string[] }>();
 
   constructor(dataDir: string, options: SessionStoreOptions = {}) {
     this.sessionsDir = path.join(dataDir, "sessions");
@@ -837,6 +910,24 @@ export class SessionStore {
   private cursorPath(id: string, cursorId: string): string {
     if (!SESSION_ID_PATTERN.test(id) || !SESSION_ID_PATTERN.test(cursorId)) throw new Error("Invalid session or cursor id.");
     return path.join(this.sessionsDir, `${id}.cursors`, `${cursorId}.json`);
+  }
+
+  private cursorChunkDir(id: string): string {
+    if (!SESSION_ID_PATTERN.test(id)) throw new Error("Invalid session id.");
+    return path.join(this.sessionsDir, `${id}.cursor-chunks`);
+  }
+
+  private cursorChunkPath(id: string, hash: string): string {
+    if (!/^[a-f0-9]{64}$/u.test(hash)) throw new Error("Invalid cursor checkpoint chunk reference.");
+    return path.join(this.cursorChunkDir(id), `${hash}.json`);
+  }
+
+  private readCursorChunk(id: string, hash: string): unknown[] {
+    const text = fs.readFileSync(this.cursorChunkPath(id, hash), "utf8");
+    if (NodeCrypto.createHash("sha256").update(text).digest("hex") !== hash) throw new Error("Cursor checkpoint chunk is corrupt.");
+    const result: unknown = JSON.parse(text);
+    if (!Array.isArray(result)) throw new Error("Invalid cursor checkpoint chunk.");
+    return result;
   }
 
   private attachmentDir(id: string): string {
@@ -874,9 +965,15 @@ export class SessionStore {
       }
       const cached = refsByData.get(data);
       if (cached !== undefined) return cached;
-      const bytes = decodeAttachmentData(data);
-      const hash = NodeCrypto.createHash("sha256").update(bytes).digest("hex");
-      if (!inventory.has(hash)) pending.set(hash, bytes);
+      const known = this.largeStrings.attachment(data);
+      let hash = known?.hash;
+      let bytes: Buffer | undefined;
+      if (hash === undefined || !inventory.has(hash)) {
+        bytes = decodeAttachmentData(data);
+        hash ??= NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+        this.largeStrings.rememberAttachment(data, hash, bytes.length);
+      }
+      if (!inventory.has(hash)) pending.set(hash, bytes!);
       const marker = `${ATTACHMENT_REF_PREFIX}${hash}`;
       refsByData.set(data, marker);
       return marker;
@@ -904,7 +1001,7 @@ export class SessionStore {
   /** Check the incoming media and retained history before the prompt mutates a session. */
   assertAttachmentCapacity(id: string, value: { messages: WireMessage[]; archivedMessages: WireMessage[]; transcript: TranscriptEntry[] }, parts: readonly WireContentPart[] = []): void {
     if (!SESSION_ID_PATTERN.test(id)) throw new Error("Invalid session id.");
-    const incoming = parts.filter((part): part is Extract<WireContentPart, { type: "audio" | "file" }> => part.type === "audio" || part.type === "file");
+    const incoming = parts.filter((part): part is Extract<WireContentPart, { type: "audio" | "file" | "image" }> => part.type === "audio" || part.type === "file" || part.type === "image");
     if (incoming.length === 0) return;
     this.withLock(id, () => {
       // A crash can leave a staged blob without any persisted references.
@@ -918,24 +1015,32 @@ export class SessionStore {
         if (ref !== null) {
           if (!retained.has(ref[1]!)) throw new Error("A saved attachment is missing.");
         } else {
-          const bytes = decodeAttachmentData(data);
-          retained.set(NodeCrypto.createHash("sha256").update(bytes).digest("hex"), bytes.length);
+          let known = this.largeStrings.attachment(data);
+          if (known === undefined) {
+            const bytes = decodeAttachmentData(data);
+            known = { hash: NodeCrypto.createHash("sha256").update(bytes).digest("hex"), bytes: bytes.length };
+            this.largeStrings.rememberAttachment(data, known.hash, known.bytes);
+          }
+          retained.set(known.hash, known.bytes);
         }
         return data;
       });
       let total = [...retained.values()].reduce((sum, size) => sum + size, 0);
       for (const part of incoming) {
-        const bytes = decodeAttachmentData(part.data);
-        if (bytes.length > this.maxAttachmentBytes) {
-          throw new SessionAttachmentLimitError(`An audio or file attachment exceeds the ${this.maxAttachmentBytes} byte limit.`);
+        let known = this.largeStrings.attachment(part.data);
+        if (known === undefined) {
+          const bytes = decodeAttachmentData(part.data);
+          known = { hash: NodeCrypto.createHash("sha256").update(bytes).digest("hex"), bytes: bytes.length };
+          this.largeStrings.rememberAttachment(part.data, known.hash, known.bytes);
         }
-        const hash = NodeCrypto.createHash("sha256").update(bytes).digest("hex");
-        if (retained.has(hash)) continue;
-        total += bytes.length;
+        const limit = part.type === "image" ? Math.min(this.maxAttachmentBytes, MAX_SESSION_IMAGE_BYTES) : this.maxAttachmentBytes;
+        if (known.bytes > limit) throw new SessionAttachmentLimitError(`An attachment exceeds the ${limit} byte limit.`);
+        if (retained.has(known.hash)) continue;
+        total += known.bytes;
         if (total > this.maxSessionAttachmentBytes) {
-          throw new SessionAttachmentLimitError(`Audio and file attachments exceed the ${this.maxSessionAttachmentBytes} byte session limit.`);
+          throw new SessionAttachmentLimitError(`Attachments exceed the ${this.maxSessionAttachmentBytes} byte session limit.`);
         }
-        retained.set(hash, bytes.length);
+        retained.set(known.hash, known.bytes);
       }
     });
   }
@@ -963,8 +1068,8 @@ export class SessionStore {
     let names: string[];
     try { names = fs.readdirSync(dir); }
     catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      names = [];
     }
     const referenced = new Set<string>();
     const readText = (filename: string): string | undefined => {
@@ -1014,14 +1119,62 @@ export class SessionStore {
     let cursorNames: string[] = [];
     try { cursorNames = fs.readdirSync(cursors); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    const scanCursorFile = (file: string, isChunk: boolean): { references: string[]; chunks: string[] } | undefined => {
+      let stat: fs.BigIntStats;
+      try { stat = fs.statSync(file, { bigint: true }); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+      }
+      const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+      let cached = this.cursorReferences.get(file);
+      if (cached?.signature !== signature) {
+        const cursor = readText(file);
+        if (cursor === undefined) return undefined;
+        const parsed: unknown = JSON.parse(cursor);
+        const manifest = isChunk ? undefined : parseCursorManifest(parsed);
+        if (isChunk) {
+          const hash = path.basename(file, ".json");
+          if (!Array.isArray(parsed) || NodeCrypto.createHash("sha256").update(cursor).digest("hex") !== hash) {
+            throw new Error("Cursor checkpoint chunk is corrupt.");
+          }
+        }
+        const references = [...cursor.matchAll(ATTACHMENT_REF_SCAN)].map((match) => match[1]!);
+        const chunks = manifest === undefined ? [] : ARRAY_FIELDS.flatMap((field) => manifest.arrays[field] ?? []);
+        cached = { signature, references, chunks };
+        this.cursorReferences.delete(file);
+        this.cursorReferences.set(file, cached);
+        while (this.cursorReferences.size > 256) this.cursorReferences.delete(this.cursorReferences.keys().next().value!);
+      }
+      return cached;
+    };
+    const referencedChunks = new Set<string>();
     for (const name of cursorNames) {
       if (!name.endsWith(".json")) continue;
-      const cursor = readText(path.join(cursors, name));
-      if (cursor !== undefined) collect(cursor);
+      const cursor = scanCursorFile(path.join(cursors, name), false);
+      if (cursor === undefined) continue;
+      for (const hash of cursor.references) referenced.add(hash);
+      for (const hash of cursor.chunks) referencedChunks.add(hash);
+    }
+    for (const hash of referencedChunks) {
+      const chunk = scanCursorFile(this.cursorChunkPath(id, hash), true);
+      if (chunk === undefined) throw new Error("Cursor checkpoint chunk is missing.");
+      for (const reference of chunk.references) referenced.add(reference);
     }
     for (const name of names) {
       if ((/^[a-f0-9]{64}$/u.test(name) && !referenced.has(name)) || /^\.[a-f0-9]{64}\.[a-f0-9-]+\.tmp$/u.test(name)) {
         fs.unlinkSync(path.join(dir, name));
+      }
+    }
+    let chunkNames: string[] = [];
+    try { chunkNames = fs.readdirSync(this.cursorChunkDir(id)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    for (const name of chunkNames) {
+      const match = /^([a-f0-9]{64})\.json$/u.exec(name);
+      if (match !== null && !referencedChunks.has(match[1]!)) {
+        const file = path.join(this.cursorChunkDir(id), name);
+        fs.unlinkSync(file);
+        this.cursorReferences.delete(file);
       }
     }
   }
@@ -1031,20 +1184,64 @@ export class SessionStore {
     this.withLock(id, () => {
       fs.mkdirSync(path.dirname(target), { recursive: true });
       const temp = `${target}.${NodeCrypto.randomUUID()}.tmp`;
+      const replacing = fs.existsSync(target);
+      let committed = false;
       try {
         const stored = this.prepareAttachments(id, checkpoint, true);
-        fs.writeFileSync(temp, JSON.stringify(stored), { encoding: "utf8", mode: 0o600 });
+        let persisted: unknown = stored;
+        if (stored !== null && typeof stored === "object" && !Array.isArray(stored)) {
+          const data = { ...(stored as Record<string, unknown>) };
+          const arrays: CursorManifest["arrays"] = {};
+          for (const field of ARRAY_FIELDS) {
+            const items = data[field];
+            if (!Array.isArray(items)) continue;
+            const hashes: string[] = [];
+            for (let offset = 0; offset < items.length; offset += 128) {
+              const text = JSON.stringify(items.slice(offset, offset + 128));
+              const hash = NodeCrypto.createHash("sha256").update(text).digest("hex");
+              const chunk = this.cursorChunkPath(id, hash);
+              if (!fs.existsSync(chunk)) {
+                fs.mkdirSync(path.dirname(chunk), { recursive: true });
+                const chunkTemp = `${chunk}.${NodeCrypto.randomUUID()}.tmp`;
+                try {
+                  fs.writeFileSync(chunkTemp, text, { encoding: "utf8", mode: 0o600 });
+                  fs.renameSync(chunkTemp, chunk);
+                } finally {
+                  try { fs.unlinkSync(chunkTemp); } catch { /* Renamed or never created. */ }
+                }
+              }
+              hashes.push(hash);
+            }
+            arrays[field] = hashes;
+            delete data[field];
+          }
+          persisted = { __pocketHarnessCursor: 1, data, arrays } satisfies CursorManifest;
+        }
+        fs.writeFileSync(temp, JSON.stringify(persisted), { encoding: "utf8", mode: 0o600 });
         fs.renameSync(temp, target);
+        committed = true;
       } finally {
         try { fs.unlinkSync(temp); } catch { /* Renamed or never created. */ }
-        try { this.pruneAttachments(id); } catch { /* Keep data if cleanup cannot safely complete. */ }
+        if (!committed || replacing) {
+          try { this.pruneAttachments(id); } catch { /* Keep data if cleanup cannot safely complete. */ }
+        }
       }
     });
   }
 
   loadCursor(id: string, cursorId: string): unknown {
     const target = this.cursorPath(id, cursorId);
-    return this.withLock(id, () => this.hydrateAttachments(id, JSON.parse(fs.readFileSync(target, "utf8")) as unknown));
+    return this.withLock(id, () => {
+      const raw: unknown = JSON.parse(fs.readFileSync(target, "utf8"));
+      const manifest = parseCursorManifest(raw);
+      if (manifest === undefined) return this.hydrateAttachments(id, raw);
+      const checkpoint = { ...manifest.data };
+      for (const field of ARRAY_FIELDS) {
+        const hashes = manifest.arrays[field];
+        if (hashes !== undefined) checkpoint[field] = hashes.flatMap((hash) => this.readCursorChunk(id, hash));
+      }
+      return this.hydrateAttachments(id, checkpoint);
+    });
   }
 
   deleteCursor(id: string, cursorId: string): void {
@@ -1052,6 +1249,7 @@ export class SessionStore {
     this.withLock(id, () => {
       try { fs.unlinkSync(target); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      this.cursorReferences.delete(target);
       this.pruneAttachments(id);
     });
   }
@@ -1374,9 +1572,13 @@ export class SessionStore {
       }
       // id was validated above; the directory is confined to this session.
       fs.rmSync(path.join(this.sessionsDir, `${id}.cursors`), { recursive: true, force: true });
+      fs.rmSync(this.cursorChunkDir(id), { recursive: true, force: true });
       fs.rmSync(this.attachmentDir(id), { recursive: true, force: true });
       this.cache.delete(id);
       this.largeStrings.clear();
+      for (const cursor of this.cursorReferences.keys()) {
+        if (path.dirname(cursor) === path.join(this.sessionsDir, `${id}.cursors`) || path.dirname(cursor) === this.cursorChunkDir(id)) this.cursorReferences.delete(cursor);
+      }
       return removed;
     });
   }
@@ -1471,6 +1673,8 @@ export class SessionStore {
           }
           throw appendFailure.error;
         }
+        // An append-only record now owns every newly staged attachment.
+        if (arraysChanged && !compactForAttachments) attachmentsStaged = false;
         const records = entry.journalRecords + 1;
         let journalStat: fs.Stats | undefined;
         try {

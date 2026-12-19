@@ -65,7 +65,7 @@ import {
 } from "./llm.js";
 import { limitToolName, sanitizeToolName, uniqueModelToolName } from "./mcp.js";
 import { buildSystemPrompt } from "./prompt.js";
-import { SessionStore, type CacheUsage, type StoredCursor, type StoredSession, type TranscriptEntry } from "./sessionStore.js";
+import { SessionAttachmentLimitError, SessionStore, type CacheUsage, type StoredCursor, type StoredSession, type TranscriptEntry } from "./sessionStore.js";
 import {
   MAX_ACP_TEXT_CHARS,
   MAX_MODEL_OUTPUT_CHARS,
@@ -291,6 +291,7 @@ const PARALLEL_READ_BUILTIN_TOOLS = new Set([
   "skill",
 ]);
 const MAX_PARALLEL_TOOL_CALLS = 8;
+const TOOL_IMAGE_QUOTA_OMISSION = "[Some tool images were omitted because the session attachment limit was reached.]";
 
 type ToolBatchKind = "read" | "subagent" | "sequential";
 
@@ -802,7 +803,10 @@ export class HarnessCore {
     if (promptCancelled()) {
       return "cancelled";
     }
-    this.store.assertAttachmentCapacity(session.id, session, prompt.parts);
+    this.store.assertAttachmentCapacity(session.id, session, [
+      ...(prompt.parts ?? []),
+      ...promptImages.map((image) => ({ type: "image" as const, ...image })),
+    ]);
     if (!hasAttachments) {
       const commandText = userText.trim();
       if (commandText === "/undo") {
@@ -1161,6 +1165,9 @@ export class HarnessCore {
         const toolCalls = result.toolCalls;
         let cancelledDuringTools = false;
         const returnedImages: Array<{ toolName: string; images: WireImage[] }> = [];
+        // Reserve images as parallel calls finish, before any of them can emit
+        // or persist their results, so their combined size obeys the quota.
+        const reservedToolImages: WireImage[] = [];
         const batches: Array<{ kind: ToolBatchKind; calls: LlmToolCall[] }> = [];
         for (const call of toolCalls) {
           const kind = toolBatchKind(session, call, stepBindings);
@@ -1190,6 +1197,7 @@ export class HarnessCore {
               host,
               callSignal,
               pendingImages,
+              reservedToolImages,
               stepBindings,
             );
             return { output, images: pendingImages, cancelled: false };
@@ -2801,6 +2809,34 @@ export class HarnessCore {
     return undefined;
   }
 
+  private reserveSessionImages(
+    session: AgentSession,
+    reservedImages: WireImage[],
+    candidates: readonly WireImage[],
+  ): { acceptedData: Set<string>; omitted: boolean } {
+    const unique = [...new Map(candidates.map((image) => [image.data, image])).values()];
+    const toParts = (images: readonly WireImage[]): WireContentPart[] => images.map((image) => ({ type: "image", ...image }));
+    const accepted: WireImage[] = [];
+    if (unique.length > 0) {
+      try {
+        this.store.assertAttachmentCapacity(session.id, session, toParts([...reservedImages, ...unique]));
+        accepted.push(...unique);
+      } catch (error) {
+        if (!(error instanceof SessionAttachmentLimitError)) throw error;
+        for (const image of unique) {
+          try {
+            this.store.assertAttachmentCapacity(session.id, session, toParts([...reservedImages, ...accepted, image]));
+            accepted.push(image);
+          } catch (candidateError) {
+            if (!(candidateError instanceof SessionAttachmentLimitError)) throw candidateError;
+          }
+        }
+      }
+    }
+    reservedImages.push(...accepted);
+    return { acceptedData: new Set(accepted.map((image) => image.data)), omitted: accepted.length < unique.length };
+  }
+
   private async runMcpToolCall(
     session: AgentSession,
     call: LlmToolCall,
@@ -2809,6 +2845,7 @@ export class HarnessCore {
     host: AgentHost,
     signal: AbortSignal,
     pendingImages: WireImage[],
+    reservedImages: WireImage[],
   ): Promise<string> {
     await host.emit({
       type: "tool_call",
@@ -2854,17 +2891,26 @@ export class HarnessCore {
       const outcome = await binding.call(args, signal, elicit,
         host.mcpSessionId === undefined ? undefined : { sessionId: host.mcpSessionId, toolCallId: call.id });
       throwIfAborted(signal);
-      if (outcome.images !== undefined) pendingImages.push(...outcome.images);
+      const candidates: WireImage[] = [...(outcome.images ?? [])];
+      for (const block of outcome.acpContent ?? []) {
+        if (block.type === "content" && block.content.type === "image") candidates.push(block.content);
+      }
+      const { acceptedData, omitted } = this.reserveSessionImages(session, reservedImages, candidates);
+      if (outcome.images !== undefined) pendingImages.push(...outcome.images.filter((image) => acceptedData.has(image.data)));
+      const output = omitted ? truncateMiddle(`${outcome.text}\n${TOOL_IMAGE_QUOTA_OMISSION}`, MAX_MODEL_OUTPUT_CHARS) : outcome.text;
+      const content = outcome.acpContent?.filter((block) =>
+        block.type !== "content" || block.content.type !== "image" || acceptedData.has(block.content.data));
+      if (omitted && content !== undefined) content.push({ type: "content", content: { type: "text", text: TOOL_IMAGE_QUOTA_OMISSION } });
       await host.emit({
         type: "tool_call_update",
         toolCallId: call.id,
         status: outcome.isError ? "failed" : "completed",
-        content: outcome.acpContent ?? textUpdate(outcome.text),
-        rawOutput: outcome.rawOutput ?? { output: outcome.text },
+        content: content ?? textUpdate(output),
+        rawOutput: outcome.rawOutput ?? { output },
       });
-      return outcome.isError && !outcome.text.startsWith("Error:")
-        ? `Error: ${outcome.text}`
-        : outcome.text;
+      return outcome.isError && !output.startsWith("Error:")
+        ? `Error: ${output}`
+        : output;
     } catch (error) {
       if (signal.aborted || isAbortError(error)) {
         await host.emit({
@@ -2921,6 +2967,7 @@ export class HarnessCore {
     args: Record<string, unknown>,
     host: AgentHost,
     signal: AbortSignal,
+    reservedImages: WireImage[],
   ): Promise<{ output: string; status: "completed" | "failed"; rawOutput?: unknown }> {
     const description = typeof args.description === "string" ? args.description.trim() : "";
     const promptText = typeof args.prompt === "string" ? args.prompt.trim() : "";
@@ -2965,7 +3012,7 @@ export class HarnessCore {
       }
       exposedChild = await host.startSubagent?.({ sessionId: child.id, title: child.title, prompt: promptText });
       const subagentLabel = `[subagent: ${child.title}] `;
-      const childHost: AgentHost = exposedChild?.host ?? {
+      const forwardingHost: AgentHost = exposedChild?.host ?? {
         emit: async (event) => {
           if (event.type === "tool_call") {
             const title = event.title.startsWith(subagentLabel)
@@ -2985,6 +3032,26 @@ export class HarnessCore {
                 host.elicit!(request, elicitSignal, toolCallId),
             }),
         ...(host.debug === undefined ? {} : { debug: (message) => host.debug!(message) }),
+      };
+      const childHost: AgentHost = {
+        ...forwardingHost,
+        emit: async (event) => {
+          if (event.type !== "tool_call_update" || event.content === undefined) {
+            await forwardingHost.emit(event);
+            return;
+          }
+          const candidates = event.content.flatMap((block) =>
+            block.type === "content" && block.content.type === "image" ? [block.content] : []);
+          const { acceptedData, omitted } = this.reserveSessionImages(session, reservedImages, candidates);
+          if (!omitted) {
+            await forwardingHost.emit(event);
+            return;
+          }
+          const content = event.content.filter((block) =>
+            block.type !== "content" || block.content.type !== "image" || acceptedData.has(block.content.data));
+          content.push({ type: "content", content: { type: "text", text: TOOL_IMAGE_QUOTA_OMISSION } });
+          await forwardingHost.emit({ ...event, content });
+        },
       };
       const stop = await this.prompt(child, { text: promptText }, childHost, signal);
       await exposedChild?.finish(stop);
@@ -3113,6 +3180,7 @@ export class HarnessCore {
     host: AgentHost,
     signal: AbortSignal,
     pendingImages: WireImage[],
+    reservedImages: WireImage[],
     stepBindings?: readonly McpToolBinding[],
   ): Promise<string> {
     const isBuiltinTool = TOOL_DEFINITIONS.some((tool) => tool.function.name === call.name);
@@ -3179,7 +3247,7 @@ export class HarnessCore {
     }
 
     if (mcpBinding !== undefined) {
-      let output = await this.runMcpToolCall(session, call, args, mcpBinding, host, signal, pendingImages);
+      let output = await this.runMcpToolCall(session, call, args, mcpBinding, host, signal, pendingImages, reservedImages);
       const afterHook = await this.runHooks(
         session,
         "afterTool",
@@ -3238,7 +3306,7 @@ export class HarnessCore {
           ? await this.runAskUserToolCall(call, args, host, signal)
           : descriptor.name === "update_todos"
             ? await this.runTodoToolCall(session, call, args, host)
-            : await this.runSubagentToolCall(session, call, args, host, signal);
+            : await this.runSubagentToolCall(session, call, args, host, signal, reservedImages);
       let afterHook: HookOutcome;
       try {
         afterHook = await this.runHooks(

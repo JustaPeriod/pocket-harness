@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { MAX_TIMER_DELAY_MS } from "./config.js";
 import type { ToolContext, ToolKind } from "./types.js";
 
 const EXTENSION_ROOTS = [
@@ -304,7 +305,7 @@ function parseHookEntry(
   const timeoutRaw = raw.timeoutMs ?? raw.timeout_ms ?? raw.timeout;
   const timeoutMs =
     typeof timeoutRaw === "number" && Number.isFinite(timeoutRaw) && timeoutRaw >= 100
-      ? Math.floor(timeoutRaw)
+      ? Math.min(MAX_TIMER_DELAY_MS, Math.floor(timeoutRaw))
       : undefined;
   const name = typeof raw.name === "string" ? raw.name : undefined;
   return {

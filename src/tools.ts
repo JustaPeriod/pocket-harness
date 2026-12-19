@@ -34,6 +34,7 @@ const MAX_SEARCH_FILE_BYTES = 1_000_000;
 const MAX_SEARCH_VISITED_FILES = 5000;
 const SEARCH_FILE_TIMEOUT_MS = 500;
 const MAX_LINE_COUNT_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_READ_SCAN_BYTES = 8 * 1024 * 1024;
 const MAX_DIFF_CHARS = 200_000;
 const MAX_EDIT_FILE_BYTES = 20_000_000;
 
@@ -60,6 +61,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
             type: "integer",
             minimum: 1,
             description: "First 1-based line to return. Defaults to 1.",
+          },
+          cursor: {
+            type: "string",
+            description: "Continue a previous read that reached its output or byte scan limit. The original offset and limit are retained unless overridden.",
           },
           limit: {
             type: "integer",
@@ -1054,153 +1059,323 @@ async function readTextFileIfPresent(filePath: string): Promise<string | null> {
   }
 }
 
+function utf8SequenceLength(first: number): number {
+  if (first >= 0xc2 && first <= 0xdf) return 2;
+  if (first >= 0xe0 && first <= 0xef) return 3;
+  if (first >= 0xf0 && first <= 0xf4) return 4;
+  return 1;
+}
+
+function invalidUtf8SecondByte(first: number, second: number): boolean {
+  return (first === 0xe0 && second < 0xa0) || (first === 0xed && second >= 0xa0) ||
+    (first === 0xf0 && second < 0x90) || (first === 0xf4 && second >= 0x90);
+}
+
+/** Number of trailing bytes that might start a UTF-8 character in the next chunk. */
+function incompleteUtf8SuffixLength(bytes: Buffer): number {
+  let lead = bytes.length - 1;
+  let continuation = 0;
+  while (lead >= 0 && continuation < 3 && (bytes[lead]! & 0xc0) === 0x80) {
+    lead--;
+    continuation++;
+  }
+  if (lead < 0 || (bytes[lead]! & 0xc0) === 0x80) return 0;
+  const first = bytes[lead]!;
+  const expected = utf8SequenceLength(first);
+  const present = bytes.length - lead;
+  if (expected <= present) return 0;
+  const second = bytes[lead + 1];
+  if (second !== undefined && invalidUtf8SecondByte(first, second)) return 0;
+  return present;
+}
+
+/** Find a byte boundary whose decoded UTF-16 text fits without splitting a character. */
+function utf8PrefixWithinChars(bytes: Buffer, maxChars: number): number {
+  let index = 0;
+  let chars = 0;
+  while (index < bytes.length) {
+    const first = bytes[index]!;
+    const expected = utf8SequenceLength(first);
+    let consumed = 1;
+    if (expected > 1) {
+      while (consumed < expected && index + consumed < bytes.length) {
+        const byte = bytes[index + consumed]!;
+        if ((byte & 0xc0) !== 0x80 || (consumed === 1 && invalidUtf8SecondByte(first, byte))) break;
+        consumed++;
+      }
+    }
+    const charCount = expected === 4 && consumed === expected ? 2 : 1;
+    if (chars + charCount > maxChars) break;
+    chars += charCount;
+    index += consumed;
+  }
+  return index;
+}
+
 async function toolReadFile(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
   const inputPath = requiredString(args, "path");
-  const offset = integerArg(args, "offset", { optional: true, min: 1 }) ?? 1;
-  const limit = integerArg(args, "limit", { optional: true, min: 1, max: MAX_READ_LINES }) ?? DEFAULT_READ_LINES;
+  const requestedOffset = integerArg(args, "offset", { optional: true, min: 1 });
+  const requestedLimit = integerArg(args, "limit", { optional: true, min: 1, max: MAX_READ_LINES });
+  const cursorArg = stringArg(args, "cursor", { optional: true });
+  if (requestedOffset !== undefined && !Number.isSafeInteger(requestedOffset)) {
+    throw new ToolInputError('Argument "offset" must be a safe integer.');
+  }
   const filePath = context.workspace.resolve(inputPath, "read");
   const display = context.workspace.display(filePath);
   throwIfAborted(context.signal);
   const stat = await fs.promises.stat(filePath);
   if (stat.isDirectory()) throw new Error(`${display} is a directory. Use list_dir instead.`);
+  const fileKey = NodeCrypto.createHash("sha256").update(JSON.stringify([filePath, stat.dev, stat.ino, stat.size, stat.mtimeMs])).digest("hex");
+  let startPosition = 0;
+  let completeLines = 0;
+  let previousCR = false;
+  let continuedLine = false;
+  let cursorTarget: number | undefined;
+  let cursorLimit: number | undefined;
+  if (cursorArg !== undefined) {
+    const invalidCursor = (): ToolInputError => new ToolInputError(
+      "Invalid read_file cursor. Copy the complete cursor from the previous result and try again, or restart without a cursor.",
+    );
+    let value: unknown;
+    try {
+      if (!/^[a-zA-Z0-9_-]{1,4096}$/u.test(cursorArg)) throw new Error();
+      value = JSON.parse(Buffer.from(cursorArg, "base64url").toString("utf8")) as unknown;
+    } catch {
+      throw invalidCursor();
+    }
+    if (value === null || typeof value !== "object" || Array.isArray(value)) throw invalidCursor();
+    const cursor = value as Record<string, unknown>;
+    if (cursor.v !== 1 || typeof cursor.file !== "string" || !/^[a-f0-9]{64}$/u.test(cursor.file) ||
+        !Number.isSafeInteger(cursor.position) || (cursor.position as number) <= 0 ||
+        !Number.isSafeInteger(cursor.lines) || (cursor.lines as number) < 0 || (cursor.lines as number) >= Number.MAX_SAFE_INTEGER ||
+        typeof cursor.cr !== "boolean" || typeof cursor.open !== "boolean" ||
+        (cursor.target !== undefined && (!Number.isSafeInteger(cursor.target) || (cursor.target as number) < 1)) ||
+        (cursor.limit !== undefined && (!Number.isSafeInteger(cursor.limit) || (cursor.limit as number) < 1 || (cursor.limit as number) > MAX_READ_LINES))) {
+      throw invalidCursor();
+    }
+    if (cursor.file !== fileKey) {
+      throw new ToolInputError(
+        "The read_file cursor does not match this file, or the file changed since the previous read. If the path was incorrect, retry the cursor with the original path. Restart without a cursor using the original offset and limit if the file changed.",
+      );
+    }
+    if ((cursor.position as number) > stat.size) throw invalidCursor();
+    startPosition = cursor.position as number;
+    completeLines = cursor.lines as number;
+    previousCR = cursor.cr;
+    continuedLine = cursor.open;
+    cursorTarget = cursor.target as number | undefined;
+    cursorLimit = cursor.limit as number | undefined;
+  }
+  // Old cursors have no saved range; they still accept the original arguments.
+  const target = requestedOffset ?? cursorTarget ?? (cursorArg === undefined ? 1 : completeLines + 1);
+  const limit = requestedLimit ?? cursorLimit ?? DEFAULT_READ_LINES;
+  const windowEnd = Math.min(Number.MAX_SAFE_INTEGER, target + limit - 1);
+  const offset = Math.max(target, completeLines + 1);
+  if (offset > windowEnd) {
+    throw new ToolInputError("The read_file cursor is past the requested line range. Use a later offset or a larger limit.");
+  }
   const stopAfterWindow = stat.size > MAX_LINE_COUNT_FILE_BYTES;
-  let stoppedEarly = false;
-  let totalLines = 0;
+  // Normalize redundant path segments without replacing symlinks, so a long
+  // input spelling cannot crowd the continuation instructions out of the output.
+  const normalizedInputPath = path.normalize(inputPath);
+  let continuationPath = JSON.stringify(inputPath).length <= JSON.stringify(normalizedInputPath).length
+    ? inputPath
+    : normalizedInputPath;
+  if (process.platform === "win32" && JSON.stringify(continuationPath).length > MAX_MODEL_OUTPUT_CHARS - 4096) {
+    continuationPath = continuationPath.replace(/\\/gu, "/");
+  }
+  const continuationPathLength = JSON.stringify(continuationPath).length;
+  const headerPath = display.length + continuationPathLength > MAX_MODEL_OUTPUT_CHARS - 4096 ? "(file)" : display;
+  // Reserve space for the path, line labels, the cursor, and explanatory text.
+  // That keeps the actual text sent to the model below its output limit.
+  const contentBudget = Math.max(2, MAX_MODEL_OUTPUT_CHARS - headerPath.length - continuationPathLength - 2048);
+  const maxLineWidth = String(windowEnd).length;
   const selected: Array<{ lineNumber: number; text: string; clipped: boolean }> = [];
   let selectedChars = 0;
-  let omittedSelectedLine: number | undefined;
-  let currentLine = "";
-  let currentLineClipped = false;
-  let lineHasChars = false;
-  let pendingCR = false;
-  const finishLine = (): void => {
-    const lineNumber = totalLines + 1;
-    totalLines = lineNumber;
-    if (lineNumber >= offset && lineNumber < offset + limit) {
-      if (selectedChars < MAX_MODEL_OUTPUT_CHARS) {
-        selected.push({
-          lineNumber,
-          text: currentLine,
-          clipped: currentLineClipped,
-        });
-        selectedChars += currentLine.length;
-      } else if (omittedSelectedLine === undefined) {
-        omittedSelectedLine = lineNumber;
-      }
+  let current: { lineNumber: number; parts: string[] } | undefined;
+  let totalLines = completeLines;
+  let lineHasChars = continuedLine;
+  let pendingCR = previousCR;
+  let stoppedEarly = false;
+  let scanLimitReached = false;
+  let outputLimitReached = false;
+  let position = startPosition;
+  let bytesScanned = 0;
+
+  const inWindow = (): boolean => totalLines + 1 >= offset && totalLines + 1 <= windowEnd;
+  const ensureSelectedLine = (): boolean => {
+    if (current !== undefined) return true;
+    const prefixCost = maxLineWidth + 3 + (selected.length > 0 ? 1 : 0);
+    if (selectedChars + prefixCost > contentBudget) {
+      outputLimitReached = true;
+      return false;
     }
-    currentLine = "";
-    currentLineClipped = false;
+    selectedChars += prefixCost;
+    current = { lineNumber: totalLines + 1, parts: [] };
+    return true;
+  };
+  const finishLine = (): boolean => {
+    if (inWindow()) {
+      if (!ensureSelectedLine()) return false;
+      selected.push({ lineNumber: current!.lineNumber, text: current!.parts.join(""), clipped: false });
+    }
+    totalLines++;
+    current = undefined;
     lineHasChars = false;
+    return true;
   };
-  const consumeText = (decoded: string): void => {
-    for (let index = 0; index < decoded.length; index++) {
-      const char = decoded[index]!;
-      if (pendingCR) {
-        pendingCR = false;
-        if (char === "\n") continue;
-      }
-      if (stopAfterWindow && totalLines >= offset - 1 + limit) {
-        stoppedEarly = true;
-        return;
-      }
-      if (char === "\n") {
-        finishLine();
-        continue;
-      }
-      if (char === "\r") {
-        finishLine();
-        pendingCR = true;
-        continue;
-      }
-      lineHasChars = true;
-      const lineNumber = totalLines + 1;
-      if (lineNumber < offset || lineNumber >= offset + limit) continue;
-      const remaining = MAX_MODEL_OUTPUT_CHARS - selectedChars;
-      if (remaining <= 0) continue;
-      if (currentLine.length < remaining) currentLine += char;
-      else currentLineClipped = true;
-    }
-  };
+
   const handle = await fs.promises.open(filePath, "r");
   const buffer = Buffer.alloc(64 * 1024);
-  const decoder = new StringDecoder("utf8");
-  let position = 0;
   try {
-    while (!stoppedEarly) {
+    while (!stoppedEarly && !outputLimitReached) {
       throwIfAborted(context.signal);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+      // A CR already completes the requested line; its optional LF need not
+      // be scanned when there are no more requested lines to return.
+      if (stopAfterWindow && totalLines >= windowEnd) {
+        stoppedEarly = position < stat.size;
+        break;
+      }
+      if (bytesScanned >= MAX_READ_SCAN_BYTES) {
+        scanLimitReached = position < stat.size;
+        break;
+      }
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, MAX_READ_SCAN_BYTES - bytesScanned), position);
       if (bytesRead <= 0) break;
-      position += bytesRead;
+      bytesScanned += bytesRead;
       const slice = buffer.subarray(0, bytesRead);
-      if (isBinary(slice)) throw new Error(`${display} looks like a binary file.`);
-      consumeText(decoder.write(slice));
-    }
-    if (!stoppedEarly) {
-      const tail = decoder.end();
-      if (tail.length > 0) consumeText(tail);
+      let index = 0;
+      let nextLF = slice.indexOf(10);
+      let nextCR = slice.indexOf(13);
+      const nextNul = slice.indexOf(0);
+      while (index < slice.length) {
+        if (pendingCR) {
+          pendingCR = false;
+          if (slice[index] === 10) {
+            index++;
+            position++;
+            if (nextLF < index) nextLF = slice.indexOf(10, index);
+            continue;
+          }
+        }
+        if (stopAfterWindow && totalLines >= windowEnd) {
+          stoppedEarly = position < stat.size;
+          break;
+        }
+        const lineEnd = Math.min(nextLF < 0 ? slice.length : nextLF, nextCR < 0 ? slice.length : nextCR);
+        if (lineEnd === index) {
+          if (!finishLine()) break;
+          const wasCR = slice[index] === 13;
+          index++;
+          position++;
+          if (wasCR) {
+            pendingCR = true;
+            nextCR = slice.indexOf(13, index);
+          } else {
+            nextLF = slice.indexOf(10, index);
+          }
+          continue;
+        }
+        let safeEnd = lineEnd;
+        if (lineEnd === slice.length && position + (lineEnd - index) < stat.size) {
+          safeEnd -= incompleteUtf8SuffixLength(slice.subarray(index, lineEnd));
+        }
+        // Re-read a partial UTF-8 suffix with the next chunk or cursor.
+        if (safeEnd === index) break;
+        const bytes = slice.subarray(index, safeEnd);
+        if (inWindow()) {
+          if (!ensureSelectedLine()) break;
+          const decoded = bytes.toString("utf8");
+          const remaining = contentBudget - selectedChars;
+          const accepted = decoded.length <= remaining ? bytes.length : utf8PrefixWithinChars(bytes, remaining);
+          if (nextNul >= index && nextNul < index + accepted) throw new Error(`${display} looks like a binary file.`);
+          if (accepted > 0) {
+            const text = accepted === bytes.length ? decoded : bytes.subarray(0, accepted).toString("utf8");
+            current!.parts.push(text);
+            selectedChars += text.length;
+            lineHasChars = true;
+            index += accepted;
+            position += accepted;
+          }
+          if (accepted < bytes.length) {
+            outputLimitReached = true;
+            break;
+          }
+        } else {
+          if (nextNul >= index && nextNul < safeEnd) throw new Error(`${display} looks like a binary file.`);
+          lineHasChars = true;
+          position += safeEnd - index;
+          index = safeEnd;
+        }
+        if (safeEnd < lineEnd) break;
+      }
     }
   } finally {
     await handle.close();
   }
-  if (!stoppedEarly && (lineHasChars || currentLine.length > 0 || currentLineClipped)) finishLine();
-  if (totalLines === 0) {
+
+  const hasMore = outputLimitReached || scanLimitReached;
+  const nextCursor = hasMore ? Buffer.from(JSON.stringify({
+    v: 1, file: fileKey, position, lines: totalLines, cr: pendingCR, open: lineHasChars,
+    target, limit,
+  })).toString("base64url") : undefined;
+  if (hasMore && current !== undefined) {
+    selected.push({ lineNumber: current.lineNumber, text: current.parts.join(""), clipped: true });
+  } else if (!hasMore && !stoppedEarly && lineHasChars) {
+    finishLine();
+  }
+
+  const reason = outputLimitReached
+    ? `output limit reached at line ${totalLines + 1}`
+    : `stopped after scanning ${bytesScanned} bytes`;
+  const continuation = nextCursor === undefined ? "" :
+    ` To continue, call read_file with ${JSON.stringify({ path: continuationPath, cursor: nextCursor })}.`;
+  const extra = hasMore ? {
+    linesTruncated: true,
+    bytesScanned,
+    nextCursor,
+    stopReason: outputLimitReached ? "output_limit" : "scan_limit",
+  } : stoppedEarly ? { linesTruncated: true } : {};
+  if (hasMore && selected.length === 0) {
+    const location = offset > totalLines + (lineHasChars ? 1 : 0)
+      ? ` before reaching line ${target}`
+      : ` before displaying more of line ${offset}`;
+    return {
+      output: `${headerPath}: ${reason}${location}.${continuation}`,
+      isError: false,
+      rawOutput: { path: filePath, lines: null, offset, ...extra },
+    };
+  }
+  if (totalLines === 0 && selected.length === 0) {
     return { output: `${display}: empty file (0 lines)`, isError: false, rawOutput: { path: filePath, lines: 0 } };
   }
-  if (offset > totalLines) {
+  if (offset > totalLines && selected.length === 0) {
     return {
-      output: `${display} has ${totalLines} lines; offset ${offset} is past the end.`,
+      output: `${display} has ${totalLines} lines; offset ${target} is past the end.`,
       isError: false,
       rawOutput: { path: filePath, lines: totalLines },
     };
   }
-  const endIndex = Math.min(totalLines, offset - 1 + limit);
-  const width = String(endIndex).length;
-  const chunks: string[] = [];
-  let totalChars = 0;
-  let lastShown = offset - 1;
-  let outputLimitLine = omittedSelectedLine;
-  const marker = " … (line truncated)";
-  for (const line of selected) {
-    const prefix = `${String(line.lineNumber).padStart(width, " ")} | `;
-    const separator = chunks.length > 0 ? 1 : 0;
-    const availableText = MAX_MODEL_OUTPUT_CHARS - totalChars - separator - prefix.length;
-    if (availableText <= 0) {
-      if (outputLimitLine === undefined || line.lineNumber < outputLimitLine) {
-        outputLimitLine = line.lineNumber;
-      }
-      break;
-    }
-    const clipped = line.clipped || line.text.length > availableText;
-    let suffix = "";
-    let textLimit = availableText;
-    if (clipped) {
-      if (availableText > marker.length) {
-        suffix = marker;
-        textLimit = availableText - marker.length;
-      }
-      if (outputLimitLine === undefined || line.lineNumber < outputLimitLine) {
-        outputLimitLine = line.lineNumber;
-      }
-    }
-    const text = line.text.slice(0, Math.max(0, textLimit));
-    const rendered = `${prefix}${text}${suffix}`;
-    chunks.push(rendered);
-    totalChars += rendered.length + separator;
-    lastShown = line.lineNumber;
-  }
-  if (outputLimitLine !== undefined) {
-    chunks.push(`... (output limit reached at line ${outputLimitLine})`);
-  }
-  const header = stoppedEarly
-    ? `${display} (lines ${offset}-${lastShown}+; file exceeds ${Math.round(MAX_LINE_COUNT_FILE_BYTES / (1024 * 1024))} MB, stopped early)`
-    : `${display} (lines ${offset}-${lastShown} of ${totalLines})`;
+  const lastShown = selected.at(-1)?.lineNumber ?? offset - 1;
+  const width = String(lastShown).length;
+  const continuationLabel = scanLimitReached
+    ? "line may continue; use the cursor to read more"
+    : "line continues; use the cursor to read more";
+  const chunks = selected.map((line) =>
+    `${String(line.lineNumber).padStart(width, " ")} | ${line.text}${line.clipped ? ` … (${continuationLabel})` : ""}`);
+  const resume = continuedLine && offset === completeLines + 1 ? `; resumed line ${offset}` : "";
+  const header = hasMore
+    ? `${headerPath} (lines ${offset}-${lastShown}+${resume}; ${reason}).${continuation}`
+    : stoppedEarly
+      ? `${display} (lines ${offset}-${lastShown}+${resume}; file exceeds ${Math.round(MAX_LINE_COUNT_FILE_BYTES / (1024 * 1024))} MB, stopped early)`
+      : `${display} (lines ${offset}-${lastShown} of ${totalLines}${resume})`;
   return {
     output: `${header}\n${chunks.join("\n")}`,
     isError: false,
     rawOutput: {
       path: filePath,
-      lines: stoppedEarly ? null : totalLines,
-      ...(stoppedEarly ? { linesTruncated: true } : {}),
+      lines: hasMore || stoppedEarly ? null : totalLines,
+      ...extra,
       offset,
       endLine: lastShown,
     },
@@ -1245,7 +1420,10 @@ function workspaceRootForPath(
 ): string {
   const root = [...context.workspace.roots]
     .sort((left, right) => right.length - left.length)
-    .find((candidate) => targetPath === candidate || targetPath.startsWith(`${candidate}${path.sep}`));
+    .find((candidate) => {
+      const relative = path.relative(candidate, targetPath);
+      return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+    });
   if (root !== undefined) return root;
   if (context.workspace.allowOutsideRoots) {
     const start = isDirectory ? targetPath : path.dirname(targetPath);
@@ -1504,7 +1682,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     throw new Error(`${displayRoot} is neither a file nor a directory.`);
   }
   const workspaceRoot = workspaceRootForPath(context, startPath, stat.isDirectory());
-  let regex: RegExp;
+  let regex: ReturnType<typeof compilePathGlob>;
   try {
     regex = compilePathGlob(pattern);
   } catch (error) {
@@ -2659,27 +2837,19 @@ async function runShellCommand(
     const appendOutput = (stream: "stdout" | "stderr", text: string): void => {
       if (text.length === 0) return;
       if (stream === "stdout") {
-        if (stdout.length >= maxStreamChars) {
-          stdoutTruncated = true;
-          return;
-        }
+        if (!stdoutTruncated) context.onOutput?.("stdout", text.slice(0, 4000));
         stdout += text;
         if (stdout.length > maxStreamChars) {
-          stdout = stdout.slice(0, maxStreamChars);
+          stdout = stdout.slice(-maxStreamChars);
           stdoutTruncated = true;
         }
-        context.onOutput?.("stdout", text.slice(0, 4000));
       } else {
-        if (stderr.length >= maxStreamChars) {
-          stderrTruncated = true;
-          return;
-        }
+        if (!stderrTruncated) context.onOutput?.("stderr", text.slice(0, 4000));
         stderr += text;
         if (stderr.length > maxStreamChars) {
-          stderr = stderr.slice(0, maxStreamChars);
+          stderr = stderr.slice(-maxStreamChars);
           stderrTruncated = true;
         }
-        context.onOutput?.("stderr", text.slice(0, 4000));
       }
     };
     child.stdout?.on("data", (chunk: Buffer | string) => {
@@ -2696,8 +2866,8 @@ async function runShellCommand(
       appendOutput("stdout", stdoutDecoder.end());
       appendOutput("stderr", stderrDecoder.end());
       const exitCode = code ?? (closeSignal ? 128 : null);
-      const stdoutText = truncateMiddle(stdout, 20_000);
-      const stderrText = truncateMiddle(stderr, 20_000);
+      const stdoutText = stdoutTruncated ? stdout.slice(-20_000) : truncateMiddle(stdout, 20_000);
+      const stderrText = stderrTruncated ? stderr.slice(-20_000) : truncateMiddle(stderr, 20_000);
       const lines: string[] = [];
       if (timedOut) {
         lines.push(`Error: Command timed out after ${timeoutMs} ms and was terminated.`);
@@ -2707,8 +2877,8 @@ async function runShellCommand(
         lines.push(`Error: Could not start shell: ${spawnError.message}`);
       }
       lines.push(`exit code: ${exitCode === null ? "unknown" : exitCode}`);
-      lines.push(`stdout:\n${stdoutText || "(empty)"}${stdoutTruncated ? "\n(stdout truncated)" : ""}`);
-      lines.push(`stderr:\n${stderrText || "(empty)"}${stderrTruncated ? "\n(stderr truncated)" : ""}`);
+      lines.push(`stdout:\n${stdoutText || "(empty)"}${stdoutTruncated ? "\n(earlier stdout truncated)" : ""}`);
+      lines.push(`stderr:\n${stderrText || "(empty)"}${stderrTruncated ? "\n(earlier stderr truncated)" : ""}`);
       const output = truncateMiddle(lines.join("\n"), MAX_MODEL_OUTPUT_CHARS);
       const isError = timedOut || aborted || spawnError !== undefined || exitCode !== 0;
       finish({
@@ -2717,8 +2887,8 @@ async function runShellCommand(
         rawOutput: {
           exitCode,
           timedOut,
-          stdout: truncateMiddle(stdout, 10_000),
-          stderr: truncateMiddle(stderr, 10_000),
+          stdout: stdoutTruncated ? stdout.slice(-10_000) : truncateMiddle(stdout, 10_000),
+          stderr: stderrTruncated ? stderr.slice(-10_000) : truncateMiddle(stderr, 10_000),
           ...(spawnError === undefined ? {} : { error: spawnError.message }),
         },
       });
@@ -2910,12 +3080,6 @@ function attrValue(attrs: string, name: string): string | undefined {
   return decodeHtmlEntities(match[1] ?? match[2] ?? match[3] ?? "");
 }
 
-function stripDangerousHtmlBlocks(html: string): string {
-  return html
-    .replace(/<!--[\s\S]*?-->/gu, "")
-    .replace(/<(script|style|noscript|svg|template)\b[^>]*>[\s\S]*?<\/\1>/giu, "");
-}
-
 function normalizeHtmlLines(text: string): string {
   return text
     .replace(/\r\n?/gu, "\n")
@@ -2927,41 +3091,113 @@ function normalizeHtmlLines(text: string): string {
     .trim();
 }
 
-function htmlToPlainText(html: string): string {
-  const stripped = stripDangerousHtmlBlocks(html)
-    .replace(/<br\s*\/?>/giu, "\n")
-    .replace(/<li\b[^>]*>/giu, "- ")
-    .replace(/<\/(p|div|li|tr|h[1-6]|section|article|header|footer|blockquote)>/giu, "\n")
-    .replace(/<[^>]+>/gu, " ");
-  return normalizeHtmlLines(decodeHtmlEntities(stripped));
+function htmlAttribute(attrs: string, wanted: string): string | undefined {
+  let index = 0;
+  while (index < attrs.length) {
+    while (index < attrs.length && /[\s/]/u.test(attrs[index]!)) index++;
+    const start = index;
+    while (index < attrs.length && !/[\s=/>]/u.test(attrs[index]!)) index++;
+    if (start === index) { index++; continue; }
+    const name = attrs.slice(start, index).toLowerCase();
+    while (index < attrs.length && /\s/u.test(attrs[index]!)) index++;
+    if (attrs[index] !== "=") continue;
+    index++;
+    while (index < attrs.length && /\s/u.test(attrs[index]!)) index++;
+    const quote = attrs[index] === '"' || attrs[index] === "'" ? attrs[index++] : undefined;
+    const valueStart = index;
+    if (quote !== undefined) while (index < attrs.length && attrs[index] !== quote) index++;
+    else while (index < attrs.length && !/[\s>]/u.test(attrs[index]!)) index++;
+    const value = attrs.slice(valueStart, index);
+    if (quote !== undefined && index < attrs.length) index++;
+    if (name === wanted) return decodeHtmlEntities(value);
+  }
+  return undefined;
 }
 
-function htmlToMarkdown(html: string): string {
-  let text = stripDangerousHtmlBlocks(html);
-  text = text.replace(/<img\b([^>]*)>/giu, (_match, attrs: string) => {
-    const source = attrValue(attrs, "src") ?? "";
-    const alt = attrValue(attrs, "alt") ?? "";
-    return source.length > 0 ? `![${alt}](${source})` : "";
-  });
-  text = text.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/giu, (_match, attrs: string, inner: string) => {
-    const href = attrValue(attrs, "href") ?? "";
-    const label = inner.replace(/<[^>]+>/gu, " ").replace(/\s+/gu, " ").trim();
-    return href.length > 0 ? `[${label || href}](${href})` : label;
-  });
-  text = text.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/giu, (_match, level: string, inner: string) => {
-    const cleaned = inner.replace(/<[^>]+>/gu, " ").replace(/\s+/gu, " ").trim();
-    return `\n\n${"#".repeat(Number(level))} ${cleaned}\n\n`;
-  });
-  text = text
-    .replace(/<(strong|b)\b[^>]*>([\s\S]*?)<\/\1>/giu, "**$2**")
-    .replace(/<(em|i)\b[^>]*>([\s\S]*?)<\/\1>/giu, "*$2*")
-    .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/giu, "`$1`")
-    .replace(/<li\b[^>]*>/giu, "\n- ")
-    .replace(/<br\s*\/?>/giu, "\n")
-    .replace(/<\/(p|div|section|article|header|footer|blockquote|tr|li)>/giu, "\n\n")
-    .replace(/<[^>]+>/gu, " ");
-  return normalizeHtmlLines(decodeHtmlEntities(text));
+function renderHtml(html: string, markdown: boolean): string {
+  type Frame = { name: string; parts: string[]; href?: string };
+  const frames: Frame[] = [{ name: "root", parts: [] }];
+  const append = (value: string): void => { frames[frames.length - 1]!.parts.push(value); };
+  const finish = (): void => {
+    const frame = frames.pop()!;
+    const inner = frame.parts.join("");
+    const cleaned = inner.replace(/\s+/gu, " ").trim();
+    let rendered = inner;
+    if (frame.name === "a") rendered = frame.href ? `[${cleaned || frame.href}](${frame.href})` : cleaned;
+    else if (/^h[1-6]$/u.test(frame.name)) rendered = `\n\n${"#".repeat(Number(frame.name[1]))} ${cleaned}\n\n`;
+    else if (frame.name === "strong" || frame.name === "b") rendered = `**${inner}**`;
+    else if (frame.name === "em" || frame.name === "i") rendered = `*${inner}*`;
+    else if (frame.name === "code") rendered = `\`${inner}\``;
+    append(rendered);
+  };
+  let pos = 0;
+  while (pos < html.length) {
+    const open = html.indexOf("<", pos);
+    if (open < 0) { append(html.slice(pos)); break; }
+    append(html.slice(pos, open));
+    if (html.startsWith("<!--", open)) {
+      const end = html.indexOf("-->", open + 4);
+      if (end < 0) break;
+      pos = end + 3;
+      continue;
+    }
+    let end = open + 1;
+    let quote = "";
+    for (; end < html.length; end++) {
+      const char = html[end]!;
+      if (quote.length > 0) { if (char === quote) quote = ""; }
+      else if (char === '"' || char === "'") quote = char;
+      else if (char === ">") break;
+    }
+    if (end >= html.length) { append(html.slice(open)); break; }
+    const tag = html.slice(open + 1, end);
+    pos = end + 1;
+    let tagIndex = 0;
+    while (tagIndex < tag.length && /\s/u.test(tag[tagIndex]!)) tagIndex++;
+    const closing = tag[tagIndex] === "/";
+    if (closing) {
+      tagIndex++;
+      while (tagIndex < tag.length && /\s/u.test(tag[tagIndex]!)) tagIndex++;
+    }
+    if (tagIndex >= tag.length || !/[a-z]/iu.test(tag[tagIndex]!)) continue;
+    const nameStart = tagIndex++;
+    while (tagIndex < tag.length && /[a-z0-9-]/iu.test(tag[tagIndex]!)) tagIndex++;
+    const name = tag.slice(nameStart, tagIndex).toLowerCase();
+    const attrs = tag.slice(tagIndex);
+    if (!closing && ["script", "style", "noscript", "svg", "template"].includes(name)) {
+      const close = new RegExp(`<\\/\\s*${name}\\s*>`, "giu");
+      close.lastIndex = pos;
+      const found = close.exec(html);
+      if (found === null) break;
+      pos = close.lastIndex;
+      continue;
+    }
+    if (!closing && name === "br") { append("\n"); continue; }
+    if (!closing && name === "li") { append(markdown ? "\n- " : "- "); continue; }
+    if (markdown && !closing && name === "img") {
+      const source = htmlAttribute(attrs, "src") ?? "";
+      if (source.length > 0) append(`![${htmlAttribute(attrs, "alt") ?? ""}](${source})`);
+      continue;
+    }
+    const paired = name === "a" || /^h[1-6]$/u.test(name) || ["strong", "b", "em", "i", "code"].includes(name);
+    if (markdown && paired) {
+      if (!closing && frames.length < 32) {
+        frames.push({ name, parts: [], ...(name === "a" ? { href: htmlAttribute(attrs, "href") } : {}) });
+      } else if (closing) {
+        const index = frames.findLastIndex((frame) => frame.name === name);
+        if (index > 0) while (frames.length > index) finish();
+      }
+      continue;
+    }
+    if (closing && ["p", "div", "li", "tr", "section", "article", "header", "footer", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6"].includes(name)) append(markdown ? "\n\n" : "\n");
+    else append(" ");
+  }
+  while (frames.length > 1) finish();
+  return normalizeHtmlLines(decodeHtmlEntities(frames[0]!.parts.join("")));
 }
+
+function htmlToPlainText(html: string): string { return renderHtml(html, false); }
+function htmlToMarkdown(html: string): string { return renderHtml(html, true); }
 
 const MAX_WEB_RESPONSE_CHARS = 2_000_000;
 const MAX_WEB_REDIRECTS = 10;

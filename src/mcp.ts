@@ -29,6 +29,10 @@ const MAX_ACP_TEXT = 24_000;
 const MAX_MCP_IMAGE_BYTES = 20 * 1024 * 1024;
 // Leave room for several maximum-sized images while bounding a single message.
 const MAX_MCP_MESSAGE_CHARS = 128 * 1024 * 1024;
+const MAX_MCP_RAW_OUTPUT_CHARS = 48_000;
+const MAX_MCP_ACP_TEXT_CHARS = 48_000;
+const MAX_MCP_RESULT_IMAGE_CHARS = Math.ceil((40 * 1024 * 1024) / 3) * 4;
+const MAX_MCP_ACP_BLOCKS = 100;
 
 function checkMcpImage(data: string, mimeType: string): string | undefined {
   if (!isValidAttachmentData(data)) {
@@ -373,6 +377,30 @@ async function readSseEvents(
     } catch {
       // The stream may already be closed.
     }
+  }
+}
+
+async function readBoundedResponseText(response: Response, maxChars = MAX_MCP_MESSAGE_CHARS): Promise<string> {
+  if (response.body === null) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const chunks: string[] = [];
+  let chars = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const chunk = decoder.decode(value, { stream: true });
+      chars += chunk.length;
+      if (chars > maxChars) throw new Error("MCP response exceeded the maximum message size.");
+      chunks.push(chunk);
+    }
+    const tail = decoder.decode();
+    if (chars + tail.length > maxChars) throw new Error("MCP response exceeded the maximum message size.");
+    chunks.push(tail);
+    return chunks.join("");
+  } finally {
+    try { await reader.cancel(); } catch { /* The stream may already be closed. */ }
   }
 }
 
@@ -916,7 +944,7 @@ abstract class McpConnectionBase {
     return await this.runInteractive(signal, elicit, async () => {
       const result = await this.request("tools/call", { name: toolName, arguments: args },
         { signal, ...(scope === undefined ? {} : { scope }) });
-      return convertMcpCallResult(result, toolName);
+      return boundMcpOutcome(convertMcpCallResult(result, toolName));
     });
   }
 
@@ -1300,7 +1328,7 @@ class McpHttpConnection extends McpConnectionBase {
       signal,
     });
     if (!response.ok) {
-      const detail = (await response.text().catch(() => "")).slice(0, 500);
+      const detail = (await readBoundedResponseText(response, 4096).catch(() => "")).slice(0, 500);
       throw new Error(
         `MCP server "${this.name}" returned HTTP ${response.status}${detail.trim().length > 0 ? `: ${detail.trim()}` : ""}`,
       );
@@ -1331,10 +1359,10 @@ class McpHttpConnection extends McpConnectionBase {
       return;
     }
     if (response.status === 202 || response.status === 204) {
-      await response.text().catch(() => "");
+      await readBoundedResponseText(response);
       return;
     }
-    const text = await response.text();
+    const text = await readBoundedResponseText(response);
     if (contentType.includes("json") || text.trim().startsWith("{") || text.trim().startsWith("[")) {
       this.handlePayloadText(text);
     }
@@ -1375,7 +1403,7 @@ class McpHttpConnection extends McpConnectionBase {
     });
     const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
     if (response.status === 405 || response.status === 501) {
-      await response.text().catch(() => "");
+      await readBoundedResponseText(response, 4096).catch(() => "");
       return "unsupported";
     }
     if (!response.ok || !contentType.includes("text/event-stream")) {
@@ -1403,6 +1431,7 @@ class McpSseConnection extends McpConnectionBase {
   private readonly endpointReady: Promise<void>;
   private resolveEndpoint: () => void = () => {};
   private rejectEndpoint: (error: Error) => void = () => {};
+  private readonly requestControllers = new Map<number, AbortController>();
 
   constructor(
     spec: McpSseServerSpec,
@@ -1456,7 +1485,7 @@ class McpSseConnection extends McpConnectionBase {
         signal: this.closeController.signal,
       });
       if (!response.ok) {
-        const detail = (await response.text().catch(() => "")).slice(0, 500);
+        const detail = (await readBoundedResponseText(response, 4096).catch(() => "")).slice(0, 500);
         throw new Error(
           `MCP server "${this.name}" SSE endpoint returned HTTP ${response.status}${detail.trim().length > 0 ? `: ${detail.trim()}` : ""}`,
         );
@@ -1493,12 +1522,23 @@ class McpSseConnection extends McpConnectionBase {
     }
   }
 
+  protected override onPendingAborted(id: number): void {
+    const controller = this.requestControllers.get(id);
+    if (controller !== undefined) {
+      this.requestControllers.delete(id);
+      controller.abort();
+    }
+  }
+
   protected sendJson(message: unknown): void {
     if (this.exited) throw new Error(`MCP server "${this.name}" is closed.`);
     const requestId = requestMessageId(message);
+    const controller = requestId === undefined ? undefined : new AbortController();
+    if (requestId !== undefined && controller !== undefined) this.requestControllers.set(requestId, controller);
     void (async () => {
       try {
         await this.endpointReady;
+        if (controller?.signal.aborted || (requestId !== undefined && !this.hasPendingRequest(requestId))) return;
         if (this.exited || this.endpointUrl === undefined) {
           throw new Error(`MCP server "${this.name}" is closed.`);
         }
@@ -1507,30 +1547,35 @@ class McpSseConnection extends McpConnectionBase {
           redirect: "manual",
           headers: this.buildHeaders(true),
           body: JSON.stringify(message),
-          signal: this.closeController.signal,
+          signal: controller === undefined
+            ? AbortSignal.any([this.closeController.signal, AbortSignal.timeout(HANDSHAKE_TIMEOUT_MS)])
+            : AbortSignal.any([this.closeController.signal, controller.signal]),
         });
         if (!response.ok) {
-          const detail = (await response.text().catch(() => "")).slice(0, 500);
+          const detail = (await readBoundedResponseText(response, 4096).catch(() => "")).slice(0, 500);
           throw new Error(
             `MCP server "${this.name}" message endpoint returned HTTP ${response.status}${detail.trim().length > 0 ? `: ${detail.trim()}` : ""}`,
           );
         }
-        const text = await response.text().catch(() => "");
+        const text = await readBoundedResponseText(response);
         const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
         if (contentType.includes("json") || text.trim().startsWith("{") || text.trim().startsWith("[")) {
           this.handlePayloadText(text);
         }
       } catch (error) {
-        if (this.closeController.signal.aborted) return;
+        if (this.closeController.signal.aborted || controller?.signal.aborted) return;
         const reason = error instanceof Error ? error : new Error(String(error));
         this.log?.(`MCP server "${this.name}" SSE write failed: ${errorMessage(reason)}`);
         if (requestId !== undefined) this.rejectPending(requestId, reason);
+      } finally {
+        if (requestId !== undefined && this.requestControllers.get(requestId) === controller) this.requestControllers.delete(requestId);
       }
     })();
   }
 
   protected closeTransport(): void {
     // Aborting closeController stops the SSE fetch.
+    this.requestControllers.clear();
   }
 }
 
@@ -1544,6 +1589,99 @@ function createConnection(
   if (spec.transport === "http") return new McpHttpConnection(spec, log, options);
   if (spec.transport === "sse") return new McpSseConnection(spec, log, options);
   return new McpStdioConnection(spec as McpStdioServerSpec, cwd, log, options);
+}
+
+function boundMcpRawOutput(value: unknown): unknown {
+  let budget = MAX_MCP_RAW_OUTPUT_CHARS;
+  const seen = new WeakSet<object>();
+  const visit = (item: unknown, depth: number): unknown => {
+    if (budget <= 0 || depth > 20) return "[truncated]";
+    if (typeof item === "string") {
+      const allowed = Math.max(0, budget);
+      budget -= Math.min(item.length, allowed) + 4;
+      return item.length > allowed ? `${item.slice(0, Math.max(0, allowed - 15))}...[truncated]` : item;
+    }
+    if (item === null || typeof item !== "object") { budget -= 16; return item; }
+    if (seen.has(item)) return "[circular]";
+    seen.add(item);
+    if (Array.isArray(item)) {
+      const result: unknown[] = [];
+      for (const entry of item) {
+        if (budget <= 0 || result.length >= 1000) { result.push("[truncated]"); break; }
+        budget -= 2;
+        result.push(visit(entry, depth + 1));
+      }
+      seen.delete(item);
+      return result;
+    }
+    const result: Record<string, unknown> = {};
+    let count = 0;
+    for (const key in item) {
+      if (!Object.hasOwn(item, key)) continue;
+      if (budget <= 0 || count++ >= 1000 || key.length > budget) { result._truncated = true; break; }
+      budget -= key.length + 4;
+      Object.defineProperty(result, key, { value: visit((item as Record<string, unknown>)[key], depth + 1), enumerable: true, writable: true, configurable: true });
+    }
+    seen.delete(item);
+    return result;
+  };
+  const bounded = visit(value, 0);
+  const serialized = JSON.stringify(bounded);
+  if (serialized === undefined || serialized.length <= MAX_MCP_RAW_OUTPUT_CHARS) return bounded;
+  // The preview is itself a JSON string, so quotes, backslashes and control
+  // characters can expand again when the result is persisted.
+  let low = 0;
+  let high = Math.min(serialized.length, MAX_MCP_RAW_OUTPUT_CHARS);
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    const candidate = { truncated: true, preview: serialized.slice(0, middle) };
+    if (JSON.stringify(candidate).length <= MAX_MCP_RAW_OUTPUT_CHARS) low = middle;
+    else high = middle - 1;
+  }
+  return { truncated: true, preview: serialized.slice(0, low) };
+}
+
+function boundMcpOutcome(outcome: McpCallOutcome): McpCallOutcome {
+  let imageChars = 0;
+  let imagesOmitted = false;
+  const images = outcome.images?.filter((image) => {
+    if (imageChars + image.data.length > MAX_MCP_RESULT_IMAGE_CHARS) { imagesOmitted = true; return false; }
+    imageChars += image.data.length;
+    return true;
+  });
+  let acpImageChars = 0;
+  let acpTextChars = 0;
+  let contentOmitted = false;
+  const acpContent: ToolContent[] = [];
+  for (const block of outcome.acpContent ?? []) {
+    if (acpContent.length >= MAX_MCP_ACP_BLOCKS) { contentOmitted = true; break; }
+    if (block.type === "content" && block.content.type === "image") {
+      if (acpImageChars + block.content.data.length > MAX_MCP_RESULT_IMAGE_CHARS) { contentOmitted = true; continue; }
+      acpImageChars += block.content.data.length;
+      acpContent.push(block);
+    } else if (block.type === "content" && block.content.type === "text") {
+      const remaining = MAX_MCP_ACP_TEXT_CHARS - acpTextChars;
+      if (remaining <= 0) { contentOmitted = true; continue; }
+      const text = block.content.text.slice(0, remaining);
+      if (text.length < block.content.text.length) contentOmitted = true;
+      acpTextChars += text.length;
+      acpContent.push({ type: "content", content: { type: "text", text } });
+    } else {
+      // Direct MCP conversion produces content blocks; do not persist unbounded extras.
+      contentOmitted = true;
+    }
+  }
+  if (contentOmitted) acpContent.push({ type: "content", content: { type: "text", text: "[Additional MCP content omitted due to result limits.]" } });
+  const text = imagesOmitted
+    ? truncateMiddle(`${outcome.text}\n[Additional MCP images omitted due to result limits.]`, MAX_MODEL_TOOL_TEXT)
+    : outcome.text;
+  return {
+    ...outcome,
+    text,
+    ...(outcome.rawOutput === undefined ? {} : { rawOutput: boundMcpRawOutput(outcome.rawOutput) }),
+    ...(outcome.acpContent === undefined ? {} : { acpContent }),
+    ...(outcome.images === undefined ? {} : { images }),
+  };
 }
 
 function convertMcpCallResult(rawResult: unknown, toolName: string): McpCallOutcome {
@@ -1646,7 +1784,7 @@ function convertMcpCallResult(rawResult: unknown, toolName: string): McpCallOutc
 
 function textOutcome(text: string, rawOutput?: unknown, isError = false): McpCallOutcome {
   const bounded = truncateMiddle(text, MAX_MODEL_TOOL_TEXT);
-  return {
+  return boundMcpOutcome({
     text: bounded,
     isError,
     rawOutput: rawOutput ?? { text: truncateMiddle(bounded, 10_000) },
@@ -1656,7 +1794,7 @@ function textOutcome(text: string, rawOutput?: unknown, isError = false): McpCal
         content: { type: "text", text: truncateMiddle(bounded, MAX_ACP_TEXT) },
       },
     ],
-  };
+  });
 }
 
 function convertResourceReadResult(rawResult: unknown, uri: string): McpCallOutcome {
@@ -2071,7 +2209,7 @@ export class McpManager {
             "resources",
           );
           const rawResult = await connection.readResource(uri, signal, scope, elicit);
-          return convertResourceReadResult(rawResult, uri);
+          return boundMcpOutcome(convertResourceReadResult(rawResult, uri));
         },
       });
     }
@@ -2172,7 +2310,7 @@ export class McpManager {
             "prompts",
           );
           const rawResult = await connection.getPrompt(name, promptArguments, signal, scope, elicit);
-          return convertPromptResult(rawResult, name);
+          return boundMcpOutcome(convertPromptResult(rawResult, name));
         },
       });
     }

@@ -15,7 +15,7 @@ export interface WorkspaceFileEntry {
 
 export interface IgnoreRule {
   base: string;
-  regex: RegExp;
+  regex: GlobMatcher;
   dirOnly: boolean;
   negated: boolean;
 }
@@ -24,58 +24,104 @@ function toPosix(value: string): string {
   return value.split(path.sep).join("/");
 }
 
-function escapeRegexCharacter(character: string): string {
-  return /[\\^$.*+?()[\]{}|]/u.test(character) ? `\\${character}` : character;
-}
+interface GlobMatcher { test(value: string): boolean }
+type GlobToken = { kind: "literal"; value: string } | { kind: "class"; regex: RegExp } |
+  { kind: "star" } | { kind: "globstar" } | { kind: "globstarSlash" } | { kind: "any" };
+const MAX_GLOB_PATTERN_CHARS = 4096;
+const MAX_GLOB_MATCH_WORK = 2_000_000;
+class GlobLimitError extends Error {}
 
-function globToRegexFragment(pattern: string): string {
-  let output = "";
+function tokenizeGlob(pattern: string): GlobToken[] {
+  if (pattern.length > MAX_GLOB_PATTERN_CHARS) throw new GlobLimitError("Glob pattern is too long.");
+  const tokens: GlobToken[] = [];
+  const characters = Array.from(pattern);
   let index = 0;
-  while (index < pattern.length) {
-    const character = pattern[index]!;
-    if (character === "\\" && index + 1 < pattern.length) {
-      output += escapeRegexCharacter(pattern[index + 1]!);
+  while (index < characters.length) {
+    const character = characters[index]!;
+    if (character === "\\" && index + 1 < characters.length) {
+      tokens.push({ kind: "literal", value: characters[index + 1]! });
       index += 2;
       continue;
     }
     if (character === "*") {
-      if (pattern[index + 1] === "*") {
-        while (pattern[index + 1] === "*") index += 1;
-        if (pattern[index + 1] === "/") {
-          output += "(?:.*/)?";
+      if (characters[index + 1] === "*") {
+        while (characters[index + 1] === "*") index += 1;
+        if (characters[index + 1] === "/") {
+          tokens.push({ kind: "globstarSlash" });
           index += 1;
         } else {
-          output += ".*";
+          tokens.push({ kind: "globstar" });
         }
       } else {
-        output += "[^/]*";
+        tokens.push({ kind: "star" });
       }
       index += 1;
       continue;
     }
     if (character === "?") {
-      output += "[^/]";
+      tokens.push({ kind: "any" });
       index += 1;
       continue;
     }
     if (character === "[") {
-      const close = pattern.indexOf("]", index + 1);
+      const close = characters.indexOf("]", index + 1);
       if (close >= 0) {
-        let content = pattern.slice(index + 1, close);
+        let content = characters.slice(index + 1, close).join("");
         if (content.startsWith("!")) content = `^${content.slice(1)}`;
         content = content.replace(/\\/gu, "\\\\");
-        output += `[${content}]`;
+        tokens.push({ kind: "class", regex: new RegExp(`^[${content}]$`, "u") });
         index = close + 1;
         continue;
       }
     }
-    output += escapeRegexCharacter(character);
+    tokens.push({ kind: "literal", value: character });
     index += 1;
   }
-  return output;
+  return tokens;
 }
 
-export function compilePathGlob(pattern: string): RegExp {
+function compileGlobPatterns(patterns: readonly string[]): GlobMatcher {
+  const variants = patterns.map(tokenizeGlob);
+  return { test(value: string): boolean {
+    const chars = Array.from(value);
+    const work = variants.reduce((total, tokens) => total + tokens.length * (chars.length + 1), 0);
+    if (work > MAX_GLOB_MATCH_WORK) throw new GlobLimitError("Glob pattern is too complex for this path.");
+    for (const tokens of variants) {
+      let previous = new Uint8Array(chars.length + 1);
+      previous[0] = 1;
+      for (const token of tokens) {
+        const next = new Uint8Array(chars.length + 1);
+        if (token.kind === "star" || token.kind === "globstar") {
+          next[0] = previous[0]!;
+          for (let i = 0; i < chars.length; i++) {
+            const matches = token.kind === "star" ? chars[i] !== "/" : !/[\n\r\u2028\u2029]/u.test(chars[i]!);
+            next[i + 1] = previous[i + 1]! || (matches && next[i] !== 0) ? 1 : 0;
+          }
+        } else if (token.kind === "globstarSlash") {
+          next.set(previous);
+          let active = false;
+          for (let i = 0; i < chars.length; i++) {
+            active ||= previous[i] !== 0;
+            if (/[\n\r\u2028\u2029]/u.test(chars[i]!)) active = false;
+            else if (chars[i] === "/" && active) next[i + 1] = 1;
+          }
+        } else {
+          for (let i = 0; i < chars.length; i++) {
+            const matches = token.kind === "literal" ? token.value === chars[i] :
+              token.kind === "any" ? chars[i] !== "/" : token.regex.test(chars[i]!);
+            if (previous[i] !== 0 && matches) next[i + 1] = 1;
+          }
+        }
+        previous = next;
+      }
+      if (previous[chars.length] !== 0) return true;
+    }
+    return false;
+  } };
+}
+
+export function compilePathGlob(pattern: string): GlobMatcher {
+  if (pattern.length > MAX_GLOB_PATTERN_CHARS) throw new GlobLimitError("Glob pattern is too long.");
   const normalized = pattern.replace(/\\/gu, "/").replace(/^\.\//u, "");
   const expand = (value: string, depth: number): string[] => {
     if (depth > 4) return [value];
@@ -104,24 +150,26 @@ export function compilePathGlob(pattern: string): RegExp {
     const expanded: string[] = [];
     for (const part of parts) {
       expanded.push(...expand(`${prefix}${part}${suffix}`, depth + 1));
+      if (expanded.length >= 100) break;
     }
     return expanded.slice(0, 100);
   };
   const variants = expand(normalized, 0);
-  return new RegExp(`^(?:${variants.map((variant) => globToRegexFragment(variant)).join("|")})$`, "u");
+  return compileGlobPatterns(variants);
 }
 
 function parseIgnoreFile(text: string, base: string): IgnoreRule[] {
   const rules: IgnoreRule[] = [];
   for (const rawLine of text.replace(/\r\n/gu, "\n").split("\n")) {
     if (rawLine.length === 0 || rawLine.startsWith("#")) continue;
-    let line = rawLine;
-    while (/[ \t]$/u.test(line)) {
+    let end = rawLine.length;
+    while (end > 0 && (rawLine[end - 1] === " " || rawLine[end - 1] === "\t")) {
       let backslashes = 0;
-      for (let index = line.length - 2; index >= 0 && line[index] === "\\"; index--) backslashes++;
+      for (let index = end - 2; index >= 0 && rawLine[index] === "\\"; index--) backslashes++;
       if (backslashes % 2 === 1) break;
-      line = line.slice(0, -1);
+      end--;
     }
+    let line = rawLine.slice(0, end);
     if (line.length === 0) continue;
     let negated = false;
     if (line.startsWith("!")) {
@@ -143,14 +191,11 @@ function parseIgnoreFile(text: string, base: string): IgnoreRule[] {
     }
     if (line.length === 0) continue;
     const hasSlash = line.includes("/");
-    const body = globToRegexFragment(line);
-    let regex: RegExp;
+    let regex: GlobMatcher;
     try {
-      regex =
-        anchored || hasSlash
-          ? new RegExp(`^${body}$`, "u")
-          : new RegExp(`^(?:.*/)?${body}$`, "u");
-    } catch {
+      regex = compileGlobPatterns([anchored || hasSlash ? line : `**/${line}`]);
+    } catch (error) {
+      if (error instanceof GlobLimitError) throw error;
       continue;
     }
     rules.push({ base, regex, dirOnly, negated });
@@ -162,7 +207,8 @@ async function readIgnoreFile(filePath: string, base: string): Promise<IgnoreRul
   try {
     const text = await fs.promises.readFile(filePath, "utf8");
     return parseIgnoreFile(text, base);
-  } catch {
+  } catch (error) {
+    if (error instanceof GlobLimitError) throw error;
     return [];
   }
 }
@@ -176,7 +222,8 @@ export function readIgnoreFileSync(filePath: string, base: string): IgnoreRule[]
   try {
     const text = fs.readFileSync(filePath, "utf8");
     return parseIgnoreFile(text, base);
-  } catch {
+  } catch (error) {
+    if (error instanceof GlobLimitError) throw error;
     return [];
   }
 }
@@ -210,7 +257,7 @@ export async function* walkGitIgnoredFiles(
   const root = path.resolve(options.root);
   const start = path.resolve(startPath);
   const relativeStart = path.relative(root, start);
-  if (relativeStart.startsWith("..") || path.isAbsolute(relativeStart)) return;
+  if (relativeStart === ".." || relativeStart.startsWith(`..${path.sep}`) || path.isAbsolute(relativeStart)) return;
   const stats = await fs.promises.stat(start);
   const startIsDirectory = stats.isDirectory();
   const startDirectory = startIsDirectory ? start : path.dirname(start);

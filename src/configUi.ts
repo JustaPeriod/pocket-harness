@@ -9,6 +9,7 @@ import { ModelCatalog, type CatalogModel } from "./catalog.js";
 import { renderHtml } from "./configUiPage.js";
 import { streamChatCompletion } from "./llm.js";
 import {
+  MAX_TIMER_DELAY_MS,
   REASONING_EFFORTS,
   buildChildEnv,
   parseApiStyle,
@@ -1237,8 +1238,8 @@ function validateAndSanitizePatch(
   checkNumber("temperature", { min: 0, max: 2 });
   checkNumber("requestRetries", { integer: true, min: 0, max: 10 });
   checkNumber("requestRetryDelayMs", { integer: true, min: 0 });
-  checkNumber("requestTimeoutMs", { integer: true, min: 1000 });
-  checkNumber("shellTimeoutMs", { integer: true, min: 1000 });
+  checkNumber("requestTimeoutMs", { integer: true, min: 1000, max: MAX_TIMER_DELAY_MS });
+  checkNumber("shellTimeoutMs", { integer: true, min: 1000, max: MAX_TIMER_DELAY_MS });
   checkString("webSearchUrl");
 
   checkString("apiKeyHeader");

@@ -185,8 +185,9 @@ test("read, write, edit, list, and search tools handle normal and error paths", 
     fs.writeFileSync(path.join(root, "long-line.txt"), `${"x".repeat(60_000)}\nshort\n`);
     const longLine = await executeTool("read_file", { path: "long-line.txt", limit: 1 }, context);
     assert.equal(longLine.isError, false);
-    assert.match(longLine.output, /lines 1-1 of 2/);
-    assert.match(longLine.output, /line truncated/);
+    assert.match(longLine.output, /lines 1-1\+.*output limit reached/);
+    assert.match(longLine.output, /line continues; use the cursor to read more/);
+    assert.ok(longLine.rawOutput.nextCursor);
     const secondLine = await executeTool("read_file", { path: "long-line.txt", offset: 2, limit: 1 }, context);
     assert.equal(secondLine.isError, false);
     assert.match(secondLine.output, /lines 2-2 of 2/);
@@ -404,7 +405,8 @@ test("read_file stops early on huge files, search_files guards against catastrop
     fs.writeFileSync(hugeCrlfPath, `${"x".repeat(6 * 1024 * 1024)}\r\n`);
     const hugeCrlfRead = await executeTool("read_file", { path: "huge-crlf.log", offset: 1, limit: 1 }, context);
     assert.equal(hugeCrlfRead.isError, false);
-    assert.match(hugeCrlfRead.output, /lines 1-1 of 1/);
+    assert.match(hugeCrlfRead.output, /lines 1-1\+.*output limit reached/);
+    assert.ok(hugeCrlfRead.rawOutput.nextCursor);
 
     fs.writeFileSync(path.join(root, "evil.txt"), `${"a".repeat(30)}!\n`);
     const started = Date.now();

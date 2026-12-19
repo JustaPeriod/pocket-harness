@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { CompactBuffer } from "./context.js";
 import { APP_NAME } from "./version.js";
 
+export const MAX_TIMER_DELAY_MS = 24 * 24 * 60 * 60 * 1000;
 export const REASONING_EFFORTS = ["off", "low", "medium", "high", "xhigh", "max"] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 export type CompactionEffortSetting = "inherit" | ReasoningEffort;
@@ -804,9 +805,9 @@ export function loadConfig(): LoadedConfig {
     maxTokens: pickNumber("maxTokens", raw, issues, { integer: true, min: 1 }),
     temperature: pickNumber("temperature", raw, issues, { min: 0, max: 2 }),
     requestTimeoutMs:
-      pickNumber("requestTimeoutMs", raw, issues, { integer: true, min: 1000 }) ?? 180_000,
+      pickNumber("requestTimeoutMs", raw, issues, { integer: true, min: 1000, max: MAX_TIMER_DELAY_MS }) ?? 180_000,
     shellTimeoutMs:
-      pickNumber("shellTimeoutMs", raw, issues, { integer: true, min: 1000 }) ?? 120_000,
+      pickNumber("shellTimeoutMs", raw, issues, { integer: true, min: 1000, max: MAX_TIMER_DELAY_MS }) ?? 120_000,
     webSearchUrl:
       pickString("webSearchUrl", raw, issues) ?? "https://html.duckduckgo.com/html/?q={query}",
     allowLocalWebRequests: pickBoolean("allowLocalWebRequests", raw, issues) ?? false,
