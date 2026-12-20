@@ -167,6 +167,14 @@ test("core tracks usage and compacts old turns automatically and on /compact", a
       false,
     );
     assert.equal(session.historySummary, "AUTO SUMMARY: First question answered.");
+    assert.equal(session.lastCompaction?.trigger, "auto");
+    assert.equal(session.lastCompaction?.compactionCount, 1);
+    assert.equal(session.lastCompaction?.compactedMessageCount, 2);
+    assert.equal(session.lastCompaction?.keptTurnCount, 1);
+    assert.match(
+      mainCall.messages.find((message) => message.role === "system").content,
+      /automatic compaction #1 at .+ \(ISO-8601 UTC\): 2 messages summarized, 1 turn \/ 1 message retained/,
+    );
     assert.equal(session.archivedMessages.length, 2);
     assert.equal(session.archivedMessages[0].role, "user");
     assert.equal(session.archivedMessages[1].role, "assistant");
@@ -189,6 +197,9 @@ test("core tracks usage and compacts old turns automatically and on /compact", a
     assert.equal(session.archivedMessages.length, 4);
     const reloaded = core.loadSession(session.id);
     assert.equal(reloaded.historySummary, "SUMMARY preserve tests.");
+    assert.equal(reloaded.lastCompaction?.trigger, "manual");
+    assert.equal(reloaded.lastCompaction?.compactionCount, 2);
+    assert.equal(reloaded.lastCompaction?.keptMessageCount, 0);
     assert.equal(reloaded.messages.length, 0);
     assert.equal(reloaded.archivedMessages.length, 4);
     const summarizerCall = model.calls.at(-1);
@@ -211,6 +222,171 @@ test("core tracks usage and compacts old turns automatically and on /compact", a
     );
   } finally {
     await model.close();
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("post-compaction system prompt re-injects live todos and background shell jobs", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-primer-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-primer-data-"));
+  const model = await startFakeModel();
+  try {
+    const config = {
+      baseUrl: model.baseUrl,
+      apiKey: "test-key",
+      model: "fake-model",
+      reasoningEffort: "off",
+      contextWindow: 65536,
+      autoCompact: true,
+      compactBuffer: undefined,
+      keepRecentTokens: undefined,
+      summaryMaxTokens: undefined,
+      maxSteps: 8,
+      maxTokens: undefined,
+      temperature: undefined,
+      requestTimeoutMs: 5000,
+      shellTimeoutMs: 5000,
+      dataDir,
+      debug: false,
+    };
+    const core = new HarnessCore(config, new SessionStore(dataDir));
+    const session = core.newSession(workspace);
+    session.todos = [
+      { content: "Finish merge", status: "in_progress", priority: "high" },
+      { content: "Verify tests", status: "pending", priority: "medium" },
+    ];
+    const startedJob = session.shellJobs.start("node -e \"console.log('ready')\"", 5_000, workspace);
+    await session.shellJobs.wait(startedJob.id, 5_000, new AbortController().signal);
+
+    const host = {
+      async emit() {},
+      async requestPermission() {
+        return "allow";
+      },
+      debug() {},
+    };
+    const signal = new AbortController().signal;
+
+    await core.prompt(session, { text: "First question" }, host, signal);
+    const beforeCompactSystem = model.calls.at(-1).messages.find((m) => m.role === "system").content;
+    assert.ok(!beforeCompactSystem.includes("Current todo list"));
+
+    await core.prompt(session, { text: "Second question" }, host, signal);
+    const secondCall = model.calls.at(-1);
+    const openingSystem = secondCall.messages[0].content;
+    const trailingLiveState = secondCall.messages.at(-1);
+    assert.match(openingSystem, /automatic compaction #1/);
+    assert.ok(!openingSystem.includes("Current todo list"), "live todos should not mutate opening system prompt");
+    assert.equal(trailingLiveState.role, "system");
+    assert.match(trailingLiveState.content, /Current todo list \(authoritative session state\):/);
+    assert.match(trailingLiveState.content, /- \[in_progress\] \(high\) Finish merge/);
+    assert.match(trailingLiveState.content, /Background shell jobs \(authoritative session state\):/);
+    assert.match(trailingLiveState.content, new RegExp(`- ${startedJob.id} \\[completed, exit 0\\]:`));
+
+    session.todos = [{ content: "Finish merge", status: "completed", priority: "high" }];
+    await core.prompt(session, { text: "Third question" }, host, signal);
+    const thirdCall = model.calls.at(-1);
+    assert.equal(thirdCall.messages[0].content, openingSystem, "opening system prompt prefix should stay identical across todo updates");
+    assert.match(thirdCall.messages.at(-1).content, /- \[completed\] \(high\) Finish merge/);
+
+    const forked = core.forkSession(session);
+    assert.deepEqual(forked.lastCompaction, session.lastCompaction);
+
+    core.undoSession(session);
+    core.undoSession(session);
+    assert.equal(session.lastCompaction, undefined);
+    core.redoSession(session);
+    assert.equal(session.lastCompaction?.trigger, "auto");
+    assert.equal(session.lastCompaction?.compactionCount, 1);
+
+    // Malformed persisted lastCompaction should be ignored cleanly on load.
+    const snapshotPath = path.join(dataDir, "sessions", `${session.id}.json`);
+    const journalPath = path.join(dataDir, "sessions", `${session.id}.jsonl`);
+    const rawSnapshot = JSON.parse(fs.readFileSync(snapshotPath, "utf8"));
+    rawSnapshot.lastCompaction = { trigger: "bogus", compactionCount: 0 };
+    fs.writeFileSync(snapshotPath, JSON.stringify(rawSnapshot));
+    if (fs.existsSync(journalPath)) fs.rmSync(journalPath);
+    const loadedWithBadMeta = core.loadSession(session.id);
+    assert.equal(loadedWithBadMeta.lastCompaction, undefined);
+  } finally {
+    await model.close();
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("chat provider rejecting trailing system message falls back to opening system prompt", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-trailing-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-trailing-data-"));
+  const sockets = new Set();
+  const calls = [];
+  let rejectedCount = 0;
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    calls.push(body);
+    const hasTrailingSystem = body.messages.slice(1).some((message) => message.role === "system");
+    if (hasTrailingSystem) {
+      rejectedCount += 1;
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { message: "System message must be at the beginning of the conversation." } }));
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] }));
+    response.write(sse({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105 } }));
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const config = {
+      baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+      apiKey: "test-key",
+      model: "strict-model",
+      reasoningEffort: "off",
+      contextWindow: 65536,
+      autoCompact: true,
+      compactBuffer: undefined,
+      keepRecentTokens: undefined,
+      summaryMaxTokens: undefined,
+      maxSteps: 8,
+      maxTokens: undefined,
+      temperature: undefined,
+      requestTimeoutMs: 5000,
+      shellTimeoutMs: 5000,
+      dataDir,
+      debug: false,
+    };
+    const core = new HarnessCore(config, new SessionStore(dataDir));
+    const session = core.newSession(workspace);
+    session.historySummary = "Earlier summary.";
+    session.todos = [{ content: "Check strict provider", status: "in_progress", priority: "high" }];
+    const host = {
+      async emit() {},
+      async requestPermission() {
+        return "allow";
+      },
+      debug() {},
+    };
+    const signal = new AbortController().signal;
+
+    assert.equal(await core.prompt(session, { text: "First turn" }, host, signal), "end_turn");
+    assert.equal(rejectedCount, 1);
+    assert.equal(session.trailingSystemDisabled, true);
+    assert.match(calls.at(-1).messages[0].content, /Check strict provider/);
+    assert.equal(calls.at(-1).messages.slice(1).some((m) => m.role === "system"), false);
+
+    // Next turn should not hit 400 again.
+    assert.equal(await core.prompt(session, { text: "Second turn" }, host, signal), "end_turn");
+    assert.equal(rejectedCount, 1);
+    assert.match(calls.at(-1).messages[0].content, /Check strict provider/);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
     fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }

@@ -155,6 +155,12 @@ test("provider context overflow compacts harder and retries once", async () => {
       ),
     );
     assert.equal(session.historySummary, "OVERFLOW SUMMARY");
+    assert.equal(session.lastCompaction?.trigger, "overflow");
+    assert.equal(session.lastCompaction?.compactionCount, 1);
+    assert.match(
+      retriedCall.messages[0].content,
+      /overflow recovery compaction #1 at .+ \(ISO-8601 UTC\):/,
+    );
     assert.equal(session.messages.length, 2);
     assert.equal(session.archivedMessages.length, 2);
   } finally {

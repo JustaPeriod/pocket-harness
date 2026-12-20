@@ -2,6 +2,7 @@ import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+import type { CompactionMetadata } from "./context.js";
 import { acquireBakeryLockSync } from "./fileLock.js";
 import type { AgentEvent, ClientSystemPrompt, PlanItem, WireContentPart, WireImage, WireMessage } from "./types.js";
 
@@ -41,6 +42,7 @@ export interface StoredSession {
   reasoningEffort?: string;
   fullAccess?: boolean;
   historySummary?: string;
+  lastCompaction?: CompactionMetadata;
   contextUsedTokens?: number;
   providerPromptTokens?: number;
   providerPromptMessageCount?: number;
@@ -337,6 +339,41 @@ function parseCacheUsage(value: unknown): CacheUsage | undefined {
   return Object.keys(result).length > 0 ? result : undefined;
 }
 
+function parseCompactionMetadata(value: unknown): CompactionMetadata | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (
+    record.trigger !== "auto" &&
+    record.trigger !== "manual" &&
+    record.trigger !== "overflow"
+  ) {
+    return undefined;
+  }
+  if (typeof record.compactedAt !== "string" || record.compactedAt.trim().length === 0) {
+    return undefined;
+  }
+  const isNonNegativeInt = (entry: unknown): entry is number =>
+    typeof entry === "number" && Number.isInteger(entry) && entry >= 0;
+  if (
+    !isNonNegativeInt(record.compactedMessageCount) ||
+    !isNonNegativeInt(record.keptMessageCount) ||
+    !isNonNegativeInt(record.keptTurnCount) ||
+    !isNonNegativeInt(record.compactionCount) ||
+    record.compactionCount < 1
+  ) {
+    return undefined;
+  }
+  return {
+    trigger: record.trigger,
+    compactedAt: record.compactedAt,
+    compactedMessageCount: record.compactedMessageCount,
+    keptMessageCount: record.keptMessageCount,
+    keptTurnCount: record.keptTurnCount,
+    compactionCount: record.compactionCount,
+    ...(record.prunedToolOutputs === true ? { prunedToolOutputs: true } : {}),
+  };
+}
+
 function parseStoredSession(value: unknown): StoredSession {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("Session file is not a JSON object.");
@@ -375,6 +412,9 @@ function parseStoredSession(value: unknown): StoredSession {
     ...(typeof record.historySummary === "string" && record.historySummary.trim().length > 0
       ? { historySummary: record.historySummary }
       : {}),
+    ...(parseCompactionMetadata(record.lastCompaction) === undefined
+      ? {}
+      : { lastCompaction: parseCompactionMetadata(record.lastCompaction)! }),
     ...(typeof record.contextUsedTokens === "number" &&
     Number.isFinite(record.contextUsedTokens) &&
     record.contextUsedTokens >= 0
@@ -460,6 +500,7 @@ function metaFromSession(session: StoredSession): Record<string, unknown> {
   if (session.reasoningEffort !== undefined) meta.reasoningEffort = session.reasoningEffort;
   if (session.fullAccess !== undefined) meta.fullAccess = session.fullAccess;
   if (session.historySummary !== undefined) meta.historySummary = session.historySummary;
+  if (session.lastCompaction !== undefined) meta.lastCompaction = session.lastCompaction;
   if (session.contextUsedTokens !== undefined) meta.contextUsedTokens = session.contextUsedTokens;
   if (session.providerPromptTokens !== undefined) meta.providerPromptTokens = session.providerPromptTokens;
   if (session.providerPromptMessageCount !== undefined) meta.providerPromptMessageCount = session.providerPromptMessageCount;

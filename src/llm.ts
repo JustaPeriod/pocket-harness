@@ -140,6 +140,23 @@ export function isExplicitPreviousResponseIdError(error: unknown): boolean {
   return false;
 }
 
+export function isTrailingSystemRejectionError(error: unknown): boolean {
+  if (!(error instanceof LlmError)) return false;
+  if (isContextOverflowError(error) || isOutputLimitError(error) || isModelUnavailableError(error)) {
+    return false;
+  }
+  if (error.status !== 400 && error.status !== 422) return false;
+  const text = `${error.code ?? ""} ${error.message}`.toLowerCase();
+  if (
+    /(?:system|developer)\s+(?:message|role|prompt)|role\s*['"`]?(?:system|developer)['"`]?|must be (?:at the )?(?:beginning|first|start)|roles?\s+must\s+alternate|unexpected\s+role|invalid\s+role|after\s+['"`]?tool['"`]?/u.test(
+      text,
+    )
+  ) {
+    return true;
+  }
+  return isGenericProviderRejectionError(error, error.code ?? "");
+}
+
 export function isPreviousResponseIdError(error: unknown): boolean {
   if (isExplicitPreviousResponseIdError(error)) return true;
   if (!(error instanceof LlmError)) return false;
@@ -1513,7 +1530,10 @@ function buildResponsesBody(
       const text = typeof message.content === "string"
         ? message.content
         : responsesInputContent(message.content);
-      if (typeof text === "string" && text.length > 0) systemTexts.push(text);
+      if (typeof text === "string" && text.length > 0) {
+        if (input.length === 0) systemTexts.push(text);
+        else input.push({ role: "developer", content: text });
+      }
       continue;
     }
     if (message.role === "user") {

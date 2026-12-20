@@ -855,3 +855,35 @@ test("streamed transient errors retry safely after hidden reasoning but never af
     },
   );
 });
+
+test("responses API keeps opening system in instructions and maps trailing system to developer input", async () => {
+  const bodies = [];
+  await withServer(
+    async (request, response) => {
+      bodies.push(await readRequestBody(request));
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(sse({ type: "response.output_text.delta", delta: "ok" }));
+      response.end(sse({ type: "response.completed" }));
+    },
+    async (baseUrl) => {
+      const result = await streamChatCompletion(
+        makeConfig(`${baseUrl}/v1`, { apiStyle: "responses" }),
+        [
+          { role: "system", content: "Stable opening instructions" },
+          { role: "user", content: "Continue work" },
+          { role: "system", content: "Latest authoritative session state" },
+        ],
+        [],
+        new AbortController().signal,
+        () => {},
+      );
+      assert.equal(result.content, "ok");
+      assert.equal(bodies.length, 1);
+      assert.equal(bodies[0].instructions, "Stable opening instructions");
+      assert.deepEqual(bodies[0].input, [
+        { role: "user", content: "Continue work" },
+        { role: "developer", content: "Latest authoritative session state" },
+      ]);
+    },
+  );
+});

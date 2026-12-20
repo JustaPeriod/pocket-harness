@@ -2,6 +2,7 @@ import * as NodeCrypto from "node:crypto";
 
 import { truncateMiddle } from "./tools.js";
 import type {
+  PlanItem,
   ToolDefinition,
   WireContent,
   WireContentPart,
@@ -45,16 +46,62 @@ export const DEFAULT_ARCHIVED_MESSAGE_LIMIT = 200;
 export const COMPACTION_SYSTEM_PROMPT = [
   "You maintain a concise but complete working summary of a coding-agent conversation.",
   "Fold the supplied conversation and grounding facts into the existing summary when one is present.",
-  "Preserve the user's goals and constraints, files inspected or changed with paths, key code findings, commands and test results, decisions, errors, and unresolved work.",
+  "Use `## User requests, follow-ups, goals, constraints` as the single authoritative record of user intent: preserve the original task, every substantive follow-up, corrections, scope changes, constraints, acceptance criteria, and explicit approvals or refusals.",
+  "Keep short constraints verbatim; condense long prompts while preserving all active requirements, and leave out pasted logs, diffs, and file contents.",
+  "Carry `## User requests, follow-ups, goals, constraints` forward across compactions by folding the existing section into the updated summary and adding new user requests rather than reconstructing older requirements from scratch.",
+  "When a later user message supersedes or withdraws an earlier request, record the current active requirement and briefly note the change so withdrawn requests are not resurrected.",
+  "Do not treat tool attachments or tool results as user requests.",
+  "Preserve files inspected or changed with paths, key code findings, commands and test results, decisions, failed attempts and regressions to avoid, errors, and unresolved work.",
+  "Distinguish verified changes from edits made after the last check so unverified work is not treated as passing.",
   "Keep concrete identifiers, URLs, tool names, and numbers. Do not invent details. Do not call tools.",
+  "When exact lists, diffs, or file contents were not preserved verbatim, point to git or the workspace files as the source of truth rather than paraphrasing.",
+  "Do not copy the current todo list or background shell job list into the summary; live session state for todos and background jobs is attached automatically after compaction.",
   "Return only the updated summary as Markdown with these sections, omitting empty sections:",
-  "## Goals and constraints",
+  "## User requests, follow-ups, goals, constraints",
   "## Files and workspace",
   "## Changes made",
   "## Commands and verification",
   "## Decisions and findings",
+  "## Failed attempts and pitfalls",
   "## Open work",
 ].join("\n");
+
+export type CompactionTrigger = "auto" | "manual" | "overflow";
+
+export interface CompactionMetadata {
+  trigger: CompactionTrigger;
+  compactedAt: string;
+  compactedMessageCount: number;
+  keptMessageCount: number;
+  keptTurnCount: number;
+  compactionCount: number;
+  prunedToolOutputs?: boolean;
+}
+
+export interface CompactionJobSummary {
+  id: string;
+  command: string;
+  status: string;
+  exitCode: number | null;
+  finishedAt?: string;
+}
+
+export interface PostCompactionLiveState {
+  todos?: readonly PlanItem[];
+  jobs?: readonly CompactionJobSummary[];
+}
+
+export interface ConversationSummaryContext extends PostCompactionLiveState {
+  compaction?: CompactionMetadata;
+}
+
+export function countUserTurns(messages: readonly WireMessage[]): number {
+  let turns = 0;
+  for (const message of messages) {
+    if (message.role === "user" && message.origin !== "tool") turns += 1;
+  }
+  return turns;
+}
 
 export type CompactBuffer = number | string;
 
@@ -193,13 +240,96 @@ export function estimateMessageTokens(message: WireMessage, tokenScale = 1): num
   return Math.ceil((chars / 4) * scale) + attachmentTokens + 4;
 }
 
+const MAX_SUMMARY_JOBS = 20;
+const MAX_SUMMARY_JOB_COMMAND_CHARS = 200;
+
+function formatCompactionTrigger(trigger: CompactionTrigger): string {
+  if (trigger === "manual") return "manual";
+  if (trigger === "overflow") return "overflow recovery";
+  return "automatic";
+}
+
+function pluralize(count: number, singular: string, plural = `${singular}s`): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+function formatSummaryTodos(todos: readonly PlanItem[] | undefined): string | undefined {
+  if (todos === undefined) return undefined;
+  if (todos.length === 0) return "Current todo list (authoritative session state):\n(none)";
+  const lines = todos.map((todo) => `- [${todo.status}] (${todo.priority}) ${todo.content}`);
+  return `Current todo list (authoritative session state):\n${lines.join("\n")}`;
+}
+
+function formatSummaryJobs(jobs: readonly CompactionJobSummary[] | undefined): string | undefined {
+  if (jobs === undefined) return undefined;
+  if (jobs.length === 0) return "Background shell jobs (authoritative session state):\n(none)";
+  const running = jobs.filter((job) => job.status === "running");
+  const finished = jobs
+    .map((job, index) => ({ job, index }))
+    .filter(({ job }) => job.status !== "running")
+    .sort((left, right) => {
+      const leftTime = left.job.finishedAt ?? "";
+      const rightTime = right.job.finishedAt ?? "";
+      if (leftTime !== rightTime) return leftTime.localeCompare(rightTime);
+      return left.index - right.index;
+    })
+    .map(({ job }) => job);
+  const selectedRunning = running.slice(-MAX_SUMMARY_JOBS);
+  const remainingSlots = Math.max(0, MAX_SUMMARY_JOBS - selectedRunning.length);
+  const selectedFinished = remainingSlots > 0 ? finished.slice(-remainingSlots) : [];
+  const selected = [...selectedRunning, ...selectedFinished];
+  const omittedRunning = running.length - selectedRunning.length;
+  const omittedFinished = finished.length - selectedFinished.length;
+  const lines = selected.map((job) => {
+    const statusLabel =
+      job.status !== "running" && job.exitCode !== null
+        ? `${job.status}, exit ${job.exitCode}`
+        : job.status;
+    const command = truncateMiddle(
+      job.command.replace(/\s+/gu, " ").trim(),
+      MAX_SUMMARY_JOB_COMMAND_CHARS,
+    );
+    return `- ${job.id} [${statusLabel}]: ${command}`;
+  });
+  let header = "Background shell jobs (authoritative session state):";
+  if (omittedRunning > 0 || omittedFinished > 0) {
+    const omittedParts: string[] = [];
+    if (omittedRunning > 0) omittedParts.push(`${omittedRunning} running`);
+    if (omittedFinished > 0) omittedParts.push(`${omittedFinished} older finished`);
+    header = `Background shell jobs (authoritative session state; showing ${selected.length} of ${jobs.length}, ${omittedParts.join(" and ")} omitted):`;
+  }
+  return `${header}\n${lines.join("\n")}`;
+}
+
+export function formatPostCompactionLiveState(
+  historySummary: string | undefined,
+  state?: PostCompactionLiveState,
+): string | undefined {
+  const summary = historySummary?.trim();
+  if (summary === undefined || summary.length === 0 || state === undefined) return undefined;
+  const sections: string[] = [];
+  const todosSection = formatSummaryTodos(state.todos);
+  if (todosSection !== undefined) sections.push(todosSection);
+  const jobsSection = formatSummaryJobs(state.jobs);
+  if (jobsSection !== undefined) sections.push(jobsSection);
+  if (sections.length === 0) return undefined;
+  return `Latest authoritative session state (supersedes any earlier session state block in this conversation):\n\n${sections.join("\n\n")}`;
+}
+
 export function withConversationSummary(
   systemPrompt: string,
   historySummary: string | undefined,
+  compaction?: CompactionMetadata,
 ): string {
   const summary = historySummary?.trim();
   if (summary === undefined || summary.length === 0) return systemPrompt;
-  return `${systemPrompt}\n\nSummary of earlier conversation (older messages were compacted to save context):\n${summary}`;
+  const prunedNote =
+    compaction?.prunedToolOutputs === true ? "; some retained tool outputs have been pruned" : "";
+  const header =
+    compaction === undefined
+      ? "Summary of earlier conversation (older messages were compacted to save context):"
+      : `Summary of earlier conversation (${formatCompactionTrigger(compaction.trigger)} compaction #${compaction.compactionCount} at ${compaction.compactedAt} (ISO-8601 UTC): ${pluralize(compaction.compactedMessageCount, "message")} summarized, ${pluralize(compaction.keptTurnCount, "turn")} / ${pluralize(compaction.keptMessageCount, "message")} retained${prunedNote}; re-check git or workspace files when you need exact details):`;
+  return `${systemPrompt}\n\n${header}\n${summary}`;
 }
 
 export function estimateRequestTokens(
@@ -207,9 +337,12 @@ export function estimateRequestTokens(
   historySummary: string | undefined,
   messages: readonly WireMessage[],
   tools: readonly ToolDefinition[],
+  summaryContext?: ConversationSummaryContext,
 ): number {
+  const liveState = formatPostCompactionLiveState(historySummary, summaryContext);
   let tokens =
-    estimateTokens(withConversationSummary(systemPrompt, historySummary)) +
+    estimateTokens(withConversationSummary(systemPrompt, historySummary, summaryContext?.compaction)) +
+    (liveState === undefined ? 0 : estimateTokens(liveState) + 8) +
     estimateTokens(JSON.stringify(tools)) +
     16;
   for (const message of messages) {
@@ -343,6 +476,19 @@ export function serializeTranscriptLevel(
     const withImageNote =
       imageCount > 0 ? `${textContent}${textContent.length > 0 ? "\n" : ""}[${imageCount} image attachment(s)]` : textContent;
     if (message.role === "user") {
+      if (message.origin === "tool") {
+        if (level === "user_only") continue;
+        if (level === "outputs_removed") {
+          parts.push("Tool attachment: [tool output omitted]");
+          continue;
+        }
+        const attachmentText =
+          level === "full"
+            ? withImageNote
+            : truncateMiddle(withImageNote, TRANSCRIPT_CLIP_CHARS);
+        parts.push(`Tool attachment:\n${attachmentText}`);
+        continue;
+      }
       const text =
         level === "user_only"
           ? truncateMiddle(withImageNote, TRANSCRIPT_CLIP_CHARS)
