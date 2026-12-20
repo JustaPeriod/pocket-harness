@@ -15,7 +15,8 @@ import {
 } from "./config.js";
 import { supportedEffortsForModel } from "./compaction.js";
 import { effectiveContextWindow } from "./context.js";
-import { discoverCommands } from "./extensibility.js";
+import { writeDebugLog } from "./debugLog.js";
+import { discoverCommands, discoverSkills } from "./extensibility.js";
 import { LlmError, normalizeAudioMime, normalizeMimeType, streamChatCompletion, toTokenUsage } from "./llm.js";
 import { McpManager, type McpRoot, type McpServerSpec } from "./mcp.js";
 import { isValidAttachmentData, SessionAttachmentLimitError, SessionNotFoundError, SessionStore, type StoredCursor } from "./sessionStore.js";
@@ -37,7 +38,21 @@ import { WorkspaceError } from "./workspace.js";
 
 function debugLog(config: HarnessConfig, message: string): void {
   if (!config.debug) return;
-  process.stderr.write(`[${APP_NAME}] ${message}\n`);
+  writeDebugLog(config.dataDir, message, APP_NAME);
+}
+
+async function measureAcp<T>(config: HarnessConfig, operation: string, action: () => Promise<T>): Promise<T> {
+  if (!config.debug) return action();
+  const started = performance.now();
+  let status = "failed";
+  debugLog(config, `Performance: ACP ${operation} started`);
+  try {
+    const result = await action();
+    status = "completed";
+    return result;
+  } finally {
+    debugLog(config, `Performance: ACP ${operation} finished status=${status} duration_ms=${Math.round(performance.now() - started)}`);
+  }
 }
 
 function errorMessage(error: unknown): string {
@@ -251,12 +266,32 @@ export function makeAcpHost(
   config: HarnessConfig,
   options: AcpHostOptions,
   session?: AgentSession,
-): AgentHost {
+): AgentHost & { reportCommunicationTiming: () => void } {
+  let notifyCount = 0;
+  let notifyTime = 0;
+  let notifyMax = 0;
+  let notifyFailures = 0;
   const notifyUpdate = async (update: acp.SessionUpdate): Promise<void> => {
-    await client.notify("session/update", { sessionId, update, ...(options.replay ? { _meta: { isReplay: true } } : {}) });
+    const started = performance.now();
+    try {
+      await client.notify("session/update", { sessionId, update, ...(options.replay ? { _meta: { isReplay: true } } : {}) });
+    } catch (error) {
+      notifyFailures++;
+      throw error;
+    } finally {
+      if (config.debug) {
+        const elapsed = performance.now() - started;
+        notifyCount++;
+        notifyTime += elapsed;
+        notifyMax = Math.max(notifyMax, elapsed);
+      }
+    }
   };
 
-  const host: AgentHost = {
+  const host: AgentHost & { reportCommunicationTiming: () => void } = {
+    reportCommunicationTiming() {
+      if (config.debug) debugLog(config, `Performance: ACP notification writes session=${sessionId} count=${notifyCount} failures=${notifyFailures} total_ms=${Math.round(notifyTime)} max_ms=${Math.round(notifyMax)}`);
+    },
     ...(options.supportsMcpAttribution ? { mcpSessionId: sessionId } : {}),
     async emit(event: AgentEvent): Promise<void> {
       const ephemeralUsage = event.type === "token_usage" ||
@@ -446,7 +481,7 @@ export function makeAcpHost(
         return response.action === "accept" && response.content?.allow === true ? "allow" : "deny";
       }
       try {
-        const response = await client.request(
+        const response = await measureAcp(config, `permission request session=${sessionId}`, () => client.request(
           "session/request_permission",
           {
             sessionId,
@@ -466,7 +501,7 @@ export function makeAcpHost(
             ],
           },
           { cancellationSignal: signal, stopWaitingOnCancel: true },
-        );
+        ));
         if (response.outcome.outcome === "cancelled") return "cancelled";
         return response.outcome.optionId === "allow-once" ? "allow" : "deny";
       } catch (error) {
@@ -515,10 +550,10 @@ export function makeAcpHost(
             requestedSchema,
           } as acp.CreateElicitationRequest;
         }
-        const response = (await client.request("elicitation/create", params, {
+        const response = (await measureAcp(config, `elicitation request session=${sessionId}`, () => client.request("elicitation/create", params, {
           cancellationSignal: signal,
           stopWaitingOnCancel: true,
-        })) as unknown as Record<string, unknown>;
+        }))) as unknown as Record<string, unknown>;
         const action = response.action;
         if (action === "accept") {
           const content = isRecord(response.content)
@@ -798,6 +833,11 @@ function availableCommandsForSession(session: AgentSession): acp.AvailableComman
       description: command.description ?? `Run custom command ${command.name}`,
     });
   }
+  if (!(session.disabledTools ?? []).includes("skill")) {
+    for (const skill of discoverSkills(session.workspace.roots)) {
+      commands.push({ name: `$${skill.id}`, description: skill.description });
+    }
+  }
   return commands;
 }
 
@@ -1053,7 +1093,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         roots,
         acpTransport: {
           request: (method: string, params: unknown, signal: AbortSignal) =>
-            client.request(method, params, { cancellationSignal: signal, stopWaitingOnCancel: true }),
+            measureAcp(config, `MCP request session=${session.id} method=${method}`, () => client.request(method, params, { cancellationSignal: signal, stopWaitingOnCancel: true })),
           notify: (method: string, params: unknown) => client.notify(method, params),
           allowLegacyT3: clientIsLegacyT3,
         },
@@ -1254,6 +1294,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   const app = acp
     .agent({ name: APP_NAME })
     .onRequest("initialize", (context) => {
+      const started = performance.now();
       debugLog(config, "initialize");
       clientIsLegacyT3 = context.params.clientInfo?.name === "t3-code";
       clientSupportsSubagents = context.params.clientCapabilities?.subagents != null;
@@ -1294,6 +1335,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           systemPrompt: { mode: { override: {} } },
         },
       } as unknown as acp.AgentCapabilities;
+      debugLog(config, `Performance: ACP initialize handler duration_ms=${Math.round(performance.now() - started)} process_uptime_ms=${Math.round(process.uptime() * 1000)}`);
       return {
         protocolVersion: 1,
         agentCapabilities,
@@ -1301,7 +1343,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         ...(clientSupportsPrivateRewind ? { _meta: { jetbrains: { air: { version: 1, capabilities: ["sessionRewind"] } } } } : {}),
       };
     })
-    .onRequest("session/new", async (context) => {
+    .onRequest("session/new", async (context) => measureAcp(config, "session/new", async () => {
       const { cwd, additionalDirectories, systemPrompt } = context.params;
       activeClient = context.client;
       debugLog(config, `session/new cwd=${cwd}`);
@@ -1320,13 +1362,14 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         throw toInternalError(error);
       }
       try {
-        await connectMcpForSession(session, context.params.mcpServers, context.client);
+        await measureAcp(config, `MCP connect session=${session.id}`, () => connectMcpForSession(session, context.params.mcpServers, context.client));
       } catch (error) {
         store.delete(session.id);
         throw error;
       }
       sessions.set(session.id, session);
-      const models = await catalog.ensureLoaded();
+      const models = await measureAcp(config, `model catalog session=${session.id}`, () => catalog.ensureLoaded());
+      debugLog(config, `Performance: ACP model catalog result session=${session.id} source=${catalog.hasLiveModels() ? "live" : "fallback"} models=${models.length}`);
       const configOptions = configOptionsForSession(models, session);
       applyModelMetadata(session, config, models);
       core.persistSession(session);
@@ -1336,8 +1379,8 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         sessionId: session.id,
         configOptions,
       };
-    })
-    .onRequest("session/load", async (context) => withSessionTransition(context.params.sessionId, async () => {
+    }))
+    .onRequest("session/load", async (context) => measureAcp(config, `session/load session=${context.params.sessionId}`, () => withSessionTransition(context.params.sessionId, async () => {
       const { sessionId, cwd, additionalDirectories, systemPrompt } = context.params;
       activeClient = context.client;
       debugLog(config, `session/load ${sessionId}`);
@@ -1430,12 +1473,13 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         }
       }
       if (session.todos !== undefined) await replayHost.emit({ type: "plan_update", todos: session.todos });
+      replayHost.reportCommunicationTiming();
       await publishAvailableCommands(context.client, session);
       await publishSessionUsage(context.client, session);
       activateMcpAfterResponse(session, context.client);
       return { configOptions };
-    }))
-    .onRequest("session/resume", async (context) => withSessionTransition(context.params.sessionId, async () => {
+    })))
+    .onRequest("session/resume", async (context) => measureAcp(config, `session/resume session=${context.params.sessionId}`, () => withSessionTransition(context.params.sessionId, async () => {
       const { sessionId, cwd, additionalDirectories, systemPrompt } = context.params;
       activeClient = context.client;
       debugLog(config, `session/resume ${sessionId}`);
@@ -1451,7 +1495,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       await publishSessionUsage(context.client, session);
       activateMcpAfterResponse(session, context.client);
       return { configOptions };
-    }))
+    })))
     .onRequest("session/set_config_option", async (context) => {
       const { sessionId, configId, value } = context.params;
       ensureNotSubagent(sessionId);
@@ -1544,7 +1588,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       }
       return { configOptions: configOptionsForSession(models, session) };
     })
-    .onRequest("session/prompt", async (context) => {
+    .onRequest("session/prompt", async (context) => measureAcp(config, `session/prompt session=${context.params.sessionId}`, async () => {
       const { sessionId, prompt } = context.params;
       debugLog(config, `session/prompt ${sessionId} (${prompt.length} block(s))`);
       if (activePrompts.has(sessionId)) {
@@ -1562,6 +1606,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         context.signal.addEventListener("abort", abortFromRequest, { once: true });
       }
       activePrompts.set(sessionId, { controller, session });
+      let timingHost: ReturnType<typeof makeAcpHost> | undefined;
       try {
         await sendSuggestionsCleared(sessionId, context.client, cancelSuggestions(sessionId));
         const host = makeAcpHost(context.client, sessionId, config, {
@@ -1575,6 +1620,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
             supportsTokenUsage: clientSupportsTokenUsage,
             cursorDelivery: cursorDeliveryFor(sessionId),
           }, session);
+        timingHost = host;
         const stopReason = await core.prompt(session, content, host, controller.signal);
         if (stopReason === "end_turn" && !controller.signal.aborted) {
           await core.publishEndCursor(session, host);
@@ -1587,6 +1633,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         }
         throw toInternalError(error);
       } finally {
+        timingHost?.reportCommunicationTiming();
         context.signal.removeEventListener("abort", abortFromRequest);
         if (activePrompts.get(sessionId)?.controller === controller) {
           const pending = pendingConfigChanges.get(sessionId);
@@ -1639,7 +1686,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           activePrompts.delete(sessionId);
         }
       }
-    })
+    }))
     .onRequest("session/list", (context) => {
       const cwd = context.params.cwd;
       const archived = context.params.archived ?? "exclude";
@@ -1973,6 +2020,7 @@ export async function runAcpServer(config: HarnessConfig): Promise<void> {
   process.once("exit", close);
   const connection = app.connect(stream);
   debugLog(config, `ACP server ready (model=${config.model || "unset"})`);
+  debugLog(config, `Performance: ACP server ready process_uptime_ms=${Math.round(process.uptime() * 1000)}`);
   try {
     await connection.closed;
   } finally {

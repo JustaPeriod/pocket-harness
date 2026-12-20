@@ -2,6 +2,7 @@ import * as NodeCrypto from "node:crypto";
 
 import { abortError } from "./abort.js";
 import { shouldUseResponsesChaining, type HarnessConfig } from "./config.js";
+import { writeDebugLog } from "./debugLog.js";
 import type {
   ToolDefinition,
   TokenUsage,
@@ -811,6 +812,28 @@ function modelHeaders(config: HarnessConfig): Record<string, string> {
   );
 }
 
+// Fingerprint the request as sent, without putting prompt or tool contents in the log.
+// Checkpoints let later, longer requests be compared with an earlier shared prefix.
+function logRequestFingerprints(config: HarnessConfig, path: string, body: Record<string, unknown>): void {
+  const fingerprint = (value: unknown): string =>
+    NodeCrypto.createHash("sha256").update(JSON.stringify(value) ?? "null").digest("hex").slice(0, 16);
+  const input = Array.isArray(body.messages) ? body.messages : Array.isArray(body.input) ? body.input : [];
+  const historyHash = NodeCrypto.createHash("sha256");
+  const checkpoints: string[] = [];
+  for (let i = 0; i < input.length; i++) {
+    const serialized = JSON.stringify(input[i]) ?? "null";
+    historyHash.update(`${serialized.length}:`).update(serialized);
+    const count = i + 1;
+    if (count === 1 || count % 128 === 0 || count === input.length) {
+      checkpoints.push(`${count}:${historyHash.copy().digest("hex").slice(0, 16)}`);
+    }
+  }
+  const options = Object.fromEntries(Object.entries(body).filter(([key]) =>
+    key !== "messages" && key !== "input" && key !== "instructions" && key !== "tools",
+  ));
+  writeDebugLog(config.dataDir, `Performance: model request fingerprints session=${config.sessionId ?? "none"} api=${path} options=${fingerprint(options)} instructions=${fingerprint(body.instructions)} tools=${fingerprint(body.tools)} input_items=${input.length} checkpoints=${checkpoints.join(",") || "none"}`, "debug");
+}
+
 async function openModelResponse(
   config: HarnessConfig,
   path: string,
@@ -821,6 +844,8 @@ async function openModelResponse(
   const timeoutSignal = idle.signal;
   const requestSignal = AbortSignal.any([signal, timeoutSignal]);
   const url = providerUrl(config, path);
+  const started = performance.now();
+  if (config.debug) logRequestFingerprints(config, path, body);
   let response: Response;
   try {
     response = await fetch(url, {
@@ -830,6 +855,7 @@ async function openModelResponse(
       signal: requestSignal,
     });
   } catch (error) {
+    if (config.debug) writeDebugLog(config.dataDir, `Performance: model HTTP headers session=${config.sessionId ?? "none"} status=${signal.aborted ? "cancelled" : "failed"} duration_ms=${Math.round(performance.now() - started)}`, "debug");
     if (signal.aborted) throw abortError();
     if (timeoutSignal.aborted) {
       throw new LlmError(`Model request timed out after ${config.requestTimeoutMs} ms.`, {
@@ -838,6 +864,7 @@ async function openModelResponse(
     }
     throw new LlmError(`Model request failed: ${errorMessage(error)}`, { retryable: true });
   }
+  if (config.debug) writeDebugLog(config.dataDir, `Performance: model HTTP headers session=${config.sessionId ?? "none"} status=${response.status} duration_ms=${Math.round(performance.now() - started)}`, "debug");
   idle.touch();
 
   if (!response.ok) {
@@ -1102,12 +1129,24 @@ async function readSse(
 ): Promise<boolean> {
   if (response.body === null) throw new LlmError("Model response had an empty body.");
   const reader = response.body.getReader();
+  const started = performance.now();
+  let firstByteMs: number | undefined;
+  let chunks = 0;
+  let bytes = 0;
+  let outcome = "failed";
+  let eventCount = 0;
+  let commentCount = 0;
+  const observedEvents = new Set<string>();
   const decoder = new TextDecoder();
   let buffer = "";
   let eventData: string[] = [];
   let eventDataChars = 0;
   let done = false;
   let doneMarker = false;
+  const progressTimer = config.debug ? setInterval(() => {
+    writeDebugLog(config.dataDir, `Performance: model stream progress session=${config.sessionId ?? "none"} elapsed_ms=${Math.round(performance.now() - started)} chunks=${chunks} bytes=${bytes} events=${eventCount} comments=${commentCount}`, "debug");
+  }, 15_000) : undefined;
+  progressTimer?.unref();
 
   const flush = async (): Promise<void> => {
     if (eventData.length === 0) return;
@@ -1119,6 +1158,28 @@ async function readSse(
       done = true;
       doneMarker = true;
       return;
+    }
+    eventCount++;
+    if (config.debug) {
+      const recordEvent = (kind: string): void => {
+        if (observedEvents.has(kind)) return;
+        observedEvents.add(kind);
+        writeDebugLog(config.dataDir, `Performance: model stream first event session=${config.sessionId ?? "none"} kind=${kind} after_headers_ms=${Math.round(performance.now() - started)}`, "debug");
+      };
+      recordEvent("data");
+      try {
+        const payload: unknown = JSON.parse(data);
+        if (isRecord(payload)) {
+          const choice = Array.isArray(payload.choices) ? payload.choices[0] : undefined;
+          const delta = isRecord(choice) && isRecord(choice.delta) ? choice.delta : undefined;
+          const type = typeof payload.type === "string" ? payload.type : "";
+          if (typeof delta?.content === "string" && delta.content.length > 0 || type === "response.output_text.delta") recordEvent("text");
+          if (typeof delta?.reasoning_content === "string" && delta.reasoning_content.length > 0 || typeof delta?.reasoning === "string" && delta.reasoning.length > 0 || type.includes("reasoning") && type.endsWith(".delta")) recordEvent("reasoning");
+          if (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0 || type === "response.function_call_arguments.delta" || type === "response.output_item.added" && isRecord(payload.item) && payload.item.type === "function_call") recordEvent("tool");
+        }
+      } catch {
+        // The normal parser handles malformed payloads.
+      }
     }
     idle?.pause();
     let stop: boolean | void;
@@ -1136,7 +1197,7 @@ async function readSse(
       await flush();
       return;
     }
-    if (line.startsWith(":")) return;
+    if (line.startsWith(":")) { commentCount++; return; }
     if (line.startsWith("data:")) {
       const piece = line.slice(5).trimStart();
       eventDataChars += piece.length + 1;
@@ -1157,6 +1218,9 @@ async function readSse(
         streamEnded = true;
         break;
       }
+      if (firstByteMs === undefined) firstByteMs = Math.round(performance.now() - started);
+      chunks++;
+      bytes += value.byteLength;
       idle?.touch();
       buffer += decoder.decode(value, { stream: true });
       if (buffer.length > MAX_SSE_BUFFER_CHARS) {
@@ -1175,6 +1239,7 @@ async function readSse(
       for (const line of buffer.split(/\r?\n/u)) await handleLine(line);
     }
     if (!done) await flush();
+    outcome = "completed";
     return doneMarker;
   } catch (error) {
     if (signal.aborted) throw abortError();
@@ -1186,6 +1251,8 @@ async function readSse(
     if (error instanceof LlmError) throw error;
     throw new LlmError(`Model request failed: ${errorMessage(error)}`, { retryable: true });
   } finally {
+    if (progressTimer !== undefined) clearInterval(progressTimer);
+    if (config.debug) writeDebugLog(config.dataDir, `Performance: model stream session=${config.sessionId ?? "none"} status=${signal.aborted ? "cancelled" : outcome} duration_ms=${Math.round(performance.now() - started)} first_byte_after_headers_ms=${firstByteMs ?? "none"} chunks=${chunks} bytes=${bytes}`, "debug");
     if (!streamEnded) {
       try {
         await reader.cancel();
@@ -2048,6 +2115,7 @@ export async function streamChatCompletion(
         error instanceof LlmError && error.retryAfterMs !== undefined
           ? Math.min(MAX_RETRY_AFTER_MS, Math.max(0, error.retryAfterMs))
           : Math.min(8000, baseDelay * 2 ** attempt);
+      if (config.debug) writeDebugLog(config.dataDir, `Performance: model retry session=${config.sessionId ?? "none"} attempt=${attempt + 1} wait_ms=${waitMs}`, "debug");
       await delay(waitMs, signal);
     }
   }

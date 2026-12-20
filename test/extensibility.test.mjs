@@ -219,35 +219,44 @@ test("nested AGENTS files, skills, and the skill tool work", async () => {
   }
 });
 
-test("skills include personal directories and preserve explicit-invocation metadata", () => {
+test("workspace skills include compatible directories but personal skills come only from pocket-harness", () => {
   const workspace = tempDir("skills-workspace");
   const personalHome = tempDir("skills-home");
   try {
     writeFile(workspace, ".agents/skills/shared/SKILL.md", "---\nname: Shared\n---\nWorkspace copy.\n");
     writeFile(workspace, ".codex/skills/local/SKILL.md", "---\nname: local-test\n---\nLocal copy.\n");
-    writeFile(personalHome, ".codex/skills/shared/SKILL.md", "---\nname: shared\n---\nPersonal copy.\n");
+    writeFile(personalHome, ".pocket-harness/skills/shared/SKILL.md", "---\nname: shared\n---\nPersonal copy.\n");
     writeFile(
       personalHome,
-      ".codex/skills/manual/SKILL.md",
+      ".pocket-harness/skills/manual/SKILL.md",
       "---\nname: manual-personal\ndescription: Manual skill\ndisable-model-invocation: \"true\" # user only\n---\nManual instructions.\n",
     );
     writeFile(
-      personalHome,
+      workspace,
       ".codex/skills/.system/builtin/SKILL.md",
       "---\nname: builtin-test\ndisable-model-invocation: false\n---\nBuilt-in instructions.\n",
     );
-    writeFile(personalHome, ".agents/skills/personal/SKILL.md", "---\nname: personal-test\n---\nPersonal instructions.\n");
+    for (const root of [".agents", ".codex", ".claude", ".opencode"]) {
+      writeFile(personalHome, `${root}/skills/foreign/SKILL.md`, `---\nname: foreign-${root.slice(1)}\n---\nForeign instructions.\n`);
+    }
+    writeFile(personalHome, ".codex/skills/.system/foreign/SKILL.md", "---\nname: foreign-system\n---\nForeign system instructions.\n");
+    writeFile(workspace, ".opencode/skills/local/SKILL.md", "---\nname: opencode-local\n---\nWorkspace instructions.\n");
+    writeFile(workspace, ".claude/skills/local/SKILL.md", "---\nname: claude-local\n---\nWorkspace instructions.\n");
 
     const skills = discoverSkills([workspace], personalHome);
     assert.deepEqual(
       skills.map((skill) => skill.id).sort(),
-      ["Shared", "builtin-test", "local-test", "manual-personal", "personal-test"].sort(),
+      ["Shared", "builtin-test", "local-test", "manual-personal", "opencode-local", "claude-local"].sort(),
     );
     assert.equal(loadSkill([workspace], "SHARED", personalHome).body.trim(), "Workspace copy.");
     assert.equal(loadSkill([workspace], "MANUAL-PERSONAL", personalHome).disableModelInvocation, true);
     assert.equal(loadSkill([workspace], "builtin-test", personalHome).disableModelInvocation, false);
     assert.equal(loadSkill([workspace], "local-test", personalHome).disableModelInvocation, false);
+    assert.equal(loadSkill([workspace], "foreign-codex", personalHome), undefined);
+    assert.equal(loadSkill([workspace], "foreign-system", personalHome), undefined);
     assert.equal(loadSkill([workspace], "missing", personalHome), undefined);
+    assert.deepEqual(discoverSkills([path.join(personalHome, ".")], personalHome).map((skill) => skill.id).sort(), ["manual-personal", "shared"]);
+    assert.equal(loadSkill([personalHome], "foreign-codex", personalHome), undefined);
   } finally {
     removeDir(workspace);
     removeDir(personalHome);
@@ -266,6 +275,7 @@ test("manual-only skills are labeled and loaded through the skill tool", async (
   const requests = new Set([
     "Please use my fixture-manual skill for this task",
     "Without changing files, use my fixture-manual skill to review this",
+    "$fixture-manual review this",
   ]);
   const model = await startScriptedModel((body) =>
     requests.has(lastUserText(body)) && lastToolResult(body) === undefined
@@ -278,11 +288,13 @@ test("manual-only skills are labeled and loaded through the skill tool", async (
     assert.match(prompt, /^- fixture-auto: Automatic fixture$/m);
     assert.match(prompt, /^- fixture-manual \[manual-only\]$/m);
     assert.match(prompt, /Only load or delegate a skill marked \[manual-only\] when the user explicitly asks/);
+    assert.match(prompt, /When the user requests a listed skill with \$skill-id/);
     assert.doesNotMatch(prompt, /Manual fixture description|Manual fixture instructions/);
     const override = buildSystemPrompt(ws, { mode: "override", text: "Client instructions" });
     assert.ok(override.includes(`Platform: ${process.platform} (${process.arch})`));
     assert.match(override, /^- fixture-manual \[manual-only\]$/m);
     assert.match(override, /Only load or delegate a skill marked \[manual-only\] when the user explicitly asks/);
+    assert.match(override, /When the user requests a listed skill with \$skill-id/);
 
     const context = { workspace: ws, config, signal: new AbortController().signal };
     const allowed = await executeTool("skill", { id: "fixture-manual" }, context);

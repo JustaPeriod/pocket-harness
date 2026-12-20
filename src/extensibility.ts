@@ -219,8 +219,12 @@ export function discoverSkills(
   const skills: SkillInfo[] = [];
   const seen = new Set<string>();
   const skillRoots = [...EXTENSION_ROOTS, ".codex"];
-  for (const root of [...roots, personalHome]) {
-    for (const extensionRoot of skillRoots) {
+  const canonicalHome = canonicalizePath(personalHome);
+  for (const [root, allowedRoots] of [
+    ...roots.map((root) => [root, path.relative(canonicalHome, canonicalizePath(root)) === "" ? [".pocket-harness"] : skillRoots] as const),
+    [personalHome, [".pocket-harness"]] as const,
+  ]) {
+    for (const extensionRoot of allowedRoots) {
       const baseDir = path.join(root, extensionRoot, "skills");
       const directories = extensionRoot === ".codex"
         ? [baseDir, path.join(baseDir, ".system")]
@@ -437,7 +441,7 @@ function findPluginFilesForRoot(root: string): string[] {
   return files;
 }
 
-function canonicalizeTrustPath(input: string): string {
+function canonicalizePath(input: string): string {
   const resolved = path.resolve(input);
   try {
     return fs.realpathSync.native(resolved);
@@ -506,10 +510,10 @@ export function isWorkspaceTrustedForExtensions(
   const canonicalTrusted = trustedDirs
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0)
-    .map((entry) => canonicalizeTrustPath(entry));
+    .map((entry) => canonicalizePath(entry));
   if (canonicalTrusted.length === 0) return false;
   return roots.every((root) => {
-    const canonicalRoot = canonicalizeTrustPath(root);
+    const canonicalRoot = canonicalizePath(root);
     return canonicalTrusted.some((trusted) => isPathWithinTrustedDir(canonicalRoot, trusted));
   });
 }

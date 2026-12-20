@@ -15,6 +15,7 @@ import {
   type LoadedConfig,
 } from "./config.js";
 import { runConfigUi } from "./configUi.js";
+import { writeDebugLog } from "./debugLog.js";
 import { discoverCommands } from "./extensibility.js";
 import { registerRunningAgent } from "./runningAgents.js";
 import { SessionStore, type SessionSummary } from "./sessionStore.js";
@@ -326,7 +327,7 @@ function assertConfigured(config: HarnessConfig, issues: string[]): void {
 
 function createCore(loaded: LoadedConfig): HarnessCore {
   const catalog = new ModelCatalog(loaded.config, (message) => {
-    if (loaded.config.debug) process.stderr.write(`[debug] ${message}\n`);
+    if (loaded.config.debug) writeDebugLog(loaded.config.dataDir, message, "debug");
   });
   return new HarnessCore(
     loaded.config,
@@ -409,6 +410,7 @@ async function runOneShot(
   const host = new CliHost(session.model, options.autoApprove, {
     ...(process.stdin.isTTY === undefined ? {} : { isTTY: process.stdin.isTTY }),
     debug: loaded.config.debug,
+    dataDir: loaded.config.dataDir,
   });
   const controller = new AbortController();
   const onSigint = () => controller.abort();
@@ -460,6 +462,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
   const host = new CliHost(session.model, options.autoApprove, {
     ...(process.stdin.isTTY === undefined ? {} : { isTTY: process.stdin.isTTY }),
     debug: loaded.config.debug,
+    dataDir: loaded.config.dataDir,
   });
   let rl!: readline.Interface;
   let activeController: AbortController | undefined;
@@ -689,9 +692,13 @@ async function main(): Promise<void> {
     return;
   }
   if (options.command === "acp") {
+    const registrationStarted = performance.now();
     const release = await registerRunningAgent("acp", options.cwd);
+    const registrationMs = Math.round(performance.now() - registrationStarted);
     try {
+      const configStarted = performance.now();
       const loaded = loadConfig();
+      if (loaded.config.debug) writeDebugLog(loaded.config.dataDir, `Performance: startup mode=acp registration_ms=${registrationMs} config_ms=${Math.round(performance.now() - configStarted)} process_uptime_ms=${Math.round(process.uptime() * 1000)}`, "debug");
       if (options.fullAccess) loaded.config.fullAccess = true;
       await runAcpServer(loaded.config);
     } finally {

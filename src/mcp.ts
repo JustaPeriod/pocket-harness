@@ -2370,12 +2370,14 @@ export class McpManager {
     }
     const results = await Promise.all(
       entries.map(async (entry) => {
+        const started = performance.now();
         try {
           await entry.connection.initialize();
           entry.tools = entry.connection.supportsTools() ? await entry.connection.listTools() : [];
           this.log?.(
             `Connected MCP server "${entry.connection.name}" with ${entry.tools.length} tool(s).`,
           );
+          this.log?.(`Performance: MCP connection server=${entry.connection.name} session=${sessionId} status=completed duration_ms=${Math.round(performance.now() - started)}`);
           return true;
         } catch (error) {
           entry.connection.close();
@@ -2383,6 +2385,7 @@ export class McpManager {
           this.log?.(
             `Could not connect MCP server "${entry.connection.name}": ${errorMessage(error)}`,
           );
+          this.log?.(`Performance: MCP connection server=${entry.connection.name} session=${sessionId} status=failed duration_ms=${Math.round(performance.now() - started)}`);
           return false;
         }
       }),

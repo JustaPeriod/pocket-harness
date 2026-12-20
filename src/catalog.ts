@@ -356,12 +356,15 @@ export class ModelCatalog implements CatalogLookup {
 
   private startRefresh(): Promise<CatalogModel[]> {
     if (this.pending === undefined) {
+      const started = performance.now();
+      this.log?.("Performance: model catalog fetch started");
       if (this.retryTimer !== undefined) {
         clearTimeout(this.retryTimer);
         this.retryTimer = undefined;
       }
       this.pending = this.fetchModels()
         .then((models) => {
+          this.log?.(`Performance: model catalog fetch finished source=live models=${models.length} duration_ms=${Math.round(performance.now() - started)}`);
           const recovered = !this.live && this.models !== undefined;
           this.models = models;
           this.live = true;
@@ -374,8 +377,9 @@ export class ModelCatalog implements CatalogLookup {
           this.pending = undefined;
           this.lastFailureAt = Date.now();
           const message = error instanceof Error ? error.message : String(error);
-          this.log?.(`Could not load the model catalog: ${message}. Using the configured model only.`);
+          this.log?.(`Could not load the model catalog: ${message}. Using configured or saved models.`);
           this.models = this.fallbackModels();
+          this.log?.(`Performance: model catalog fetch finished source=fallback models=${this.models.length} duration_ms=${Math.round(performance.now() - started)}`);
           this.live = false;
           if (!this.disposed && this.updatedListener !== undefined) {
             this.retryTimer = setTimeout(() => {

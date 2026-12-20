@@ -1,5 +1,7 @@
 import * as readline from "node:readline/promises";
 
+import { writeDebugLog } from "./debugLog.js";
+
 import type {
   AgentEvent,
   AgentHost,
@@ -39,6 +41,7 @@ function extractChoices(property: Record<string, unknown>): Choice[] {
 export interface CliHostOptions {
   isTTY?: boolean;
   debug?: boolean;
+  dataDir?: string;
 }
 
 export class CliHost implements AgentHost {
@@ -47,6 +50,7 @@ export class CliHost implements AgentHost {
   private readonly subagentTitles = new Map<string, string>();
   private readonly isTty: boolean;
   private readonly debugEnabled: boolean;
+  private readonly dataDir: string | undefined;
   private rl: readline.Interface | undefined;
   private onQuestionAborted: (() => void) | undefined;
   private promptQueue: Promise<void> = Promise.resolve();
@@ -67,6 +71,7 @@ export class CliHost implements AgentHost {
   ) {
     this.isTty = options.isTTY ?? process.stdin.isTTY === true;
     this.debugEnabled = options.debug ?? false;
+    this.dataDir = options.dataDir;
   }
 
   setReadline(rl: readline.Interface | undefined, onQuestionAborted?: () => void): void {
@@ -363,6 +368,7 @@ export class CliHost implements AgentHost {
 
   debug(message: string): void {
     if (!this.debugEnabled) return;
-    process.stderr.write(`[debug] ${message}\n`);
+    if (this.dataDir === undefined) process.stderr.write(`[debug] ${message}\n`);
+    else writeDebugLog(this.dataDir, message, "debug");
   }
 }

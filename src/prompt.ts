@@ -18,6 +18,7 @@ import type { Workspace } from "./workspace.js";
 export interface BuildSystemPromptOptions {
   disabledTools?: readonly string[];
   fullAccess?: boolean;
+  debug?: (message: string) => void;
 }
 
 const MAX_AGENTS_FILE_CHARS = 24_000;
@@ -61,7 +62,11 @@ interface InstructionQueueItem {
   rules: readonly IgnoreRule[];
 }
 
-function readAgentsInstructions(workspace: Workspace): string | undefined {
+function readAgentsInstructions(workspace: Workspace, debug?: (message: string) => void): string | undefined {
+  const started = performance.now();
+  let unreadableDirectories = 0;
+  let directoriesScanned = 0;
+  debug?.(`Performance: instruction discovery started roots=${workspace.roots.length}`);
   const files: Array<{ label: string; text: string }> = [];
   let discoveryTruncated = false;
   const seenFiles = new Set<string>();
@@ -80,11 +85,16 @@ function readAgentsInstructions(workspace: Workspace): string | undefined {
   }
 
   for (let head = 0; head < queue.length; head += 1) {
+    if (debug !== undefined && head > 0 && head % 10000 === 0) {
+      debug(`Performance: instruction discovery progress directories=${head} queued=${queue.length - head} files=${files.length} elapsed_ms=${Math.round(performance.now() - started)}`);
+    }
     const item = queue[head]!;
+    directoriesScanned++;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(item.directory, { withFileTypes: true });
     } catch {
+      unreadableDirectories++;
       continue;
     }
     entries.sort((left, right) => {
@@ -139,6 +149,7 @@ function readAgentsInstructions(workspace: Workspace): string | undefined {
     }
     if (discoveryTruncated) break;
   }
+  debug?.(`Performance: instruction discovery finished directories=${directoriesScanned} queued=${queue.length - directoriesScanned} files=${files.length} unreadable=${unreadableDirectories} capped=${discoveryTruncated} duration_ms=${Math.round(performance.now() - started)}`);
   if (files.length === 0) return undefined;
   const sections: string[] = [];
   let total = 0;
@@ -181,11 +192,15 @@ export function buildSystemPrompt(
   clientPrompt?: ClientSystemPrompt,
   options?: BuildSystemPromptOptions,
 ): string {
+  const started = performance.now();
   const shell = detectShell();
+  options?.debug?.(`Performance: shell detection duration_ms=${Math.round(performance.now() - started)}`);
   const roots = workspace.roots.join(", ");
   const platform = `${process.platform} (${process.arch})`;
-  const agentsInstructions = readAgentsInstructions(workspace);
+  const agentsInstructions = readAgentsInstructions(workspace, options?.debug);
+  const skillsStarted = performance.now();
   const skills = discoverSkills(workspace.roots);
+  options?.debug?.(`Performance: skill discovery count=${skills.length} duration_ms=${Math.round(performance.now() - skillsStarted)}`);
   const disabledTools = new Set(options?.disabledTools ?? []);
   const fullAccess = options?.fullAccess === true;
 
@@ -249,8 +264,11 @@ export function buildSystemPrompt(
       "",
       "Available skills (load full instructions with the skill tool before using one):",
       "Only load or delegate a skill marked [manual-only] when the user explicitly asks for that skill; do not select it automatically based on task relevance.",
+      "When the user requests a listed skill with $skill-id, load it with the skill tool before following it.",
       ...formatSkillIndex(skills),
     );
   }
-  return lines.join("\n");
+  const result = lines.join("\n");
+  options?.debug?.(`Performance: system prompt built duration_ms=${Math.round(performance.now() - started)}`);
+  return result;
 }

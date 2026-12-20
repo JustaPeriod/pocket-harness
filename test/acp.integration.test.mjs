@@ -693,6 +693,61 @@ function serverEnvironment(baseUrl, dataDir) {
   };
 }
 
+test("ACP advertises workspace skills for T3 and preserves skill mentions in prompts", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-skills-"));
+  const extra = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-extra-"));
+  const personalHome = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-home-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-skills-data-"));
+  const model = await startFakeModel();
+  const client = new AcpClient({ ...serverEnvironment(model.baseUrl, dataDir), HOME: personalHome, USERPROFILE: personalHome });
+  try {
+    const write = (root, relative, text) => {
+      const file = path.join(root, relative);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text);
+    };
+    write(workspace, ".agents/skills/review/SKILL.md", "---\nname: fixture-review\ndescription: Review work\n---\nReview instructions.\n");
+    write(extra, ".pocket-harness/skills/manual/SKILL.md", "---\nname: fixture-manual\ndescription: Manual work\ndisable-model-invocation: true\n---\nManual instructions.\n");
+    write(extra, ".agents/skills/duplicate/SKILL.md", "---\nname: fixture-review\ndescription: Duplicate\n---\nDuplicate instructions.\n");
+    write(workspace, ".pocket-harness/commands/fixture-review.md", "---\ndescription: Review command\n---\nCommand instructions.\n");
+    write(workspace, ".agents/skills/invalid/README.md", "Not a skill.");
+    write(personalHome, ".pocket-harness/skills/home/SKILL.md", "---\nname: fixture-home\ndescription: Pocket home skill\n---\nHome instructions.\n");
+    write(personalHome, ".codex/skills/foreign/SKILL.md", "---\nname: fixture-foreign\ndescription: Foreign skill\n---\nForeign instructions.\n");
+    await client.request("initialize", t3InitializeParams());
+    const session = await client.request("session/new", { cwd: workspace, additionalDirectories: [extra], mcpServers: [] });
+    const commands = client.notifications.find((entry) => entry.params?.update?.sessionUpdate === "available_commands_update").params.update.availableCommands;
+    assert.deepEqual(commands.filter((command) => command.name === "$fixture-review"), [{ name: "$fixture-review", description: "Review work" }]);
+    assert.deepEqual(commands.filter((command) => command.name === "$fixture-manual"), [{ name: "$fixture-manual", description: "Manual work" }]);
+    assert.ok(commands.some((command) => command.name === "fixture-review"));
+    assert.ok(!commands.some((command) => command.name === "$invalid"));
+    assert.ok(commands.some((command) => command.name === "$fixture-home"));
+    assert.ok(!commands.some((command) => command.name === "$fixture-foreign"));
+
+    await client.request("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: "$fixture-manual review this" }] });
+    const request = model.calls.at(-1);
+    assert.equal(lastUserText(request), "$fixture-manual review this");
+    assert.ok(request.tools.some((tool) => tool.function.name === "skill"));
+    assert.match(request.messages[0].content, /fixture-manual \[manual-only\]/);
+    assert.match(request.messages[0].content, /fixture-home/);
+    assert.doesNotMatch(request.messages[0].content, /fixture-foreign|Foreign instructions/);
+    assert.match(request.messages[0].content, /When the user requests a listed skill with \$skill-id/);
+
+    const homeSession = await client.request("session/new", { cwd: personalHome, mcpServers: [] });
+    const homeCommands = client.notifications.find((entry) => entry.params?.sessionId === homeSession.sessionId && entry.params.update.sessionUpdate === "available_commands_update").params.update.availableCommands;
+    assert.ok(homeCommands.some((command) => command.name === "$fixture-home"));
+    assert.ok(!homeCommands.some((command) => command.name === "$fixture-foreign"));
+    await client.request("session/prompt", { sessionId: homeSession.sessionId, prompt: [{ type: "text", text: "Hello" }] });
+    assert.doesNotMatch(model.calls.at(-1).messages[0].content, /fixture-foreign|Foreign instructions/);
+  } finally {
+    await client.close();
+    await model.close();
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(extra, { recursive: true, force: true });
+    fs.rmSync(personalHome, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("ACP sessions connect stateless and older T3 MCP servers", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-mcp-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-mcp-data-"));
@@ -1544,7 +1599,7 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
     );
     assert.ok(commandsNotification, "expected advertised ACP commands");
     assert.deepEqual(
-      commandsNotification.params.update.availableCommands.map((command) => command.name),
+      commandsNotification.params.update.availableCommands.map((command) => command.name).filter((name) => !name.startsWith("$")),
       ["compact", "undo", "redo", "branch"],
     );
     const modelOption = newSession.configOptions.find((option) => option.id === "model");

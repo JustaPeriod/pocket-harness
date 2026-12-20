@@ -65,6 +65,7 @@ import {
   type LlmToolCall,
 } from "./llm.js";
 import { limitToolName, sanitizeToolName, uniqueModelToolName } from "./mcp.js";
+import { writeDebugLog } from "./debugLog.js";
 import { buildSystemPrompt } from "./prompt.js";
 import { SessionAttachmentLimitError, SessionStore, type CacheUsage, type StoredCursor, type StoredSession, type TranscriptEntry } from "./sessionStore.js";
 import {
@@ -529,16 +530,25 @@ export class HarnessCore {
     readonly catalog?: CatalogLookup,
   ) {}
 
+  private performanceLogger(): ((message: string) => void) | undefined {
+    return this.config.debug ? (message) => writeDebugLog(this.config.dataDir, message, "debug") : undefined;
+  }
+
   newSession(
     cwd: string,
     additionalDirectories: readonly string[] = [],
     clientSystemPrompt?: ClientSystemPrompt,
     options?: { disabledTools?: readonly string[]; fullAccess?: boolean; subagentParentSessionId?: string },
   ): AgentSession {
+    const debug = this.performanceLogger();
+    const started = performance.now();
+    debug?.(`Performance: session setup started roots=${1 + additionalDirectories.length}`);
     const fullAccess = options?.fullAccess ?? (this.config.fullAccess === true);
+    const workspaceStarted = performance.now();
     const workspace = new Workspace(cwd, additionalDirectories, {
       allowOutsideRoots: fullAccess,
     });
+    debug?.(`Performance: workspace setup duration_ms=${Math.round(performance.now() - workspaceStarted)}`);
     const now = new Date().toISOString();
     const disabledTools =
       options?.disabledTools !== undefined && options.disabledTools.length > 0
@@ -552,6 +562,7 @@ export class HarnessCore {
       systemPrompt: buildSystemPrompt(workspace, clientSystemPrompt, {
         ...(disabledTools === undefined ? {} : { disabledTools }),
         fullAccess,
+        debug,
       }),
       createdAt: now,
       updatedAt: now,
@@ -578,7 +589,15 @@ export class HarnessCore {
       pluginTools: [],
       extensionsLoaded: false,
     };
-    this.store.save(toStoredSession(session));
+    const saveStarted = performance.now();
+    let saveStatus = "failed";
+    try {
+      this.store.save(toStoredSession(session));
+      saveStatus = "completed";
+    } finally {
+      debug?.(`Performance: initial session save session=${session.id} status=${saveStatus} duration_ms=${Math.round(performance.now() - saveStarted)}`);
+    }
+    debug?.(`Performance: session setup finished session=${session.id} duration_ms=${Math.round(performance.now() - started)}`);
     return session;
   }
 
@@ -608,7 +627,7 @@ export class HarnessCore {
       cwd: workspace.cwd,
       additionalDirectories: [...workspace.roots.slice(1)],
       workspace,
-      systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, { fullAccess }),
+      systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, { fullAccess, debug: this.performanceLogger() }),
       ...(effectiveSystemPrompt === undefined
         ? { clientSystemPrompt: undefined }
         : { clientSystemPrompt: effectiveSystemPrompt }),
@@ -670,7 +689,7 @@ export class HarnessCore {
       cwd: workspace.cwd,
       additionalDirectories: [...workspace.roots.slice(1)],
       workspace,
-      systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, { fullAccess }),
+      systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, { fullAccess, debug: this.performanceLogger() }),
       ...(effectiveSystemPrompt === undefined
         ? {}
         : { clientSystemPrompt: effectiveSystemPrompt }),
@@ -776,6 +795,7 @@ export class HarnessCore {
     session.systemPrompt = buildSystemPrompt(session.workspace, session.clientSystemPrompt, {
       ...(session.disabledTools === undefined ? {} : { disabledTools: session.disabledTools }),
       fullAccess,
+      debug: this.performanceLogger(),
     });
     for (const child of session.activeSubagents ?? []) {
       this.setSessionFullAccess(child, fullAccess);
@@ -783,6 +803,25 @@ export class HarnessCore {
   }
 
   async prompt(
+    session: AgentSession,
+    prompt: PromptContent,
+    host: AgentHost,
+    signal: AbortSignal,
+  ): Promise<StopReason> {
+    if (!this.config.debug) return this.runPrompt(session, prompt, host, signal);
+    const started = performance.now();
+    let outcome: string = "failed";
+    host.debug?.(`Performance: prompt started session=${session.id}`);
+    try {
+      const result = await this.runPrompt(session, prompt, host, signal);
+      outcome = result;
+      return result;
+    } finally {
+      host.debug?.(`Performance: prompt finished session=${session.id} status=${outcome} duration_ms=${Math.round(performance.now() - started)}`);
+    }
+  }
+
+  private async runPrompt(
     session: AgentSession,
     prompt: PromptContent,
     host: AgentHost,
@@ -987,7 +1026,9 @@ export class HarnessCore {
         let localRequestTokens = 0;
         let chainFallbackUsed = false;
         while (result === undefined) {
+          const preparationStarted = performance.now();
           await this.autoCompactIfNeeded(session, host, signal, requestConfig, tools);
+          if (this.config.debug) host.debug?.(`Performance: context preparation session=${session.id} duration_ms=${Math.round(performance.now() - preparationStarted)}`);
           throwIfAborted(signal);
           localRequestTokens = this.localContextTokens(session, tools);
           const useResponsesChain =
@@ -1016,6 +1057,9 @@ export class HarnessCore {
             ...messagesForRequest,
           ];
           let emittedOutput = false;
+          const modelStarted = performance.now();
+          let firstDeltaMs: number | undefined;
+          if (this.config.debug) host.debug?.(`Performance: model started session=${session.id} step=${stepNumber + 1} model=${requestConfig.model}`);
           try {
             result = await streamChatCompletion(
               modelCallConfig,
@@ -1023,6 +1067,7 @@ export class HarnessCore {
               tools,
               signal,
               async (delta) => {
+                if (delta.text.length > 0 && firstDeltaMs === undefined) firstDeltaMs = Math.round(performance.now() - modelStarted);
                 if (delta.text.length > 0) emittedOutput = true;
                 if (delta.type === "text") {
                   await host.emit({ type: "message_delta", messageId: stepId, text: delta.text });
@@ -1031,7 +1076,9 @@ export class HarnessCore {
                 }
               },
             );
+            if (this.config.debug) host.debug?.(`Performance: model finished session=${session.id} step=${stepNumber + 1} status=completed duration_ms=${Math.round(performance.now() - modelStarted)} first_text_ms=${firstDeltaMs ?? "none"} tool_calls=${result.toolCalls.length}`);
           } catch (error) {
+            if (this.config.debug) host.debug?.(`Performance: model finished session=${session.id} step=${stepNumber + 1} status=${signal.aborted ? "cancelled" : "failed"} duration_ms=${Math.round(performance.now() - modelStarted)} first_text_ms=${firstDeltaMs ?? "none"}`);
             if (signal.aborted) throw error;
             if (
               useResponsesChain &&
@@ -1158,6 +1205,9 @@ export class HarnessCore {
                 }
                 return Object.keys(entry).length > 0 ? entry : undefined;
               })();
+        if (this.config.debug && result.usage !== undefined) {
+          host.debug?.(`Performance: model usage session=${session.id} step=${stepNumber} prompt_tokens=${result.usage.promptTokens ?? "unknown"} cached_prompt_tokens=${result.usage.cachedPromptTokens ?? "unknown"} completion_tokens=${result.usage.completionTokens ?? "unknown"}`);
+        }
         if (cacheUsage !== undefined) {
           session.lastCacheUsage = cacheUsage;
           host.debug?.(
@@ -1207,6 +1257,9 @@ export class HarnessCore {
             };
           }
           const pendingImages: WireImage[] = [];
+          const toolStarted = performance.now();
+          let toolOutcome = "returned";
+          if (this.config.debug) host.debug?.(`Performance: tool started session=${session.id} tool=${call.name} call=${call.id}`);
           try {
             const output = await this.runToolCall(
               session,
@@ -1219,6 +1272,7 @@ export class HarnessCore {
             );
             return { output, images: pendingImages, cancelled: false };
           } catch (error) {
+            toolOutcome = callSignal.aborted || error instanceof CancelledWithOutputError ? "cancelled" : "failed";
             if (error instanceof CancelledWithOutputError) {
               return { output: error.output, images: [], cancelled: true };
             }
@@ -1234,6 +1288,8 @@ export class HarnessCore {
               images: [],
               cancelled: false,
             };
+          } finally {
+            if (this.config.debug) host.debug?.(`Performance: tool finished session=${session.id} tool=${call.name} call=${call.id} status=${toolOutcome} duration_ms=${Math.round(performance.now() - toolStarted)}`);
           }
         };
 
