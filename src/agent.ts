@@ -40,12 +40,15 @@ import {
   wireContentText,
   withConversationSummary,
   type CompactionMetadata,
+  type CompactionSkillSummary,
   type CompactionTrigger,
   type ConversationSummaryContext,
+  type LoadedSkillRef,
 } from "./context.js";
 import {
   discoverCommands,
   discoverExtensionSources,
+  discoverSkills,
   expandCustomCommand,
   hookMatchesTool,
   isWorkspaceTrustedForExtensions,
@@ -158,6 +161,7 @@ export interface SessionCheckpoint {
   tokenEstimateRatio?: number;
   title?: string;
   todos?: PlanItem[];
+  loadedSkills?: LoadedSkillRef[];
 }
 
 interface HookOutcome {
@@ -179,6 +183,7 @@ export interface AgentSession {
   additionalDirectories: string[];
   workspace: Workspace;
   systemPrompt: string;
+  instructionPaths?: string[];
   createdAt: string;
   updatedAt: string;
   title?: string;
@@ -204,6 +209,7 @@ export interface AgentSession {
   mcpTools: McpToolBinding[];
   shellJobs: ShellJobManager;
   todos?: PlanItem[];
+  loadedSkills?: LoadedSkillRef[];
   parentSessionId?: string;
   subagentParentSessionId?: string;
   childSessionIds?: string[];
@@ -451,6 +457,7 @@ function toStoredSession(session: AgentSession): StoredSession {
     ...(session.tokenEstimateRatio === undefined ? {} : { tokenEstimateRatio: session.tokenEstimateRatio }),
     ...(session.lastCacheUsage === undefined ? {} : { lastCacheUsage: session.lastCacheUsage }),
     ...(session.todos === undefined ? {} : { todos: session.todos }),
+    ...(session.loadedSkills === undefined ? {} : { loadedSkills: session.loadedSkills }),
     ...(session.parentSessionId === undefined
       ? {}
       : { parentSessionId: session.parentSessionId }),
@@ -579,6 +586,7 @@ export class HarnessCore {
       options?.disabledTools !== undefined && options.disabledTools.length > 0
         ? [...options.disabledTools]
         : undefined;
+    let instructionPaths: string[] = [];
     const session: AgentSession = {
       id: newId("ph"),
       cwd: workspace.cwd,
@@ -588,7 +596,11 @@ export class HarnessCore {
         ...(disabledTools === undefined ? {} : { disabledTools }),
         fullAccess,
         debug,
+        onInstructionPaths: (paths) => {
+          instructionPaths = paths;
+        },
       }),
+      instructionPaths,
       createdAt: now,
       updatedAt: now,
       ...(clientSystemPrompt === undefined ? {} : { clientSystemPrompt }),
@@ -606,6 +618,7 @@ export class HarnessCore {
       mcpTools: [],
       shellJobs: new ShellJobManager(),
       todos: [],
+      loadedSkills: [],
       childSessionIds: [],
       cursors: [],
       undoStack: [],
@@ -647,12 +660,20 @@ export class HarnessCore {
     const storedArchived = stored.archivedMessages ?? [];
     const archivedMessages = compactArchivedImagePayloads(storedArchived).messages;
     trimArchivedMessages(archivedMessages, this.archivedMessageLimit());
+    let instructionPaths: string[] = [];
     const session: AgentSession = {
       ...stored,
       cwd: workspace.cwd,
       additionalDirectories: [...workspace.roots.slice(1)],
       workspace,
-      systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, { fullAccess, debug: this.performanceLogger() }),
+      systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, {
+        fullAccess,
+        debug: this.performanceLogger(),
+        onInstructionPaths: (paths) => {
+          instructionPaths = paths;
+        },
+      }),
+      instructionPaths,
       ...(effectiveSystemPrompt === undefined
         ? { clientSystemPrompt: undefined }
         : { clientSystemPrompt: effectiveSystemPrompt }),
@@ -669,6 +690,7 @@ export class HarnessCore {
       mcpTools: [],
       shellJobs: new ShellJobManager(),
       todos: stored.todos ?? [],
+      loadedSkills: stored.loadedSkills ?? [],
       childSessionIds: stored.childSessionIds ?? [],
       cursors: stored.cursors ?? [],
       undoStack: [],
@@ -709,12 +731,20 @@ export class HarnessCore {
     const effectiveSystemPrompt = clientSystemPrompt ?? source.clientSystemPrompt;
     const forkedArchived = structuredClone(source.archivedMessages);
     trimArchivedMessages(forkedArchived, this.archivedMessageLimit());
+    let instructionPaths: string[] = [];
     const session: AgentSession = {
       id: newId("ph"),
       cwd: workspace.cwd,
       additionalDirectories: [...workspace.roots.slice(1)],
       workspace,
-      systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, { fullAccess, debug: this.performanceLogger() }),
+      systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, {
+        fullAccess,
+        debug: this.performanceLogger(),
+        onInstructionPaths: (paths) => {
+          instructionPaths = paths;
+        },
+      }),
+      instructionPaths,
       ...(effectiveSystemPrompt === undefined
         ? {}
         : { clientSystemPrompt: effectiveSystemPrompt }),
@@ -755,6 +785,7 @@ export class HarnessCore {
       mcpTools: [],
       shellJobs: new ShellJobManager(),
       todos: structuredClone(source.todos ?? []),
+      loadedSkills: (source.loadedSkills ?? []).map((skill) => ({ ...skill })),
       parentSessionId: source.id,
       childSessionIds: [],
       cursors: [],
@@ -824,6 +855,9 @@ export class HarnessCore {
       ...(session.disabledTools === undefined ? {} : { disabledTools: session.disabledTools }),
       fullAccess,
       debug: this.performanceLogger(),
+      onInstructionPaths: (paths) => {
+        session.instructionPaths = paths;
+      },
     });
     for (const child of session.activeSubagents ?? []) {
       this.setSessionFullAccess(child, fullAccess);
@@ -1581,11 +1615,47 @@ export class HarnessCore {
   }
 
   private summaryContext(session: AgentSession): ConversationSummaryContext {
+    let skills: CompactionSkillSummary[] | undefined;
+    if (session.loadedSkills !== undefined) {
+      if (
+        session.loadedSkills.length === 0 ||
+        session.historySummary === undefined ||
+        session.historySummary.trim().length === 0
+      ) {
+        skills = [];
+      } else {
+        const discovered =
+          session.workspace === undefined ? [] : discoverSkills(session.workspace.roots);
+        const byPath = new Map<string, (typeof discovered)[number]>();
+        for (const skill of discovered) {
+          byPath.set(skill.path, skill);
+        }
+        skills = session.loadedSkills.map((ref) => {
+          const loaded = byPath.get(ref.path);
+          if (loaded === undefined) return { id: ref.id, path: ref.path };
+          return { id: loaded.id, path: loaded.path, body: loaded.body };
+        });
+      }
+    }
     return {
       compaction: session.lastCompaction,
       todos: session.todos,
       jobs: session.shellJobs?.list(),
+      ...(skills === undefined ? {} : { skills }),
+      ...(session.instructionPaths === undefined || session.instructionPaths.length === 0
+        ? {}
+        : { instructionPaths: session.instructionPaths }),
     };
+  }
+
+  private recordLoadedSkill(session: AgentSession, skillId: string, skillPath: string): void {
+    const id = skillId.trim();
+    const resolvedPath = skillPath.trim();
+    if (id.length === 0 || resolvedPath.length === 0) return;
+    const current = session.loadedSkills ?? (session.loadedSkills = []);
+    const existingIndex = current.findIndex((entry) => entry.path === resolvedPath);
+    if (existingIndex >= 0) current.splice(existingIndex, 1);
+    current.push({ id, path: resolvedPath });
   }
 
   private recordCompaction(
@@ -2013,11 +2083,24 @@ export class HarnessCore {
   ): boolean {
     const protectTokens = options.protectTokens ?? PRUNE_PROTECT_TOKENS;
     const minSavings = options.minSavingsTokens ?? PRUNE_MIN_SAVING_TOKENS;
+    const protectedSkillCallIds = new Set<string>();
+    for (const message of session.messages) {
+      if (message.role !== "assistant" || message.tool_calls === undefined) continue;
+      for (const toolCall of message.tool_calls) {
+        if (toolCall.function.name === "skill") protectedSkillCallIds.add(toolCall.id);
+      }
+    }
     const candidates: Array<{ index: number; message: WireMessage }> = [];
     let protectedTokens = 0;
     for (let index = session.messages.length - 1; index >= 0; index--) {
       const message = session.messages[index]!;
       if (message.role !== "tool") continue;
+      if (
+        message.tool_call_id !== undefined &&
+        protectedSkillCallIds.has(message.tool_call_id)
+      ) {
+        continue;
+      }
       const content = wireContentText(message.content);
       const tokens = estimateTokens(content);
       if (protectedTokens < protectTokens) {
@@ -2427,6 +2510,7 @@ export class HarnessCore {
         : { tokenEstimateRatio: session.tokenEstimateRatio }),
       ...(session.title === undefined ? {} : { title: session.title }),
       todos: (session.todos ?? []).map((todo) => ({ ...todo })),
+      loadedSkills: (session.loadedSkills ?? []).map((skill) => ({ ...skill })),
     };
   }
 
@@ -2443,6 +2527,7 @@ export class HarnessCore {
     session.tokenEstimateRatio = checkpoint.tokenEstimateRatio;
     session.title = checkpoint.title;
     session.todos = (checkpoint.todos ?? []).map((todo) => ({ ...todo }));
+    session.loadedSkills = (checkpoint.loadedSkills ?? []).map((skill) => ({ ...skill }));
     session.providerResponseState = undefined;
     this.resetPrecompute(session, true);
   }
@@ -3224,6 +3309,19 @@ export class HarnessCore {
       if (session.maxOutputTokens !== undefined) child.maxOutputTokens = session.maxOutputTokens;
       child.title =
         description.length > 100 ? `${description.slice(0, 97)}...` : description || "Subagent";
+      if ((session.loadedSkills ?? []).length > 0 && !childDisabledTools.includes("skill")) {
+        const availablePaths = new Set(discoverSkills(child.workspace.roots).map((skill) => skill.path));
+        const skillIds = [
+          ...new Set(
+            session.loadedSkills!
+              .filter((skill) => availablePaths.has(skill.path))
+              .map((skill) => skill.id),
+          ),
+        ];
+        if (skillIds.length > 0) {
+          child.systemPrompt = `${child.systemPrompt}\n\nActive skills in parent session (load with the skill tool if relevant to your task): ${skillIds.join(", ")}`;
+        }
+      }
       child.mcpTools = [...session.mcpTools];
       child.extensionsLoaded = session.extensionsLoaded;
       if (session.hooks !== undefined) child.hooks = [...session.hooks];
@@ -3658,6 +3756,12 @@ export class HarnessCore {
         };
       }
       const status = result.isError ? "failed" : "completed";
+      if (descriptor.name === "skill" && !result.isError) {
+        const raw = result.rawOutput as { id?: unknown; path?: unknown } | undefined;
+        if (typeof raw?.id === "string" && typeof raw?.path === "string") {
+          this.recordLoadedSkill(session, raw.id, raw.path);
+        }
+      }
       await host.emit({
         type: "tool_call_update",
         toolCallId: call.id,

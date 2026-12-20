@@ -2,7 +2,7 @@ import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import type { CompactionMetadata } from "./context.js";
+import type { CompactionMetadata, LoadedSkillRef } from "./context.js";
 import { acquireBakeryLockSync } from "./fileLock.js";
 import type { AgentEvent, ClientSystemPrompt, PlanItem, WireContentPart, WireImage, WireMessage } from "./types.js";
 
@@ -49,6 +49,7 @@ export interface StoredSession {
   tokenEstimateRatio?: number;
   lastCacheUsage?: CacheUsage;
   todos?: PlanItem[];
+  loadedSkills?: LoadedSkillRef[];
   parentSessionId?: string;
   subagentParentSessionId?: string;
   childSessionIds?: string[];
@@ -451,6 +452,19 @@ function parseStoredSession(value: unknown): StoredSession {
           ),
         }
       : {}),
+    ...(Array.isArray(record.loadedSkills)
+      ? {
+          loadedSkills: record.loadedSkills.filter(
+            (entry): entry is LoadedSkillRef =>
+              entry !== null &&
+              typeof entry === "object" &&
+              typeof (entry as { id?: unknown }).id === "string" &&
+              (entry as { id: string }).id.trim().length > 0 &&
+              typeof (entry as { path?: unknown }).path === "string" &&
+              (entry as { path: string }).path.trim().length > 0,
+          ),
+        }
+      : {}),
     ...(typeof record.parentSessionId === "string"
       ? { parentSessionId: record.parentSessionId }
       : {}),
@@ -507,6 +521,7 @@ function metaFromSession(session: StoredSession): Record<string, unknown> {
   if (session.tokenEstimateRatio !== undefined) meta.tokenEstimateRatio = session.tokenEstimateRatio;
   if (session.lastCacheUsage !== undefined) meta.lastCacheUsage = session.lastCacheUsage;
   if (session.todos !== undefined) meta.todos = session.todos;
+  if (session.loadedSkills !== undefined) meta.loadedSkills = session.loadedSkills;
   if (session.parentSessionId !== undefined) meta.parentSessionId = session.parentSessionId;
   if (session.subagentParentSessionId !== undefined) meta.subagentParentSessionId = session.subagentParentSessionId;
   if (session.childSessionIds !== undefined) meta.childSessionIds = session.childSessionIds;

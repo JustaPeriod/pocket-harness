@@ -55,7 +55,7 @@ export const COMPACTION_SYSTEM_PROMPT = [
   "Distinguish verified changes from edits made after the last check so unverified work is not treated as passing.",
   "Keep concrete identifiers, URLs, tool names, and numbers. Do not invent details. Do not call tools.",
   "When exact lists, diffs, or file contents were not preserved verbatim, point to git or the workspace files as the source of truth rather than paraphrasing.",
-  "Do not copy the current todo list or background shell job list into the summary; live session state for todos and background jobs is attached automatically after compaction.",
+  "Do not copy the current todo list, background shell job list, or full skill instructions into the summary; live session state for todos, background jobs, and active loaded skills is attached automatically after compaction.",
   "Return only the updated summary as Markdown with these sections, omitting empty sections:",
   "## User requests, follow-ups, goals, constraints",
   "## Files and workspace",
@@ -86,9 +86,22 @@ export interface CompactionJobSummary {
   finishedAt?: string;
 }
 
+export interface LoadedSkillRef {
+  id: string;
+  path: string;
+}
+
+export interface CompactionSkillSummary {
+  id: string;
+  path?: string;
+  body?: string;
+}
+
 export interface PostCompactionLiveState {
   todos?: readonly PlanItem[];
   jobs?: readonly CompactionJobSummary[];
+  skills?: readonly CompactionSkillSummary[];
+  instructionPaths?: readonly string[];
 }
 
 export interface ConversationSummaryContext extends PostCompactionLiveState {
@@ -242,6 +255,9 @@ export function estimateMessageTokens(message: WireMessage, tokenScale = 1): num
 
 const MAX_SUMMARY_JOBS = 20;
 const MAX_SUMMARY_JOB_COMMAND_CHARS = 200;
+const MAX_SUMMARY_SKILL_CHARS = 8_000;
+const MAX_SUMMARY_SKILLS_TOTAL_CHARS = 24_000;
+const MAX_SUMMARY_INSTRUCTION_PATHS = 10;
 
 function formatCompactionTrigger(trigger: CompactionTrigger): string {
   if (trigger === "manual") return "manual";
@@ -301,6 +317,42 @@ function formatSummaryJobs(jobs: readonly CompactionJobSummary[] | undefined): s
   return `${header}\n${lines.join("\n")}`;
 }
 
+function formatSummarySkills(
+  skills: readonly CompactionSkillSummary[] | undefined,
+): string | undefined {
+  if (skills === undefined) return undefined;
+  if (skills.length === 0) return "Active loaded skills (authoritative session state):\n(none)";
+  let remainingChars = MAX_SUMMARY_SKILLS_TOTAL_CHARS;
+  const entries: string[] = [];
+  for (const skill of skills) {
+    const body = skill.body?.trim();
+    const location = skill.path === undefined ? "" : ` (${skill.path})`;
+    if (body === undefined || body.length === 0) {
+      entries.push(`- ${skill.id}${location}: (skill no longer available on disk; reload if restored)`);
+      continue;
+    }
+    if (body.length <= MAX_SUMMARY_SKILL_CHARS && body.length <= remainingChars) {
+      remainingChars -= body.length;
+      entries.push(`### Skill ${skill.id}${location}\n${body}`);
+    } else {
+      entries.push(
+        `- ${skill.id}${location}: (omitted to stay within budget; reload with the skill tool if needed)`,
+      );
+    }
+  }
+  return `Active loaded skills (authoritative session state):\n${entries.join("\n\n")}`;
+}
+
+function formatSummaryInstructionReminder(
+  paths: readonly string[] | undefined,
+): string | undefined {
+  if (paths === undefined || paths.length === 0) return undefined;
+  const shown = paths.slice(0, MAX_SUMMARY_INSTRUCTION_PATHS);
+  const remaining = paths.length - shown.length;
+  const list = remaining > 0 ? `${shown.join(", ")}, +${remaining} more` : shown.join(", ");
+  return `Repository instructions reminder: continue following the AGENTS.md instructions from the opening system prompt (${list}).`;
+}
+
 export function formatPostCompactionLiveState(
   historySummary: string | undefined,
   state?: PostCompactionLiveState,
@@ -308,10 +360,14 @@ export function formatPostCompactionLiveState(
   const summary = historySummary?.trim();
   if (summary === undefined || summary.length === 0 || state === undefined) return undefined;
   const sections: string[] = [];
+  const instructionReminder = formatSummaryInstructionReminder(state.instructionPaths);
+  if (instructionReminder !== undefined) sections.push(instructionReminder);
   const todosSection = formatSummaryTodos(state.todos);
   if (todosSection !== undefined) sections.push(todosSection);
   const jobsSection = formatSummaryJobs(state.jobs);
   if (jobsSection !== undefined) sections.push(jobsSection);
+  const skillsSection = formatSummarySkills(state.skills);
+  if (skillsSection !== undefined) sections.push(skillsSection);
   if (sections.length === 0) return undefined;
   return `Latest authoritative session state (supersedes any earlier session state block in this conversation):\n\n${sections.join("\n\n")}`;
 }

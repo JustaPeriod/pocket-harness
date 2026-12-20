@@ -141,7 +141,7 @@ test("compaction transcript reduces in levels and adds grounding facts", () => {
   assert.match(COMPACTION_SYSTEM_PROMPT, /Distinguish verified changes from edits made after the last check/);
   assert.ok(COMPACTION_SYSTEM_PROMPT.includes("## Failed attempts and pitfalls"));
   assert.match(COMPACTION_SYSTEM_PROMPT, /source of truth/i);
-  assert.match(COMPACTION_SYSTEM_PROMPT, /Do not copy the current todo list or background shell job list/);
+  assert.match(COMPACTION_SYSTEM_PROMPT, /Do not copy the current todo list, background shell job list, or full skill instructions/);
   assert.ok(COMPACTION_SYSTEM_PROMPT.includes("## Open work"));
 });
 
@@ -416,9 +416,75 @@ test("withConversationSummary stays cache-stable while formatPostCompactionLiveS
   const emptyState = formatPostCompactionLiveState("## Open work\n- Old plan", {
     todos: [],
     jobs: [],
+    skills: [],
   });
   assert.match(emptyState, /Current todo list \(authoritative session state\):\n\(none\)/);
   assert.match(emptyState, /Background shell jobs \(authoritative session state\):\n\(none\)/);
+  assert.match(emptyState, /Active loaded skills \(authoritative session state\):\n\(none\)/);
+
+  const skillState = formatPostCompactionLiveState("summary", {
+    instructionPaths: ["AGENTS.md", "packages/app/AGENTS.md"],
+    skills: [
+      { id: "normal-skill", path: "/repo/.pocket-harness/skills/normal-skill/SKILL.md", body: "Always verify builds." },
+      { id: "huge-skill", path: "/repo/.pocket-harness/skills/huge-skill/SKILL.md", body: "h".repeat(9_000) },
+      { id: "deleted-skill" },
+    ],
+  });
+  assert.match(
+    skillState,
+    /Repository instructions reminder: continue following the AGENTS\.md instructions from the opening system prompt \(AGENTS\.md, packages\/app\/AGENTS\.md\)\./,
+  );
+  assert.match(skillState, /### Skill normal-skill \(\/repo\/\.pocket-harness\/skills\/normal-skill\/SKILL\.md\)\nAlways verify builds\./);
+  assert.match(skillState, /- huge-skill .*: \(omitted to stay within budget; reload with the skill tool if needed\)/);
+  assert.match(skillState, /- deleted-skill: \(skill no longer available on disk; reload if restored\)/);
+  assert.ok(!emptyState.includes("Repository instructions reminder"));
+});
+
+test("tool pruning protects loaded skill outputs while pruning other older tool outputs", () => {
+  const core = new HarnessCore({}, {});
+  const skillOutput = `Skill demo:\n\n${"S".repeat(8_000)}`;
+  const otherOldOutput = "A".repeat(8_000);
+  const newOutput = "B".repeat(12_000);
+  const session = {
+    systemPrompt: "sys",
+    historySummary: undefined,
+    archivedMessages: [],
+    messages: [
+      { role: "user", content: "current" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id: "skill_call",
+            type: "function",
+            function: { name: "skill", arguments: JSON.stringify({ id: "demo" }) },
+          },
+          {
+            id: "other_call",
+            type: "function",
+            function: { name: "read_file", arguments: JSON.stringify({ path: "a" }) },
+          },
+          {
+            id: "new_call",
+            type: "function",
+            function: { name: "read_file", arguments: JSON.stringify({ path: "b" }) },
+          },
+        ],
+      },
+      { role: "tool", tool_call_id: "skill_call", content: skillOutput },
+      { role: "tool", tool_call_id: "other_call", content: otherOldOutput },
+      { role: "tool", tool_call_id: "new_call", content: newOutput },
+    ],
+  };
+  const changed = core.pruneOldToolOutputs(session, 3_000, [], {
+    protectTokens: 2_500,
+    minSavingsTokens: 200,
+  });
+  assert.equal(changed, true);
+  assert.equal(session.messages[2].content, skillOutput, "skill output must be protected from pruning");
+  assert.match(session.messages[3].content, /^\[Earlier tool output omitted/);
+  assert.equal(session.messages[4].content, newOutput);
 });
 
 test("serializeTranscriptLevel labels tool-origin user messages as tool attachments and excludes them in user_only", () => {

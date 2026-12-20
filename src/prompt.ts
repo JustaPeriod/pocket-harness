@@ -19,6 +19,7 @@ export interface BuildSystemPromptOptions {
   disabledTools?: readonly string[];
   fullAccess?: boolean;
   debug?: (message: string) => void;
+  onInstructionPaths?: (paths: string[]) => void;
 }
 
 const MAX_AGENTS_FILE_CHARS = 24_000;
@@ -62,7 +63,11 @@ interface InstructionQueueItem {
   rules: readonly IgnoreRule[];
 }
 
-function readAgentsInstructions(workspace: Workspace, debug?: (message: string) => void): string | undefined {
+function readAgentsInstructions(
+  workspace: Workspace,
+  debug?: (message: string) => void,
+  onInstructionPaths?: (paths: string[]) => void,
+): string | undefined {
   const started = performance.now();
   let unreadableDirectories = 0;
   let directoriesScanned = 0;
@@ -150,8 +155,12 @@ function readAgentsInstructions(workspace: Workspace, debug?: (message: string) 
     if (discoveryTruncated) break;
   }
   debug?.(`Performance: instruction discovery finished directories=${directoriesScanned} queued=${queue.length - directoriesScanned} files=${files.length} unreadable=${unreadableDirectories} capped=${discoveryTruncated} duration_ms=${Math.round(performance.now() - started)}`);
-  if (files.length === 0) return undefined;
+  if (files.length === 0) {
+    onInstructionPaths?.([]);
+    return undefined;
+  }
   const sections: string[] = [];
+  const includedPaths: string[] = [];
   let total = 0;
   for (const file of files) {
     const section =
@@ -163,6 +172,7 @@ function readAgentsInstructions(workspace: Workspace, debug?: (message: string) 
       sections.push("...(AGENTS.md instructions truncated)");
       break;
     }
+    includedPaths.push(file.label);
     if (section.length <= remaining) {
       sections.push(section);
       total += section.length;
@@ -171,6 +181,7 @@ function readAgentsInstructions(workspace: Workspace, debug?: (message: string) 
       break;
     }
   }
+  onInstructionPaths?.(includedPaths);
   if (discoveryTruncated) {
     sections.push(
       `...(AGENTS.md discovery capped at ${MAX_AGENTS_FILES} files)`,
@@ -197,7 +208,11 @@ export function buildSystemPrompt(
   options?.debug?.(`Performance: shell detection duration_ms=${Math.round(performance.now() - started)}`);
   const roots = workspace.roots.join(", ");
   const platform = `${process.platform} (${process.arch})`;
-  const agentsInstructions = readAgentsInstructions(workspace, options?.debug);
+  const agentsInstructions = readAgentsInstructions(
+    workspace,
+    options?.debug,
+    options?.onInstructionPaths,
+  );
   const skillsStarted = performance.now();
   const skills = discoverSkills(workspace.roots);
   options?.debug?.(`Performance: skill discovery count=${skills.length} duration_ms=${Math.round(performance.now() - skillsStarted)}`);

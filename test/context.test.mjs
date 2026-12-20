@@ -391,3 +391,177 @@ test("chat provider rejecting trailing system message falls back to opening syst
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test("loaded skills are tracked, re-injected after compaction, persisted, and shared with subagents", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-skill-state-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-skill-state-data-"));
+  const skillDir = path.join(workspace, ".pocket-harness", "skills", "demo-skill");
+  fs.mkdirSync(skillDir, { recursive: true });
+  const skillPath = path.join(skillDir, "SKILL.md");
+  fs.writeFileSync(skillPath, "---\nname: demo-skill\ndescription: Demo skill rules\n---\nAlways use strict mode.\n");
+  fs.writeFileSync(path.join(workspace, "AGENTS.md"), "Follow repo rules.\n");
+
+  const sockets = new Set();
+  const calls = [];
+  let step = 0;
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    calls.push(body);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (body.tools === undefined) {
+      response.write(sse({ choices: [{ index: 0, delta: { content: "SKILL SUMMARY" }, finish_reason: "stop" }] }));
+      response.write(sse({ choices: [], usage: { prompt_tokens: 40, completion_tokens: 10, total_tokens: 50 } }));
+      response.end("data: [DONE]\n\n");
+      return;
+    }
+    const userText = lastUserText(body);
+    const hasToolResult = body.messages.some((m) => m.role === "tool");
+    if (userText === "Load demo" && !hasToolResult) {
+      step += 1;
+      response.write(
+        sse({
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_skill_1",
+                    type: "function",
+                    function: { name: "skill", arguments: JSON.stringify({ id: "demo-skill" }) },
+                  },
+                ],
+              },
+              finish_reason: "tool_calls",
+            },
+          ],
+        }),
+      );
+      response.write(sse({ choices: [], usage: { prompt_tokens: 500, completion_tokens: 20, total_tokens: 520 } }));
+      response.end("data: [DONE]\n\n");
+      return;
+    }
+    if (userText === "Spawn child" && !hasToolResult) {
+      response.write(
+        sse({
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_sub_1",
+                    type: "function",
+                    function: {
+                      name: "subagent",
+                      arguments: JSON.stringify({ description: "Side check", prompt: "Child task" }),
+                    },
+                  },
+                ],
+              },
+              finish_reason: "tool_calls",
+            },
+          ],
+        }),
+      );
+      response.write(sse({ choices: [], usage: { prompt_tokens: 500, completion_tokens: 20, total_tokens: 520 } }));
+      response.end("data: [DONE]\n\n");
+      return;
+    }
+    response.write(sse({ choices: [{ index: 0, delta: { content: `Done: ${userText}` }, finish_reason: "stop" }] }));
+    response.write(sse({ choices: [], usage: { prompt_tokens: 500, completion_tokens: 20, total_tokens: 520 } }));
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const config = {
+      baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+      apiKey: "test-key",
+      model: "fake-model",
+      reasoningEffort: "off",
+      contextWindow: 65536,
+      autoCompact: true,
+      compactBuffer: undefined,
+      keepRecentTokens: undefined,
+      summaryMaxTokens: undefined,
+      maxSteps: 8,
+      maxTokens: undefined,
+      temperature: undefined,
+      requestTimeoutMs: 5000,
+      shellTimeoutMs: 5000,
+      dataDir,
+      debug: false,
+    };
+    const core = new HarnessCore(config, new SessionStore(dataDir));
+    const session = core.newSession(workspace);
+    const host = {
+      async emit() {},
+      async requestPermission() {
+        return "allow";
+      },
+      debug() {},
+    };
+    const signal = new AbortController().signal;
+
+    assert.equal(await core.prompt(session, { text: "Load demo" }, host, signal), "end_turn");
+    assert.deepEqual(session.loadedSkills, [{ id: "demo-skill", path: skillPath }]);
+
+    // Manual compact, then edit skill on disk and verify live re-injection picks up the updated body.
+    assert.equal(await core.prompt(session, { text: "/compact" }, host, signal), "end_turn");
+    fs.writeFileSync(skillPath, "---\nname: demo-skill\ndescription: Demo skill rules\n---\nUpdated strict rule.\n");
+    assert.equal(await core.prompt(session, { text: "After compact" }, host, signal), "end_turn");
+    const afterCompactTrailing = calls.at(-1).messages.at(-1);
+    assert.equal(afterCompactTrailing.role, "system");
+    assert.match(
+      afterCompactTrailing.content,
+      /Repository instructions reminder: continue following the AGENTS\.md instructions from the opening system prompt \(AGENTS\.md\)\./,
+    );
+    assert.match(afterCompactTrailing.content, /Active loaded skills \(authoritative session state\):/);
+    assert.match(afterCompactTrailing.content, /### Skill demo-skill/);
+    assert.match(afterCompactTrailing.content, /Updated strict rule\./);
+
+    // Subagent receives awareness of parent's active skills.
+    assert.equal(await core.prompt(session, { text: "Spawn child" }, host, signal), "end_turn");
+    const childCall = calls.find((call) => lastUserText(call) === "Child task");
+    assert.ok(childCall, "expected subagent model call");
+    assert.match(
+      childCall.messages[0].content,
+      /Active skills in parent session \(load with the skill tool if relevant to your task\): demo-skill/,
+    );
+
+    // Reload, fork, undo/redo preserve loadedSkills.
+    const reloaded = core.loadSession(session.id);
+    assert.deepEqual(reloaded.loadedSkills, [{ id: "demo-skill", path: skillPath }]);
+    const forked = core.forkSession(session);
+    assert.deepEqual(forked.loadedSkills, [{ id: "demo-skill", path: skillPath }]);
+
+    // Forking into a different workspace with a same-named skill must not substitute it.
+    const otherWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-other-ws-"));
+    try {
+      const otherSkillDir = path.join(otherWorkspace, ".pocket-harness", "skills", "demo-skill");
+      fs.mkdirSync(otherSkillDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(otherSkillDir, "SKILL.md"),
+        "---\nname: demo-skill\ndescription: Different workspace skill\n---\nWRONG WORKSPACE RULE.\n",
+      );
+      const forkedOther = core.forkSession(session, otherWorkspace);
+      assert.equal(await core.prompt(forkedOther, { text: "Check forked skill" }, host, signal), "end_turn");
+      const forkedTrailing = calls.at(-1).messages.at(-1).content;
+      assert.ok(!forkedTrailing.includes("WRONG WORKSPACE RULE."), "fork must not substitute a different workspace's skill");
+      assert.match(forkedTrailing, /skill no longer available on disk/);
+    } finally {
+      fs.rmSync(otherWorkspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
