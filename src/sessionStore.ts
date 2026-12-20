@@ -4,7 +4,7 @@ import * as path from "node:path";
 
 import type { CompactionMetadata, LoadedSkillRef } from "./context.js";
 import { acquireBakeryLockSync } from "./fileLock.js";
-import type { AgentEvent, ClientSystemPrompt, PlanItem, WireContentPart, WireImage, WireMessage } from "./types.js";
+import type { AgentEvent, ClientSystemPrompt, PlanItem, TokenUsage, WireContentPart, WireImage, WireMessage } from "./types.js";
 
 export interface TranscriptEntry {
   id: string;
@@ -59,6 +59,7 @@ export interface StoredSession {
   providerPromptMessageCount?: number;
   tokenEstimateRatio?: number;
   lastCacheUsage?: CacheUsage;
+  tokenUsage?: TokenUsage;
   todos?: PlanItem[];
   loadedSkills?: LoadedSkillRef[];
   parentSessionId?: string;
@@ -351,6 +352,23 @@ function parseCacheUsage(value: unknown): CacheUsage | undefined {
   return Object.keys(result).length > 0 ? result : undefined;
 }
 
+function parseTokenUsage(value: unknown): TokenUsage | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const totalTokens = record.totalTokens;
+  if (typeof totalTokens !== "number" || !Number.isSafeInteger(totalTokens) || totalTokens < 0) {
+    return undefined;
+  }
+  const result: TokenUsage = { totalTokens };
+  for (const key of ["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens", "thoughtTokens"] as const) {
+    const count = record[key];
+    if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) {
+      result[key] = count;
+    }
+  }
+  return result;
+}
+
 function parseCompactionMetadata(value: unknown): CompactionMetadata | undefined {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
   const record = value as Record<string, unknown>;
@@ -447,6 +465,9 @@ function parseStoredSession(value: unknown): StoredSession {
     ...(parseCacheUsage(record.lastCacheUsage) === undefined
       ? {}
       : { lastCacheUsage: parseCacheUsage(record.lastCacheUsage)! }),
+    ...(parseTokenUsage(record.tokenUsage) === undefined
+      ? {}
+      : { tokenUsage: parseTokenUsage(record.tokenUsage)! }),
     ...(Array.isArray(record.todos)
       ? {
           todos: record.todos.filter(
@@ -567,6 +588,7 @@ function metaFromSession(session: StoredSession): Record<string, unknown> {
   if (session.providerPromptMessageCount !== undefined) meta.providerPromptMessageCount = session.providerPromptMessageCount;
   if (session.tokenEstimateRatio !== undefined) meta.tokenEstimateRatio = session.tokenEstimateRatio;
   if (session.lastCacheUsage !== undefined) meta.lastCacheUsage = session.lastCacheUsage;
+  if (session.tokenUsage !== undefined) meta.tokenUsage = session.tokenUsage;
   if (session.todos !== undefined) meta.todos = session.todos;
   if (session.loadedSkills !== undefined) meta.loadedSkills = session.loadedSkills;
   if (session.parentSessionId !== undefined) meta.parentSessionId = session.parentSessionId;

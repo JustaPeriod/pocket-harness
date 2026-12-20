@@ -101,7 +101,7 @@ export interface ToolContext {
 }
 
 export type AgentEvent =
-  | { type: "token_usage"; model?: string; usage: TokenUsage }
+  | { type: "token_usage"; model?: string; usage: TokenUsage; background?: boolean }
   | { type: "subagent_update"; sessionId: string; title?: string; state: "running" | "idle" | "requires_action"; stopReason?: StopReason | "error" }
   | { type: "subagent_message"; sessionId: string; text: string; messageId: string }
   | { type: "subagent_event"; sessionId: string; event: AgentEvent }
@@ -229,5 +229,6 @@ export interface McpToolBinding {
     signal: AbortSignal,
     elicit?: (request: ElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>,
     scope?: { sessionId: string; toolCallId: string },
+    callerSessionId?: string,
   ): Promise<McpCallOutcome>;
 }

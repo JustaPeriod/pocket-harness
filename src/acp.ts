@@ -1012,6 +1012,9 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           }
           if (controller.signal.aborted || suggestionJobs.get(session.id) !== controller || sessions.get(session.id) !== session) return;
           const usage = toTokenUsage(result.usage);
+          if (usage !== undefined) {
+            core.recordTokenUsage(session, usage, { persist: true });
+          }
           if (clientSupportsTokenUsage && usage !== undefined) {
             await client.notify("session/update", {
               sessionId: session.id,
@@ -1098,7 +1101,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           allowLegacyT3: clientIsLegacyT3,
         },
         onConnectionFailure: (name) => { failedServers.push(name); },
-        sampling: (request, signal) => core.sampleMcp(session, request, signal, async (result) => {
+        sampling: (request, signal, callerSessionId) => core.sampleMcp(session, request, signal, async (result) => {
           const usage = toTokenUsage(result.usage);
           if (clientSupportsTokenUsage && usage !== undefined) {
             const event = { usage, ...(result.model === undefined ? {} : { model: result.model }) };
@@ -1110,7 +1113,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
               pendingSamplingUsage.set(session, pending);
             }
           }
-        }),
+        }, callerSessionId),
         onToolsChanged: (bindings) => {
           session.mcpTools = bindings;
           core.rebindPluginTools(session);

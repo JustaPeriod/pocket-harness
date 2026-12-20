@@ -59,6 +59,7 @@ import {
 } from "./extensibility.js";
 import {
   LlmError,
+  addTokenUsage,
   extractMaxOutputLimit,
   isContextOverflowError,
   isExplicitPreviousResponseIdError,
@@ -101,6 +102,7 @@ import type {
   PlanItem,
   PromptContent,
   StopReason,
+  TokenUsage,
   ToolContent,
   ToolDefinition,
   ToolDescriptor,
@@ -236,6 +238,9 @@ export interface AgentSession {
   trailingSystemDisabled?: boolean;
   responsesChainingDisabled?: boolean;
   lastCacheUsage?: CacheUsage;
+  tokenUsage?: TokenUsage;
+  activePrompts?: number;
+  pendingTokenUsagePersist?: boolean;
   deleted?: boolean;
 }
 
@@ -450,10 +455,22 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function emitModelUsage(host: AgentHost, result: LlmResult): Promise<void> {
+async function emitModelUsage(
+  host: AgentHost,
+  session: AgentSession,
+  result: LlmResult,
+  options?: { background?: boolean; onRecorded?: () => void },
+): Promise<void> {
   const usage = toTokenUsage(result.usage);
   if (usage === undefined) return;
-  await host.emit({ type: "token_usage", usage, ...(result.model === undefined ? {} : { model: result.model }) });
+  session.tokenUsage = addTokenUsage(session.tokenUsage, usage);
+  options?.onRecorded?.();
+  await host.emit({
+    type: "token_usage",
+    usage,
+    ...(result.model === undefined ? {} : { model: result.model }),
+    ...(options?.background === true ? { background: true } : {}),
+  });
 }
 
 function transcriptEntry(
@@ -515,6 +532,7 @@ function toStoredSession(session: AgentSession): StoredSession {
     ...(session.providerPromptMessageCount === undefined ? {} : { providerPromptMessageCount: session.providerPromptMessageCount }),
     ...(session.tokenEstimateRatio === undefined ? {} : { tokenEstimateRatio: session.tokenEstimateRatio }),
     ...(session.lastCacheUsage === undefined ? {} : { lastCacheUsage: session.lastCacheUsage }),
+    ...(session.tokenUsage === undefined ? {} : { tokenUsage: session.tokenUsage }),
     ...(session.todos === undefined ? {} : { todos: session.todos }),
     ...(session.loadedSkills === undefined ? {} : { loadedSkills: session.loadedSkills }),
     ...(session.parentSessionId === undefined
@@ -725,6 +743,7 @@ export class HarnessCore {
       ...(this.config.contextWindow === undefined
         ? {}
         : { contextWindow: this.config.contextWindow }),
+      ...(stored.tokenUsage === undefined ? {} : { tokenUsage: { ...stored.tokenUsage } }),
       messages: stored.messages,
       archivedMessages: [...archivedMessages],
       transcript: stored.transcript,
@@ -868,6 +887,7 @@ export class HarnessCore {
     try {
       session.updatedAt = new Date().toISOString();
       this.store.save(toStoredSession(session));
+      session.pendingTokenUsagePersist = false;
     } catch (error) {
       host?.debug?.(`Could not save session ${session.id}: ${errorMessage(error)}`);
       throw error;
@@ -914,16 +934,30 @@ export class HarnessCore {
     host: AgentHost,
     signal: AbortSignal,
   ): Promise<StopReason> {
-    if (!this.config.debug) return this.runPrompt(session, prompt, host, signal);
-    const started = performance.now();
+    session.activePrompts = (session.activePrompts ?? 0) + 1;
+    const started = this.config.debug ? performance.now() : 0;
     let outcome: string = "failed";
-    host.debug?.(`Performance: prompt started session=${session.id}`);
+    if (this.config.debug) host.debug?.(`Performance: prompt started session=${session.id}`);
     try {
       const result = await this.runPrompt(session, prompt, host, signal);
       outcome = result;
       return result;
     } finally {
-      host.debug?.(`Performance: prompt finished session=${session.id} status=${outcome} duration_ms=${Math.round(performance.now() - started)}`);
+      session.activePrompts = Math.max(0, (session.activePrompts ?? 1) - 1);
+      if (
+        session.activePrompts === 0 &&
+        session.pendingTokenUsagePersist === true &&
+        session.deleted !== true
+      ) {
+        try {
+          this.persistSession(session, host);
+        } catch {
+          // Best-effort flush of deferred background usage.
+        }
+      }
+      if (this.config.debug) {
+        host.debug?.(`Performance: prompt finished session=${session.id} status=${outcome} duration_ms=${Math.round(performance.now() - started)}`);
+      }
     }
   }
 
@@ -1260,7 +1294,7 @@ export class HarnessCore {
             if (!reduced) throw error;
           }
         }
-        await emitModelUsage(host, result);
+        await emitModelUsage(host, session, result);
         stepNumber += 1;
         throwIfAborted(signal);
 
@@ -1598,6 +1632,31 @@ export class HarnessCore {
     return this.sessionToolsFromBindings(session, this.sessionBindings(session));
   }
 
+  public contextWindowSize(session: AgentSession): number {
+    return Math.max(1, Math.round(this.effectiveWindow(session)));
+  }
+
+  public recordTokenUsage(
+    session: AgentSession,
+    usage: TokenUsage | undefined,
+    options?: { persist?: boolean; host?: AgentHost },
+  ): void {
+    const next = addTokenUsage(session.tokenUsage, usage);
+    if (next === undefined) return;
+    session.tokenUsage = next;
+    if (options?.persist === true && session.deleted !== true) {
+      if ((session.activePrompts ?? 0) === 0) {
+        try {
+          this.persistSession(session, options.host);
+        } catch {
+          // Best-effort persistence for background usage updates.
+        }
+      } else {
+        session.pendingTokenUsagePersist = true;
+      }
+    }
+  }
+
   private effectiveWindow(session: AgentSession): number {
     return effectiveContextWindow(this.config.contextWindow, session.contextWindow);
   }
@@ -1929,7 +1988,25 @@ export class HarnessCore {
                   }
                 },
               );
-              await emitModelUsage(host, result);
+              await emitModelUsage(host, session, result, {
+                background: silent,
+                ...(silent
+                  ? {
+                      onRecorded: () => {
+                        if (session.deleted === true) return;
+                        if ((session.activePrompts ?? 0) > 0) {
+                          session.pendingTokenUsagePersist = true;
+                          return;
+                        }
+                        try {
+                          this.persistSession(session, host);
+                        } catch {
+                          // Best-effort persistence for background compaction usage.
+                        }
+                      },
+                    }
+                  : {}),
+              });
               throwIfAborted(signal);
               if (result.finishReason === "length") {
                 throw new LlmError("Compaction summary was truncated; increase the summary token budget or use a different model.", {
@@ -2240,11 +2317,29 @@ export class HarnessCore {
     this.deleteUndoneSubagents(session);
   }
 
+  private resolveMcpSamplingSession(
+    root: AgentSession,
+    callerSessionId: string | undefined,
+  ): AgentSession {
+    if (callerSessionId === undefined || callerSessionId === root.id) return root;
+    const visit = (current: AgentSession): AgentSession | undefined => {
+      if (current.activeSubagents === undefined) return undefined;
+      for (const child of current.activeSubagents) {
+        if (child.id === callerSessionId) return child;
+        const nested = visit(child);
+        if (nested !== undefined) return nested;
+      }
+      return undefined;
+    };
+    return visit(root) ?? root;
+  }
+
   public async sampleMcp(
     session: AgentSession,
     request: unknown,
     signal: AbortSignal,
     onUsage?: (result: LlmResult) => Promise<void>,
+    callerSessionId?: string,
   ): Promise<Record<string, unknown>> {
     const record = isPlainRecord(request) ? request : {};
     const messages: WireMessage[] = [];
@@ -2271,7 +2366,13 @@ export class HarnessCore {
       ...this.sessionConfig(session),
       ...(requestedMaxTokens === undefined ? {} : { maxTokens: requestedMaxTokens }),
     };
+    const targetSession = this.resolveMcpSamplingSession(session, callerSessionId);
     const result = await streamChatCompletion(config, messages, [], signal, () => {});
+    const usage = toTokenUsage(result.usage);
+    this.recordTokenUsage(targetSession, usage, { persist: true });
+    if (targetSession !== session) {
+      this.recordTokenUsage(session, usage, { persist: true });
+    }
     await onUsage?.(result);
     return {
       role: "assistant",
@@ -3368,8 +3469,13 @@ export class HarnessCore {
           ? undefined
           : (request: Parameters<NonNullable<AgentHost["elicit"]>>[0], elicitSignal: AbortSignal) =>
               host.elicit!(request, elicitSignal, call.id);
-      const outcome = await binding.call(args, signal, elicit,
-        host.mcpSessionId === undefined ? undefined : { sessionId: host.mcpSessionId, toolCallId: call.id });
+      const outcome = await binding.call(
+        args,
+        signal,
+        elicit,
+        host.mcpSessionId === undefined ? undefined : { sessionId: host.mcpSessionId, toolCallId: call.id },
+        session.id,
+      );
       throwIfAborted(signal);
       const candidates: WireImage[] = [...(outcome.images ?? [])];
       for (const block of outcome.acpContent ?? []) {
@@ -3987,8 +4093,12 @@ export class HarnessCore {
                   ? event.title
                   : `${subagentLabel}${event.title}`;
                 await safeHostEmit({ ...event, title });
-              } else if (event.type === "tool_call_update" || event.type === "token_usage") {
+              } else if (event.type === "tool_call_update") {
                 await safeHostEmit(event);
+              } else if (event.type === "token_usage") {
+                await safeHostEmit(
+                  options.background ? { ...event, background: true } : event,
+                );
               }
             },
             requestPermission: (request, permissionSignal) =>
@@ -4006,6 +4116,9 @@ export class HarnessCore {
     const childHost: AgentHost = {
       ...forwardingHost,
       emit: async (event) => {
+        if (event.type === "token_usage") {
+          this.recordTokenUsage(session, event.usage, { persist: options.background, host });
+        }
         if (entry.runId === runId) {
           if (event.type === "tool_call") {
             entry.stepCount += 1;

@@ -464,6 +464,40 @@ export function toTokenUsage(usage: LlmUsage | undefined): TokenUsage | undefine
   };
 }
 
+/** Add one completed call's measured token usage into a running total. */
+export function addTokenUsage(
+  current: TokenUsage | undefined,
+  delta: TokenUsage | undefined,
+): TokenUsage | undefined {
+  if (delta === undefined) return current;
+  const safeCount = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  const deltaTotal = safeCount(delta.totalTokens);
+  if (deltaTotal === undefined) return current;
+  const sum = (a: number, b: number): number =>
+    a >= Number.MAX_SAFE_INTEGER - b ? Number.MAX_SAFE_INTEGER : a + b;
+  const sumOptional = (a: unknown, b: unknown): number | undefined => {
+    const left = safeCount(a);
+    const right = safeCount(b);
+    if (left === undefined && right === undefined) return undefined;
+    return sum(left ?? 0, right ?? 0);
+  };
+  const totalTokens = sum(safeCount(current?.totalTokens) ?? 0, deltaTotal);
+  const inputTokens = sumOptional(current?.inputTokens, delta.inputTokens);
+  const outputTokens = sumOptional(current?.outputTokens, delta.outputTokens);
+  const cachedReadTokens = sumOptional(current?.cachedReadTokens, delta.cachedReadTokens);
+  const cachedWriteTokens = sumOptional(current?.cachedWriteTokens, delta.cachedWriteTokens);
+  const thoughtTokens = sumOptional(current?.thoughtTokens, delta.thoughtTokens);
+  return {
+    totalTokens,
+    ...(inputTokens === undefined ? {} : { inputTokens }),
+    ...(outputTokens === undefined ? {} : { outputTokens }),
+    ...(cachedReadTokens === undefined ? {} : { cachedReadTokens }),
+    ...(cachedWriteTokens === undefined ? {} : { cachedWriteTokens }),
+    ...(thoughtTokens === undefined ? {} : { thoughtTokens }),
+  };
+}
+
 async function applyToolCallDeltas(
   accumulator: StreamAccumulator,
   rawToolCalls: unknown,

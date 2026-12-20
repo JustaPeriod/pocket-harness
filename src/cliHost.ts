@@ -1,6 +1,7 @@
 import * as readline from "node:readline/promises";
 
 import { writeDebugLog } from "./debugLog.js";
+import { addTokenUsage } from "./llm.js";
 
 import type {
   AgentEvent,
@@ -9,7 +10,75 @@ import type {
   ElicitationResponse,
   PermissionOutcome,
   PermissionRequest,
+  TokenUsage,
 } from "./types.js";
+
+export function formatTokenCount(count: number): string {
+  return Math.max(0, Math.round(count)).toLocaleString("en-US");
+}
+
+export function formatTokenBreakdown(usage: TokenUsage): string {
+  const parts: string[] = [];
+  if (usage.inputTokens !== undefined) parts.push(`${formatTokenCount(usage.inputTokens)} in`);
+  if (usage.outputTokens !== undefined) parts.push(`${formatTokenCount(usage.outputTokens)} out`);
+  if (usage.thoughtTokens !== undefined && usage.thoughtTokens > 0) {
+    parts.push(`${formatTokenCount(usage.thoughtTokens)} reasoning`);
+  }
+  if (usage.cachedReadTokens !== undefined && usage.cachedReadTokens > 0) {
+    parts.push(`${formatTokenCount(usage.cachedReadTokens)} cached`);
+  }
+  if (usage.cachedWriteTokens !== undefined && usage.cachedWriteTokens > 0) {
+    parts.push(`${formatTokenCount(usage.cachedWriteTokens)} cache write`);
+  }
+  const total = formatTokenCount(usage.totalTokens);
+  return parts.length > 0 ? `${total} (${parts.join(", ")})` : total;
+}
+
+export function formatTurnTokenSummary(
+  turnUsage: TokenUsage,
+  sessionUsage?: TokenUsage,
+  context?: { used: number; size: number },
+): string {
+  const segments = [`turn: ${formatTokenBreakdown(turnUsage)}`];
+  if (sessionUsage !== undefined && sessionUsage.totalTokens > turnUsage.totalTokens) {
+    segments.push(`session: ${formatTokenCount(sessionUsage.totalTokens)} total`);
+  }
+  if (context !== undefined) {
+    segments.push(`context: ${formatTokenCount(context.used)} / ${formatTokenCount(context.size)}`);
+  }
+  return `  [tokens] ${segments.join(" | ")}\n`;
+}
+
+export function formatUsageReport(options: {
+  contextUsed?: number;
+  contextWindow: number;
+  tokenUsage?: TokenUsage;
+}): string {
+  const used = Math.max(0, Math.round(options.contextUsed ?? 0));
+  const size = Math.max(1, Math.round(options.contextWindow));
+  const percent = Math.min(999, Math.round((used / size) * 100));
+  const lines = [
+    `context: ${formatTokenCount(used)} / ${formatTokenCount(size)} tokens (${percent}%)`,
+  ];
+  const usage = options.tokenUsage;
+  if (usage === undefined) {
+    lines.push("session tokens: none recorded yet");
+  } else {
+    lines.push(`session tokens: ${formatTokenCount(usage.totalTokens)} total`);
+    if (usage.inputTokens !== undefined) lines.push(`  input: ${formatTokenCount(usage.inputTokens)}`);
+    if (usage.outputTokens !== undefined) lines.push(`  output: ${formatTokenCount(usage.outputTokens)}`);
+    if (usage.thoughtTokens !== undefined && usage.thoughtTokens > 0) {
+      lines.push(`  reasoning: ${formatTokenCount(usage.thoughtTokens)}`);
+    }
+    if (usage.cachedReadTokens !== undefined && usage.cachedReadTokens > 0) {
+      lines.push(`  cached read: ${formatTokenCount(usage.cachedReadTokens)}`);
+    }
+    if (usage.cachedWriteTokens !== undefined && usage.cachedWriteTokens > 0) {
+      lines.push(`  cached write: ${formatTokenCount(usage.cachedWriteTokens)}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -48,6 +117,9 @@ export class CliHost implements AgentHost {
   private lastOutputEndedWithNewline = true;
   private readonly toolTitles = new Map<string, string>();
   private readonly subagentTitles = new Map<string, string>();
+  private turnActive = false;
+  private turnUsage: TokenUsage | undefined;
+  private lastContextUsage: { used: number; size: number } | undefined;
   private readonly isTty: boolean;
   private readonly debugEnabled: boolean;
   private readonly dataDir: string | undefined;
@@ -186,12 +258,22 @@ export class CliHost implements AgentHost {
     this.lastOutputEndedWithNewline = true;
     this.toolTitles.clear();
     this.subagentTitles.clear();
+    this.turnActive = true;
+    this.turnUsage = undefined;
+    this.lastContextUsage = undefined;
   }
 
-  endTurn(): void {
+  endTurn(sessionUsage?: TokenUsage): void {
+    this.turnActive = false;
     if (!this.lastOutputEndedWithNewline) {
       process.stdout.write("\n");
       this.lastOutputEndedWithNewline = true;
+    }
+    if (this.turnUsage !== undefined) {
+      process.stderr.write(
+        formatTurnTokenSummary(this.turnUsage, sessionUsage, this.lastContextUsage),
+      );
+      this.turnUsage = undefined;
     }
   }
 
@@ -269,11 +351,22 @@ export class CliHost implements AgentHost {
         }
         if (event.event.type === "tool_call_update") {
           this.emit(event.event);
+        } else if (
+          event.event.type === "token_usage" &&
+          this.turnActive &&
+          event.event.background !== true
+        ) {
+          this.turnUsage = addTokenUsage(this.turnUsage, event.event.usage);
         }
         return;
       }
       case "usage_update":
+        this.lastContextUsage = { used: event.used, size: event.size };
+        return;
       case "token_usage":
+        if (this.turnActive && event.background !== true) {
+          this.turnUsage = addTokenUsage(this.turnUsage, event.usage);
+        }
         return;
       case "plan_update":
         this.ensureOutputLineClosed();

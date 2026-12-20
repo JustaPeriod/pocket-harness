@@ -94,7 +94,7 @@ export interface McpConnectionOptions {
   elicitation?: boolean;
   elicitationUrl?: boolean;
   roots?: readonly McpRoot[];
-  sampling?: (request: unknown, signal: AbortSignal) => Promise<unknown>;
+  sampling?: (request: unknown, signal: AbortSignal, callerSessionId?: string) => Promise<unknown>;
   acpTransport?: McpAcpTransport;
 }
 
@@ -415,7 +415,7 @@ abstract class McpConnectionBase {
   protected serverCapabilities: Record<string, unknown> = {};
   protected roots: McpRoot[];
   protected readonly samplingHandler:
-    | ((request: unknown, signal: AbortSignal) => Promise<unknown>)
+    | ((request: unknown, signal: AbortSignal, callerSessionId?: string) => Promise<unknown>)
     | undefined;
   private toolsChangedListener: (() => void) | undefined;
   protected readonly activeElicitors: Array<{
@@ -423,6 +423,7 @@ abstract class McpConnectionBase {
     signal: AbortSignal;
   }> = [];
   private readonly activeCallSignals: AbortSignal[] = [];
+  protected readonly activeCallSessionIds: Array<string | undefined> = [];
   private toolCallQueue: Promise<void> = Promise.resolve();
 
   constructor(
@@ -580,8 +581,9 @@ abstract class McpConnectionBase {
       return;
     }
     const { signal, cleanup } = this.createCallbackSignal(this.activeCallSignals);
+    const callerSessionId = this.activeCallSessionIds.at(-1);
     try {
-      const result = await handler(rawParams, signal);
+      const result = await handler(rawParams, signal, callerSessionId);
       if (!isRecord(result)) {
         this.respondError(id, -32603, "Sampling returned an invalid result.");
         return;
@@ -910,6 +912,7 @@ abstract class McpConnectionBase {
     signal: AbortSignal,
     elicit: ((request: ElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>) | undefined,
     run: () => Promise<T>,
+    callerSessionId?: string,
   ): Promise<T> {
     const canElicit = this.clientCapabilities.elicitation !== undefined && elicit !== undefined;
     const needsSerialization =
@@ -919,12 +922,14 @@ abstract class McpConnectionBase {
     const execute = async (): Promise<T> => {
       const entry = canElicit ? { handler: elicit, signal } : undefined;
       this.activeCallSignals.push(signal);
+      this.activeCallSessionIds.push(callerSessionId);
       if (entry !== undefined) this.activeElicitors.push(entry);
       try {
         return await run();
       } finally {
         const signalIndex = this.activeCallSignals.indexOf(signal);
         if (signalIndex >= 0) this.activeCallSignals.splice(signalIndex, 1);
+        this.activeCallSessionIds.pop();
         if (entry !== undefined) {
           const index = this.activeElicitors.indexOf(entry);
           if (index >= 0) this.activeElicitors.splice(index, 1);
@@ -940,12 +945,13 @@ abstract class McpConnectionBase {
     signal: AbortSignal,
     elicit?: (request: ElicitationRequest, signal: AbortSignal) => Promise<ElicitationResponse>,
     scope?: McpRequestScope,
+    callerSessionId?: string,
   ): Promise<McpCallOutcome> {
     return await this.runInteractive(signal, elicit, async () => {
       const result = await this.request("tools/call", { name: toolName, arguments: args },
         { signal, ...(scope === undefined ? {} : { scope }) });
       return boundMcpOutcome(convertMcpCallResult(result, toolName));
-    });
+    }, callerSessionId ?? scope?.sessionId);
   }
 
   close(): void {
@@ -1076,7 +1082,11 @@ class McpAcpConnection extends McpConnectionBase {
         if (input.method === "roots/list") {
           inputResponses[id] = { roots: this.roots };
         } else if (input.method === "sampling/createMessage" && this.samplingHandler !== undefined) {
-          inputResponses[id] = await this.samplingHandler(inputParams, baseSignal);
+          inputResponses[id] = await this.samplingHandler(
+            inputParams,
+            baseSignal,
+            this.activeCallSessionIds.at(-1) ?? options.scope?.sessionId,
+          );
         } else if (input.method === "elicitation/create") {
           const active = this.activeElicitors.find((entry) => !entry.signal.aborted);
           inputResponses[id] = active === undefined ? { action: "decline" } : await active.handler({
@@ -2057,7 +2067,8 @@ function buildBindings(
         kind: inferMcpToolKind(tool),
         readOnly,
         definition,
-        call: (args, signal, elicit, scope) => connection.callTool(tool.name, args, signal, elicit, scope),
+        call: (args, signal, elicit, scope, callerSessionId) =>
+          connection.callTool(tool.name, args, signal, elicit, scope, callerSessionId),
       });
     }
   }

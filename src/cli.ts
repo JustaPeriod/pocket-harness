@@ -6,7 +6,7 @@ import * as readline from "node:readline/promises";
 import { runAcpServer } from "./acp.js";
 import { HarnessCore, HarnessError, type AgentSession } from "./agent.js";
 import { ModelCatalog, applyModelMetadata } from "./catalog.js";
-import { CliHost } from "./cliHost.js";
+import { CliHost, formatTokenCount, formatUsageReport } from "./cliHost.js";
 import {
   configIssues,
   formatConfigForDoctor,
@@ -64,7 +64,7 @@ Usage:
       Start a small interactive terminal session.
 
   pocket-harness sessions [--archived[=exclude|include|only]] [--include-archived]
-      List saved sessions with id, title, cwd, and update time.
+      List saved sessions with id, update time, token total, title, and cwd.
       Excludes archived sessions by default; --archived shows only archived.
 
   pocket-harness doctor
@@ -74,7 +74,7 @@ Usage:
       Open a local browser settings page to view and edit configuration.
 
 Interactive commands:
-  /help, /clear, /model, /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit
+  /help, /clear, /model, /usage, /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit
 
 Config:
   POCKET_HARNESS_BASE_URL, POCKET_HARNESS_API_KEY, POCKET_HARNESS_MODEL
@@ -348,7 +348,11 @@ async function applyCatalogMetadata(
 function formatSessionLine(session: SessionSummary): string {
   const title = session.title?.trim() || "(untitled)";
   const label = session.archived === true ? `[archived] ${title}` : title;
-  return `${session.id}\t${session.updatedAt}\t${label}\t${session.cwd}\n`;
+  const tokens =
+    session.tokenUsage === undefined
+      ? "-"
+      : `${formatTokenCount(session.tokenUsage.totalTokens)} tokens`;
+  return `${session.id}\t${session.updatedAt}\t${tokens}\t${label}\t${session.cwd}\n`;
 }
 
 function filterSessions(
@@ -428,13 +432,13 @@ async function runOneShot(
   };
   try {
     const stopReason = await core.prompt(session, content, host, controller.signal);
-    host.endTurn();
+    host.endTurn(session.tokenUsage);
     if (stopReason !== "end_turn") {
       process.stderr.write(`[stopped: ${stopReason}]\n`);
     }
     if (stopReason === "cancelled") process.exitCode = 130;
   } catch (error) {
-    host.endTurn();
+    host.endTurn(session.tokenUsage);
     throw error;
   } finally {
     core.cancelBackgroundWork(session);
@@ -502,7 +506,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
   process.stderr.write(
     `${APP_TITLE} ${VERSION} | model: ${session.model} | cwd: ${session.cwd}\n` +
       `${options.resume === undefined ? "Session" : "Resumed session"}: ${session.id}\n` +
-      `Type a prompt, or /help. Commands: /help, /clear, /model, /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit.\n`,
+      `Type a prompt, or /help. Commands: /help, /clear, /model, /usage, /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit.\n`,
   );
 
   try {
@@ -519,7 +523,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       if (trimmed === "/help") {
         const customCommands = discoverCommands(session.workspace.roots);
         process.stderr.write(
-          "Commands: /help, /clear (fresh session), /model (show model and session), /image FILE (queue an image for the next prompt), /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit\n" +
+          "Commands: /help, /clear (fresh session), /model (show model and session), /usage (show token usage), /image FILE (queue an image for the next prompt), /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit\n" +
             (customCommands.length > 0
               ? `Custom commands: ${customCommands.map((command) => `/${command.name}`).join(", ")}\n`
               : "") +
@@ -557,6 +561,16 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       if (trimmed === "/model") {
         process.stderr.write(
           `model: ${session.model}\nreasoning_effort: ${session.reasoningEffort}\nsession: ${session.id}\nbaseUrl: ${loaded.config.baseUrl}\n`,
+        );
+        continue;
+      }
+      if (trimmed === "/usage") {
+        process.stderr.write(
+          formatUsageReport({
+            contextUsed: session.contextUsedTokens,
+            contextWindow: core.contextWindowSize(session),
+            tokenUsage: session.tokenUsage,
+          }),
         );
         continue;
       }
@@ -638,12 +652,12 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       pendingImages = [];
       try {
         const stopReason = await core.prompt(session, content, host, controller.signal);
-        host.endTurn();
+        host.endTurn(session.tokenUsage);
         if (stopReason !== "end_turn") {
           process.stderr.write(`[stopped: ${stopReason}]\n`);
         }
       } catch (error) {
-        host.endTurn();
+        host.endTurn(session.tokenUsage);
         process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
       } finally {
         activeController = undefined;
