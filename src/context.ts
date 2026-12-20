@@ -55,7 +55,7 @@ export const COMPACTION_SYSTEM_PROMPT = [
   "Distinguish verified changes from edits made after the last check so unverified work is not treated as passing.",
   "Keep concrete identifiers, URLs, tool names, and numbers. Do not invent details. Do not call tools.",
   "When exact lists, diffs, or file contents were not preserved verbatim, point to git or the workspace files as the source of truth rather than paraphrasing.",
-  "Do not copy the current todo list, background shell job list, or full skill instructions into the summary; live session state for todos, background jobs, and active loaded skills is attached automatically after compaction.",
+  "Do not copy the current todo list, background shell job list, subagent status list, or full skill instructions into the summary; live session state for todos, background jobs, subagents, and active loaded skills is attached automatically after compaction (still preserve key findings or decisions returned by completed subagents).",
   "Return only the updated summary as Markdown with these sections, omitting empty sections:",
   "## User requests, follow-ups, goals, constraints",
   "## Files and workspace",
@@ -86,6 +86,16 @@ export interface CompactionJobSummary {
   finishedAt?: string;
 }
 
+export interface CompactionSubagentSummary {
+  id: string;
+  title: string;
+  status: string;
+  turns: number;
+  finishedAt?: string;
+  unread?: boolean;
+  resultPreview?: string;
+}
+
 export interface LoadedSkillRef {
   id: string;
   path: string;
@@ -100,6 +110,7 @@ export interface CompactionSkillSummary {
 export interface PostCompactionLiveState {
   todos?: readonly PlanItem[];
   jobs?: readonly CompactionJobSummary[];
+  subagents?: readonly CompactionSubagentSummary[];
   skills?: readonly CompactionSkillSummary[];
   instructionPaths?: readonly string[];
 }
@@ -317,6 +328,46 @@ function formatSummaryJobs(jobs: readonly CompactionJobSummary[] | undefined): s
   return `${header}\n${lines.join("\n")}`;
 }
 
+const MAX_SUMMARY_READ_FINISHED_SUBAGENTS = 5;
+
+function formatSummarySubagents(
+  subagents: readonly CompactionSubagentSummary[] | undefined,
+): string | undefined {
+  if (subagents === undefined || subagents.length === 0) return undefined;
+  const running = subagents.filter((item) => item.status === "running");
+  const unreadFinished = subagents.filter((item) => item.status !== "running" && item.unread === true);
+  const readFinished = subagents.filter((item) => item.status !== "running" && item.unread !== true);
+  const selectedUnread = unreadFinished.slice(-MAX_SUMMARY_JOBS);
+  const remainingAfterUnread = Math.max(0, MAX_SUMMARY_JOBS - selectedUnread.length);
+  const selectedRunning = remainingAfterUnread > 0 ? running.slice(-remainingAfterUnread) : [];
+  const remainingAfterRunning = Math.max(0, remainingAfterUnread - selectedRunning.length);
+  const readCap = Math.min(remainingAfterRunning, MAX_SUMMARY_READ_FINISHED_SUBAGENTS);
+  const selectedRead = readCap > 0 ? readFinished.slice(-readCap) : [];
+  const selected = [...selectedRunning, ...selectedUnread, ...selectedRead];
+  const omittedRunning = running.length - selectedRunning.length;
+  const omittedUnread = unreadFinished.length - selectedUnread.length;
+  const omittedRead = readFinished.length - selectedRead.length;
+  const lines = selected.map((item) => {
+    const title = truncateMiddle(item.title.replace(/\s+/gu, " ").trim(), MAX_SUMMARY_JOB_COMMAND_CHARS);
+    const unreadTag = item.unread === true ? ", unread" : "";
+    const preview =
+      item.unread === true && item.resultPreview !== undefined && item.resultPreview.trim().length > 0
+        ? ` — ${truncateMiddle(item.resultPreview.replace(/\s+/gu, " ").trim(), 160)}`
+        : "";
+    return `- ${item.id} [${item.status}${unreadTag}, turns=${item.turns}]: ${title}${preview}`;
+  });
+  let header = "Subagents (authoritative session state):";
+  if (omittedRunning > 0 || omittedUnread > 0 || omittedRead > 0) {
+    const omittedParts: string[] = [];
+    if (omittedRunning > 0) omittedParts.push(`${omittedRunning} running`);
+    if (omittedUnread > 0) omittedParts.push(`${omittedUnread} unread`);
+    if (omittedRead > 0) omittedParts.push(`${omittedRead} older finished`);
+    const suffix = omittedUnread > 0 ? "; call subagent_list to view all" : "";
+    header = `Subagents (authoritative session state; showing ${selected.length} of ${subagents.length}, ${omittedParts.join(" and ")} omitted${suffix}):`;
+  }
+  return `${header}\n${lines.join("\n")}`;
+}
+
 function formatSummarySkills(
   skills: readonly CompactionSkillSummary[] | undefined,
 ): string | undefined {
@@ -366,6 +417,8 @@ export function formatPostCompactionLiveState(
   if (todosSection !== undefined) sections.push(todosSection);
   const jobsSection = formatSummaryJobs(state.jobs);
   if (jobsSection !== undefined) sections.push(jobsSection);
+  const subagentsSection = formatSummarySubagents(state.subagents);
+  if (subagentsSection !== undefined) sections.push(subagentsSection);
   const skillsSection = formatSummarySkills(state.skills);
   if (skillsSection !== undefined) sections.push(skillsSection);
   if (sections.length === 0) return undefined;

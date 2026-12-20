@@ -54,14 +54,117 @@ export class CliHost implements AgentHost {
   private rl: readline.Interface | undefined;
   private onQuestionAborted: (() => void) | undefined;
   private promptQueue: Promise<void> = Promise.resolve();
+  private pendingSerializedPrompts = 0;
+  private idlePromptController: AbortController | undefined;
+  private idlePromptDone: Promise<void> | undefined;
+  private savedIdleDraft = "";
+  private savedIdleCursor = 0;
 
-  private runSerializedPrompt<T>(task: () => Promise<T>): Promise<T> {
-    const result = this.promptQueue.then(task, task);
-    this.promptQueue = result.then(
-      () => undefined,
-      () => undefined,
-    );
-    return result;
+  private runSerializedPrompt<T>(
+    task: () => Promise<T>,
+    signal: AbortSignal,
+    abortedValue: T,
+  ): Promise<T> {
+    if (signal.aborted) return Promise.resolve(abortedValue);
+    this.pendingSerializedPrompts += 1;
+    let cancelledWhileQueued = false;
+    let started = false;
+    let resolveCaller!: (value: T) => void;
+    let rejectCaller!: (reason?: unknown) => void;
+    const callerPromise = new Promise<T>((resolve, reject) => {
+      resolveCaller = resolve;
+      rejectCaller = reject;
+    });
+    const onQueuedAbort = () => {
+      if (started) return;
+      cancelledWhileQueued = true;
+      resolveCaller(abortedValue);
+    };
+    signal.addEventListener("abort", onQueuedAbort, { once: true });
+
+    const run = async (): Promise<void> => {
+      try {
+        signal.removeEventListener("abort", onQueuedAbort);
+        if (cancelledWhileQueued || signal.aborted) {
+          if (!cancelledWhileQueued) resolveCaller(abortedValue);
+          return;
+        }
+        started = true;
+        if (this.idlePromptController !== undefined) {
+          const waitForIdle = this.idlePromptDone;
+          const currentLine = this.rl?.line ?? "";
+          if (currentLine.length > 0) {
+            this.savedIdleDraft = currentLine;
+            this.savedIdleCursor = this.rl?.cursor ?? currentLine.length;
+          }
+          this.idlePromptController.abort();
+          process.stderr.write("\n");
+          await waitForIdle;
+        }
+        if (signal.aborted) {
+          resolveCaller(abortedValue);
+          return;
+        }
+        resolveCaller(await task());
+      } catch (error) {
+        rejectCaller(error);
+      } finally {
+        this.pendingSerializedPrompts -= 1;
+      }
+    };
+    this.promptQueue = this.promptQueue.then(run, run);
+    return callerPromise;
+  }
+
+  async readUserPrompt(promptText: string): Promise<string> {
+    while (true) {
+      while (this.pendingSerializedPrompts > 0) {
+        await this.promptQueue;
+      }
+      const rl = this.rl;
+      if (rl === undefined) {
+        throw new Error("Readline interface is not attached.");
+      }
+      const controller = new AbortController();
+      this.idlePromptController = controller;
+      let resolveDone!: () => void;
+      this.idlePromptDone = new Promise<void>((resolve) => {
+        resolveDone = resolve;
+      });
+      try {
+        const questionPromise = rl.question(promptText, { signal: controller.signal });
+        if (this.savedIdleDraft.length > 0) {
+          const rawDraft = this.savedIdleDraft;
+          const rawCursor = this.savedIdleCursor;
+          const draft = rawDraft.replace(/[\r\n]+/gu, "");
+          const sanitizedCursor = rawDraft.slice(0, Math.max(0, rawCursor)).replace(/[\r\n]+/gu, "").length;
+          this.savedIdleDraft = "";
+          this.savedIdleCursor = 0;
+          if (draft.length > 0) {
+            rl.write(draft);
+            const targetCursor = Math.min(sanitizedCursor, draft.length);
+            while (rl.cursor > targetCursor) {
+              const before = rl.cursor;
+              rl.write(null, { name: "left" });
+              if (rl.cursor >= before) break;
+            }
+          }
+        }
+        return await questionPromise;
+      } catch (error) {
+        if (controller.signal.aborted) {
+          continue;
+        }
+        this.savedIdleDraft = "";
+        this.savedIdleCursor = 0;
+        throw error;
+      } finally {
+        if (this.idlePromptController === controller) {
+          this.idlePromptController = undefined;
+        }
+        resolveDone();
+      }
+    }
   }
 
   constructor(
@@ -211,35 +314,62 @@ export class CliHost implements AgentHost {
     request: PermissionRequest,
     signal: AbortSignal,
   ): Promise<PermissionOutcome> {
-    return await this.runSerializedPrompt(async () => {
-      this.ensureOutputLineClosed();
-      const explicitApproval =
-        request.explicitApproval === true || request.name === "workspace_extensions";
-      if (this.autoApprove && !explicitApproval) {
+    if (signal.aborted) return "cancelled";
+    const explicitApproval =
+      request.explicitApproval === true || request.name === "workspace_extensions";
+    if (this.autoApprove && !explicitApproval) {
+      if (this.idlePromptController === undefined) {
+        this.ensureOutputLineClosed();
         process.stderr.write(`  [auto-approved] ${request.title}\n`);
-        return "allow";
       }
-      if (!this.isTty || this.rl === undefined) {
-        process.stderr.write(
-          explicitApproval
-            ? `  [denied: explicit approval required; add folder to trustedExtensionDirs] ${request.title}\n`
-            : `  [denied: non-interactive] ${request.title}\n`,
-        );
-        return "deny";
-      }
-      if (signal.aborted) return "cancelled";
-      const answer = await this.askLine(`Allow ${request.title}? [y/N] `, signal);
-      if (answer === "__ABORT__" || answer === "__NO_TERMINAL__" || signal.aborted) return "cancelled";
-      const normalized = answer.trim().toLowerCase();
-      return normalized === "y" || normalized === "yes" ? "allow" : "deny";
-    });
+      return "allow";
+    }
+    if (!this.isTty || this.rl === undefined) {
+      this.ensureOutputLineClosed();
+      process.stderr.write(
+        explicitApproval
+          ? `  [denied: explicit approval required; add folder to trustedExtensionDirs] ${request.title}\n`
+          : `  [denied: non-interactive] ${request.title}\n`,
+      );
+      return "deny";
+    }
+    return await this.runSerializedPrompt(
+      async () => {
+        if (signal.aborted) return "cancelled";
+        this.ensureOutputLineClosed();
+        const answer = await this.askLine(`Allow ${request.title}? [y/N] `, signal);
+        if (answer === "__ABORT__" || answer === "__NO_TERMINAL__" || signal.aborted) return "cancelled";
+        const normalized = answer.trim().toLowerCase();
+        return normalized === "y" || normalized === "yes" ? "allow" : "deny";
+      },
+      signal,
+      "cancelled",
+    );
   }
 
   async elicit(
     request: ElicitationRequest,
     signal: AbortSignal,
   ): Promise<ElicitationResponse> {
-    return await this.runSerializedPrompt(async () => this.elicitSerialized(request, signal));
+    if (signal.aborted) return { action: "cancel" };
+    if (request.mode === "url") {
+      if (this.idlePromptController === undefined) {
+        this.ensureOutputLineClosed();
+        process.stderr.write("  [question unavailable: URL elicitation is not supported]\n");
+      }
+      return { action: "decline" };
+    }
+    if (!this.isTty || this.rl === undefined) {
+      return { action: "decline" };
+    }
+    return await this.runSerializedPrompt(
+      async () => {
+        if (signal.aborted) return { action: "cancel" };
+        return await this.elicitSerialized(request, signal);
+      },
+      signal,
+      { action: "cancel" },
+    );
   }
 
   private async elicitSerialized(

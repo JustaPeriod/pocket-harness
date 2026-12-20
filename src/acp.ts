@@ -585,16 +585,20 @@ export function makeAcpHost(
       await host.emit({ type: "subagent_message", sessionId: child.sessionId, text: child.prompt, messageId: NodeCrypto.randomUUID() });
       const childHost = makeAcpHost(client, child.sessionId, config, { ...options, supportsSubagents: false, supportsCursors: false, cursorDelivery: undefined });
       let pendingActions = 0;
-      const withActionState = async <T>(action: () => Promise<T>): Promise<T> => {
+      const canEmitSubagentState = (actionSignal?: AbortSignal): boolean =>
+        session?.deleted !== true &&
+        session?.backgroundWorkCancelled !== true &&
+        actionSignal?.aborted !== true;
+      const withActionState = async <T>(actionSignal: AbortSignal, action: () => Promise<T>): Promise<T> => {
         pendingActions += 1;
         try {
-          if (pendingActions === 1) {
+          if (pendingActions === 1 && canEmitSubagentState(actionSignal)) {
             await host.emit({ type: "subagent_update", sessionId: child.sessionId, state: "requires_action" });
           }
           return await action();
         } finally {
           pendingActions -= 1;
-          if (pendingActions === 0) {
+          if (pendingActions === 0 && canEmitSubagentState(actionSignal)) {
             await host.emit({ type: "subagent_update", sessionId: child.sessionId, state: "running" });
           }
         }
@@ -603,8 +607,8 @@ export function makeAcpHost(
         host: {
           ...(options.supportsMcpAttribution ? { mcpSessionId: child.sessionId } : {}),
           emit: (event) => host.emit({ type: "subagent_event", sessionId: child.sessionId, event }),
-          requestPermission: (request, signal) => withActionState(() => childHost.requestPermission(request, signal)),
-          elicit: (request, signal, toolCallId) => withActionState(() => childHost.elicit!(request, signal, toolCallId)),
+          requestPermission: (request, signal) => withActionState(signal, () => childHost.requestPermission(request, signal)),
+          elicit: (request, signal, toolCallId) => withActionState(signal, () => childHost.elicit!(request, signal, toolCallId)),
           debug: (message) => childHost.debug?.(message),
         },
         finish: async (stopReason) => {
@@ -1734,9 +1738,14 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       const active = sessions.get(sessionId) ?? activePrompts.get(sessionId)?.session;
       if (active !== undefined) {
         active.deleted = true;
-        core.cancelBackgroundWork(active);
         for (const child of active.activeSubagents ?? []) {
           child.deleted = true;
+        }
+        for (const entry of active.subagents?.values() ?? []) {
+          entry.session.deleted = true;
+        }
+        core.cancelBackgroundWork(active);
+        for (const child of active.activeSubagents ?? []) {
           core.cancelBackgroundWork(child);
         }
       }

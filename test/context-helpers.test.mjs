@@ -140,7 +140,7 @@ test("compaction transcript reduces in levels and adds grounding facts", () => {
   assert.match(COMPACTION_SYSTEM_PROMPT, /Distinguish verified changes from edits made after the last check/);
   assert.ok(COMPACTION_SYSTEM_PROMPT.includes("## Failed attempts and pitfalls"));
   assert.match(COMPACTION_SYSTEM_PROMPT, /source of truth/i);
-  assert.match(COMPACTION_SYSTEM_PROMPT, /Do not copy the current todo list, background shell job list, or full skill instructions/);
+  assert.match(COMPACTION_SYSTEM_PROMPT, /Do not copy the current todo list, background shell job list, subagent status list, or full skill instructions/);
   assert.ok(COMPACTION_SYSTEM_PROMPT.includes("## Open work"));
 });
 

@@ -473,14 +473,114 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "subagent",
       description:
-        "Delegate an isolated task to a child subagent session and receive its final answer. Multiple subagents can be invoked in parallel. Child sessions inherit workspace and external tools and cannot nest further.",
+        "Delegate an isolated task to a child subagent session. Use foreground (default) when your next step needs the answer, or pass background: true to continue other work while it runs. Multiple subagents can be invoked in parallel. Child sessions inherit workspace and external tools and cannot nest further.",
       parameters: {
         type: "object",
         properties: {
           description: { type: "string", description: "Short task description." },
           prompt: { type: "string", description: "Complete self-contained task prompt." },
+          background: {
+            type: "boolean",
+            description:
+              "Start the subagent in the background and return its subagent_id immediately. Use subagent_wait to collect the result, subagent_status to check progress, subagent_cancel to stop it, and subagent_send after it finishes.",
+          },
         },
         required: ["description", "prompt"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "subagent_status",
+      description:
+        "Read a subagent's current status, turn count, active step/tool progress (while running), and final answer (when finished). Reading a finished background subagent marks its result as read.",
+      parameters: {
+        type: "object",
+        properties: {
+          subagent_id: { type: "string", description: "Subagent session id." },
+        },
+        required: ["subagent_id"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "subagent_wait",
+      description:
+        "Wait for a running background subagent to finish, up to timeout_ms, then return its status and final answer (or a timeout notice with current progress if still running).",
+      parameters: {
+        type: "object",
+        properties: {
+          subagent_id: { type: "string", description: "Subagent session id." },
+          timeout_ms: {
+            type: "integer",
+            minimum: 1000,
+            maximum: 600000,
+            description: "Maximum wait in milliseconds. Defaults to the harness shell timeout.",
+          },
+        },
+        required: ["subagent_id"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "subagent_send",
+      description:
+        "Continue a completed, failed, or cancelled subagent with a follow-up prompt (preserving its conversation history). Fails if the subagent is still running. Blocks until the follow-up finishes unless background: true is passed.",
+      parameters: {
+        type: "object",
+        properties: {
+          subagent_id: { type: "string", description: "Existing finished or stopped subagent session id." },
+          prompt: { type: "string", description: "Follow-up task prompt for the subagent." },
+          background: {
+            type: "boolean",
+            description:
+              "Run the follow-up in the background and return immediately. Defaults to false (waits for the reply).",
+          },
+        },
+        required: ["subagent_id", "prompt"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "subagent_cancel",
+      description:
+        "Cancel a running background subagent and any background work it started, waiting up to timeout_ms for it to unwind. If it is still unwinding when timeout_ms elapses, returns immediately so you can check subagent_status later.",
+      parameters: {
+        type: "object",
+        properties: {
+          subagent_id: { type: "string", description: "Running subagent session id." },
+          timeout_ms: {
+            type: "integer",
+            minimum: 500,
+            maximum: 60000,
+            description: "Maximum time in milliseconds to wait for unwinding. Defaults to 10000.",
+          },
+        },
+        required: ["subagent_id"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "subagent_list",
+      description:
+        "List subagents started in this session with their statuses, turn counts, and unread markers for uncollected background results.",
+      parameters: {
+        type: "object",
+        properties: {},
         additionalProperties: false,
       },
     },
@@ -1012,14 +1112,86 @@ export function describeToolCall(
       const prompt = requiredString(args, "prompt").trim();
       if (description.length === 0) throw new ToolInputError('Argument "description" cannot be empty.');
       if (prompt.length === 0) throw new ToolInputError('Argument "prompt" cannot be empty.');
+      const background = booleanArg(args, "background");
       return {
         name,
-        title: `Subagent: ${quotedPreview(description, 80)}`,
+        title: `${background === true ? "Background subagent" : "Subagent"}: ${quotedPreview(description, 80)}`,
         kind: "other",
-        rawInput: { description, prompt },
+        rawInput: {
+          description,
+          prompt,
+          ...(background === undefined ? {} : { background }),
+        },
         requiresPermission: false,
       };
     }
+    case "subagent_status": {
+      const subagentId = requiredString(args, "subagent_id").trim();
+      if (subagentId.length === 0) throw new ToolInputError('Argument "subagent_id" cannot be empty.');
+      return {
+        name,
+        title: `Check subagent ${subagentId}`,
+        kind: "read",
+        rawInput: { subagent_id: subagentId },
+        requiresPermission: false,
+      };
+    }
+    case "subagent_wait": {
+      const subagentId = requiredString(args, "subagent_id").trim();
+      if (subagentId.length === 0) throw new ToolInputError('Argument "subagent_id" cannot be empty.');
+      const timeoutMs = integerArg(args, "timeout_ms", { optional: true, min: 1000, max: 600_000 });
+      return {
+        name,
+        title: `Wait for subagent ${subagentId}`,
+        kind: "other",
+        rawInput: {
+          subagent_id: subagentId,
+          ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }),
+        },
+        requiresPermission: false,
+      };
+    }
+    case "subagent_send": {
+      const subagentId = requiredString(args, "subagent_id").trim();
+      const prompt = requiredString(args, "prompt").trim();
+      if (subagentId.length === 0) throw new ToolInputError('Argument "subagent_id" cannot be empty.');
+      if (prompt.length === 0) throw new ToolInputError('Argument "prompt" cannot be empty.');
+      const background = booleanArg(args, "background");
+      return {
+        name,
+        title: `${background === true ? "Send background follow-up to" : "Send follow-up to"} subagent ${subagentId}`,
+        kind: "other",
+        rawInput: {
+          subagent_id: subagentId,
+          prompt,
+          ...(background === undefined ? {} : { background }),
+        },
+        requiresPermission: false,
+      };
+    }
+    case "subagent_cancel": {
+      const subagentId = requiredString(args, "subagent_id").trim();
+      if (subagentId.length === 0) throw new ToolInputError('Argument "subagent_id" cannot be empty.');
+      const timeoutMs = integerArg(args, "timeout_ms", { optional: true, min: 500, max: 60_000 });
+      return {
+        name,
+        title: `Cancel subagent ${subagentId}`,
+        kind: "other",
+        rawInput: {
+          subagent_id: subagentId,
+          ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }),
+        },
+        requiresPermission: false,
+      };
+    }
+    case "subagent_list":
+      return {
+        name,
+        title: "List subagents",
+        kind: "read",
+        rawInput: {},
+        requiresPermission: false,
+      };
     case "update_todos": {
       const rawTodos = args.todos;
       if (!Array.isArray(rawTodos) || rawTodos.length > 100) {
@@ -4509,7 +4681,12 @@ export async function executeTool(
         };
       }
       case "subagent":
-        throw new ToolInputError("subagent is handled by the agent loop.");
+      case "subagent_status":
+      case "subagent_wait":
+      case "subagent_send":
+      case "subagent_cancel":
+      case "subagent_list":
+        throw new ToolInputError(`${name} is handled by the agent loop.`);
       case "update_todos":
         throw new ToolInputError("update_todos is handled by the agent loop.");
       case "ask_user":
@@ -4554,10 +4731,15 @@ export function toolKindForName(name: string): ToolKind {
       return "execute";
     case "job_output":
     case "job_list":
+    case "subagent_status":
+    case "subagent_list":
       return "read";
     case "skill":
       return "read";
     case "subagent":
+    case "subagent_wait":
+    case "subagent_send":
+    case "subagent_cancel":
     case "update_todos":
       return "other";
     case "ask_user":

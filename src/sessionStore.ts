@@ -28,6 +28,18 @@ export interface StoredCursor {
   endAnchorMessageId?: string;
 }
 
+export interface PersistedSubagentState {
+  status: "running" | "completed" | "failed" | "cancelled";
+  turns: number;
+  startedAt: string;
+  finishedAt?: string;
+  stopReason?: string;
+  error?: string;
+  unread?: boolean;
+  undone?: boolean;
+  resultPreview?: string;
+}
+
 export interface StoredSession {
   id: string;
   cwd: string;
@@ -51,6 +63,7 @@ export interface StoredSession {
   loadedSkills?: LoadedSkillRef[];
   parentSessionId?: string;
   subagentParentSessionId?: string;
+  subagentState?: PersistedSubagentState;
   childSessionIds?: string[];
   cursors?: StoredCursor[];
   providerResponseId?: string;
@@ -469,6 +482,42 @@ function parseStoredSession(value: unknown): StoredSession {
     ...(typeof record.subagentParentSessionId === "string"
       ? { subagentParentSessionId: record.subagentParentSessionId }
       : {}),
+    ...(record.subagentState !== null &&
+    typeof record.subagentState === "object" &&
+    !Array.isArray(record.subagentState) &&
+    ["running", "completed", "failed", "cancelled"].includes(
+      (record.subagentState as { status?: unknown }).status as string,
+    ) &&
+    typeof (record.subagentState as { turns?: unknown }).turns === "number" &&
+    Number.isInteger((record.subagentState as { turns?: unknown }).turns) &&
+    (record.subagentState as { turns: number }).turns >= 0 &&
+    typeof (record.subagentState as { startedAt?: unknown }).startedAt === "string"
+      ? {
+          subagentState: {
+            status: (record.subagentState as PersistedSubagentState).status,
+            turns: (record.subagentState as PersistedSubagentState).turns,
+            startedAt: (record.subagentState as PersistedSubagentState).startedAt,
+            ...(typeof (record.subagentState as { finishedAt?: unknown }).finishedAt === "string"
+              ? { finishedAt: (record.subagentState as PersistedSubagentState).finishedAt }
+              : {}),
+            ...(typeof (record.subagentState as { stopReason?: unknown }).stopReason === "string"
+              ? { stopReason: (record.subagentState as PersistedSubagentState).stopReason }
+              : {}),
+            ...(typeof (record.subagentState as { error?: unknown }).error === "string"
+              ? { error: (record.subagentState as PersistedSubagentState).error }
+              : {}),
+            ...(typeof (record.subagentState as { unread?: unknown }).unread === "boolean"
+              ? { unread: (record.subagentState as PersistedSubagentState).unread }
+              : {}),
+            ...(typeof (record.subagentState as { undone?: unknown }).undone === "boolean"
+              ? { undone: (record.subagentState as PersistedSubagentState).undone }
+              : {}),
+            ...(typeof (record.subagentState as { resultPreview?: unknown }).resultPreview === "string"
+              ? { resultPreview: (record.subagentState as PersistedSubagentState).resultPreview }
+              : {}),
+          },
+        }
+      : {}),
     ...(Array.isArray(record.childSessionIds)
       ? {
           childSessionIds: record.childSessionIds.filter(
@@ -522,6 +571,7 @@ function metaFromSession(session: StoredSession): Record<string, unknown> {
   if (session.loadedSkills !== undefined) meta.loadedSkills = session.loadedSkills;
   if (session.parentSessionId !== undefined) meta.parentSessionId = session.parentSessionId;
   if (session.subagentParentSessionId !== undefined) meta.subagentParentSessionId = session.subagentParentSessionId;
+  if (session.subagentState !== undefined) meta.subagentState = session.subagentState;
   if (session.childSessionIds !== undefined) meta.childSessionIds = session.childSessionIds;
   if (session.cursors !== undefined) meta.cursors = session.cursors;
   if (session.providerResponseId !== undefined) meta.providerResponseId = session.providerResponseId;

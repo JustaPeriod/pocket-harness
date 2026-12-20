@@ -509,7 +509,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
     while (true) {
       let line: string;
       try {
-        line = await rl.question("› ");
+        line = await host.readUserPrompt("› ");
       } catch {
         break;
       }
