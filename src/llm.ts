@@ -755,10 +755,6 @@ function applyProviderFields(
   config: HarnessConfig,
 ): void {
   const context = { sessionId: config.sessionId, model: config.model };
-  if (config.user !== undefined) body.user = config.user;
-  if (config.metadata !== undefined) body.metadata = templateValue(config.metadata, context);
-  if (config.promptCacheKey !== undefined) body.prompt_cache_key = config.promptCacheKey;
-  if (config.safetyIdentifier !== undefined) body.safety_identifier = config.safetyIdentifier;
   if (config.serviceTier !== undefined) body.service_tier = config.serviceTier;
   if (config.providerRouting !== undefined) {
     body.provider = templateValue(config.providerRouting, context);
@@ -1420,7 +1416,6 @@ function buildChatBody(
   if (config.maxTokens !== undefined) {
     const field =
       config.modelCatalog?.[config.model]?.maxTokensField ??
-      config.maxTokensField ??
       "max_tokens";
     body[field] = config.maxTokens;
   }
@@ -1428,7 +1423,6 @@ function buildChatBody(
   if (config.includeStreamUsage !== false) body.stream_options = { include_usage: true };
   applyProviderFields(body, config);
   mergeExtraBody(body, config.extraBody, config);
-  mergeExtraBody(body, config.chatExtraBody, config);
   return body;
 }
 
@@ -1614,7 +1608,6 @@ function buildResponsesBody(
   if (config.temperature !== undefined) body.temperature = config.temperature;
   applyProviderFields(body, config);
   mergeExtraBody(body, config.extraBody, config);
-  mergeExtraBody(body, config.responsesExtraBody, config);
   return body;
 }
 

@@ -78,8 +78,8 @@ Interactive commands:
 
 Config:
   POCKET_HARNESS_BASE_URL, POCKET_HARNESS_API_KEY, POCKET_HARNESS_MODEL
-  Read from the environment, <harness>/.env, ~/.pocket-harness/.env,
-  <harness>/config.json, or ~/.pocket-harness/config.json.
+  Read from the environment, <harness>/config.json, or ~/.pocket-harness/config.json.
+  Run "pocket-harness config" to edit settings in your browser.
 `;
 
 function parseArgs(argv: string[]): CliOptions {
@@ -321,7 +321,7 @@ function assertConfigured(config: HarnessConfig, issues: string[]): void {
   const all = configIssues(config, issues);
   if (all.length === 0) return;
   throw new HarnessError(
-    `Pocket Harness is not configured:\n${all.map((issue) => `  - ${issue}`).join("\n")}\nSet the POCKET_HARNESS_* values in .env or ~/.pocket-harness/config.json, then run "pocket-harness doctor".`,
+    `Pocket Harness is not configured:\n${all.map((issue) => `  - ${issue}`).join("\n")}\nRun "pocket-harness config" or edit ~/.pocket-harness/config.json, then run "pocket-harness doctor".`,
   );
 }
 

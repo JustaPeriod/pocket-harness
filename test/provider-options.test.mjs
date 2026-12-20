@@ -232,22 +232,16 @@ test("provider headers, auth, query keys, body fields, max token field, and stre
       apiKeyHeader: "x-api-key",
       apiKeyPrefix: "",
       apiKeyQueryParam: "key",
-      sessionIdHeaders: ["x-session-id", "x-opencode-session", "x-affinity"],
+      sessionIdHeaders: ["x-session-id", "x-affinity"],
       extraHeaders: {
         "X-Account": "acct-42",
         "X-Session": "{sessionId}",
         "X-Model": "{model}",
       },
-      user: "user-99",
-      metadata: { trace: "abc", session: "{sessionId}" },
-      promptCacheKey: "cache-key-1",
-      safetyIdentifier: "safe-1",
       serviceTier: "flex",
       providerRouting: { order: ["provider-a"], allow_fallbacks: false },
       extraBody: { global_extra: "yes", nested: { session: "{sessionId}" } },
-      chatExtraBody: { chat_only: "yes" },
-      responsesExtraBody: { responses_only: "yes" },
-      maxTokensField: "max_completion_tokens",
+      modelCatalog: { "fake-model": { maxTokensField: "max_completion_tokens" } },
       maxTokens: 777,
       includeStreamUsage: true,
     });
@@ -266,15 +260,10 @@ test("provider headers, auth, query keys, body fields, max token field, and stre
     assert.equal(chatRequest.headers["x-api-key"], "sk-test");
     assert.equal(chatRequest.headers.authorization, undefined);
     assert.equal(chatRequest.headers["x-session-id"], "ph_provider123");
-    assert.equal(chatRequest.headers["x-opencode-session"], "ph_provider123");
     assert.equal(chatRequest.headers["x-affinity"], "ph_provider123");
     assert.equal(chatRequest.headers["x-account"], "acct-42");
     assert.equal(chatRequest.headers["x-session"], "ph_provider123");
     assert.equal(chatRequest.headers["x-model"], "fake-model");
-    assert.equal(chatRequest.body.user, "user-99");
-    assert.deepEqual(chatRequest.body.metadata, { trace: "abc", session: "ph_provider123" });
-    assert.equal(chatRequest.body.prompt_cache_key, "cache-key-1");
-    assert.equal(chatRequest.body.safety_identifier, "safe-1");
     assert.equal(chatRequest.body.service_tier, "flex");
     assert.deepEqual(chatRequest.body.provider, {
       order: ["provider-a"],
@@ -282,8 +271,6 @@ test("provider headers, auth, query keys, body fields, max token field, and stre
     });
     assert.equal(chatRequest.body.global_extra, "yes");
     assert.deepEqual(chatRequest.body.nested, { session: "ph_provider123" });
-    assert.equal(chatRequest.body.chat_only, "yes");
-    assert.equal(chatRequest.body.responses_only, undefined);
     assert.equal(chatRequest.body.max_completion_tokens, 777);
     assert.equal(chatRequest.body.max_tokens, undefined);
     assert.deepEqual(chatRequest.body.stream_options, { include_usage: true });
@@ -319,12 +306,7 @@ test("provider headers, auth, query keys, body fields, max token field, and stre
     assert.equal(responsesRequest.body.store, true);
     assert.equal(responsesRequest.body.previous_response_id, "resp_previous");
     assert.equal(responsesRequest.body.max_output_tokens, 777);
-    assert.equal(responsesRequest.body.chat_only, undefined);
-    assert.equal(responsesRequest.body.responses_only, "yes");
     assert.equal(responsesRequest.body.global_extra, "yes");
-    assert.equal(responsesRequest.body.user, "user-99");
-    assert.equal(responsesRequest.body.prompt_cache_key, "cache-key-1");
-    assert.equal(responsesRequest.body.safety_identifier, "safe-1");
     assert.equal(responsesRequest.body.service_tier, "flex");
     assert.ok(
       responsesRequest.body.input.some(

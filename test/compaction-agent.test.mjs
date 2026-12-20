@@ -120,15 +120,15 @@ test("compaction effort resolves explicit, inherited, high default, and per-mode
   assert.equal(clampCompactionEffort("max", ["low", "high", "max"]), "max");
   assert.equal(clampCompactionEffort("off", ["low", "max"]), "off");
 
-  const config = makeConfig({ modelEfforts: { "model/x": ["low", "high"] } });
-  assert.deepEqual(supportedEffortsForModel("model/x", config, undefined), ["low", "high"]);
+  const config = makeConfig();
+  assert.equal(supportedEffortsForModel("model/x", config, undefined), undefined);
   assert.deepEqual(
     supportedEffortsForModel("MODEL/X", config, { id: "MODEL/X", name: "X", supportedEfforts: ["max"] }),
-    ["low", "high"],
+    ["max"],
   );
   assert.deepEqual(
-    supportedEffortsForModel("other", config, { id: "other", name: "Other", supportedEfforts: ["max"] }),
-    ["max"],
+    supportedEffortsForModel("other", config, { id: "other", name: "Other", supportedEfforts: ["low", "high"] }),
+    ["low", "high"],
   );
 });
 

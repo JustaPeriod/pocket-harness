@@ -10,7 +10,6 @@ export interface TranscriptEntry {
   id: string;
   role: "user" | "assistant" | "event";
   text: string;
-  images?: WireImage[];
   parts?: WireContentPart[];
   event?: AgentEvent;
 }
@@ -158,11 +157,6 @@ function mapSessionAttachments<T>(value: T, transform: (data: string) => string)
         ...item,
         ...(mappedEvent === item.event ? {} : { event: mappedEvent }),
         ...(Array.isArray(item.parts) ? { parts: item.parts.map(mapPart) } : {}),
-        ...(Array.isArray(item.images) ? { images: item.images.map((image: unknown) => {
-          if (image === null || typeof image !== "object" || Array.isArray(image)) return image;
-          const record = image as Record<string, unknown>;
-          return typeof record.data === "string" ? { ...record, data: transform(record.data) } : image;
-        }) } : {}),
       };
     });
   }
@@ -306,8 +300,6 @@ function isValidTranscriptEntry(value: unknown): value is TranscriptEntry {
       (entry.role === "event" && entry.event !== null && typeof entry.event === "object" &&
         typeof (entry.event as { type?: unknown }).type === "string")) &&
     typeof entry.text === "string" &&
-    (entry.images === undefined ||
-      (Array.isArray(entry.images) && entry.images.every(isValidWireImage))) &&
     (entry.parts === undefined || (Array.isArray(entry.parts) && entry.parts.every((part: unknown) => {
       if (part === null || typeof part !== "object") return false;
       const item = part as Record<string, unknown>;

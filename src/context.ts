@@ -378,13 +378,10 @@ export function withConversationSummary(
   compaction?: CompactionMetadata,
 ): string {
   const summary = historySummary?.trim();
-  if (summary === undefined || summary.length === 0) return systemPrompt;
+  if (summary === undefined || summary.length === 0 || compaction === undefined) return systemPrompt;
   const prunedNote =
-    compaction?.prunedToolOutputs === true ? "; some retained tool outputs have been pruned" : "";
-  const header =
-    compaction === undefined
-      ? "Summary of earlier conversation (older messages were compacted to save context):"
-      : `Summary of earlier conversation (${formatCompactionTrigger(compaction.trigger)} compaction #${compaction.compactionCount} at ${compaction.compactedAt} (ISO-8601 UTC): ${pluralize(compaction.compactedMessageCount, "message")} summarized, ${pluralize(compaction.keptTurnCount, "turn")} / ${pluralize(compaction.keptMessageCount, "message")} retained${prunedNote}; re-check git or workspace files when you need exact details):`;
+    compaction.prunedToolOutputs === true ? "; some retained tool outputs have been pruned" : "";
+  const header = `Summary of earlier conversation (${formatCompactionTrigger(compaction.trigger)} compaction #${compaction.compactionCount} at ${compaction.compactedAt} (ISO-8601 UTC): ${pluralize(compaction.compactedMessageCount, "message")} summarized, ${pluralize(compaction.keptTurnCount, "turn")} / ${pluralize(compaction.keptMessageCount, "message")} retained${prunedNote}; re-check git or workspace files when you need exact details):`;
   return `${systemPrompt}\n\n${header}\n${summary}`;
 }
 
@@ -463,19 +460,6 @@ export function archiveMessagesForStorage(
   return incoming.map(
     (message) => compactMessageArchivedImages(message, budget, true).message,
   );
-}
-
-export function compactArchivedImagePayloads(
-  messages: readonly WireMessage[],
-): { messages: WireMessage[]; changed: boolean } {
-  const budget = { remainingChars: MAX_ARCHIVED_IMAGE_TOTAL_CHARS };
-  let changed = false;
-  const compacted = messages.map((message) => {
-    const result = compactMessageArchivedImages(message, budget, false);
-    if (result.changed) changed = true;
-    return result.message;
-  });
-  return { messages: compacted, changed };
 }
 
 export function trimArchivedMessages(messages: WireMessage[], limit: number): boolean {

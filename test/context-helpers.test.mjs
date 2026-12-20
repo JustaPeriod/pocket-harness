@@ -10,7 +10,6 @@ import {
   archiveMessagesForStorage,
   buildCompactionUserMessage,
   collectGroundingFacts,
-  compactArchivedImagePayloads,
   compactionThreshold,
   estimateMessageTokens,
   formatPostCompactionLiveState,
@@ -263,14 +262,11 @@ test("archived image payloads are bounded per image and per session", () => {
     role: "user",
     content: [{ type: "image", mimeType: "image/png", data: "B".repeat(perImage) }],
   }));
-  const compacted = compactArchivedImagePayloads(many);
-  assert.equal(compacted.changed, true);
+  const firstEight = archiveMessagesForStorage([], many.slice(0, 8));
   for (let index = 0; index < 8; index++) {
-    assert.equal(compacted.messages[index].content[0].type, "image");
+    assert.equal(firstEight[index].content[0].type, "image");
   }
-  assert.equal(compacted.messages[8].content[0].type, "text");
-  assert.match(compacted.messages[8].content[0].text, /Archived image omitted/);
-  const appended = archiveMessagesForStorage(compacted.messages.slice(0, 8), [many[8]]);
+  const appended = archiveMessagesForStorage(firstEight, [many[8]]);
   assert.equal(appended[0].content[0].type, "text");
   assert.match(appended[0].content[0].text, /Archived image omitted/);
 

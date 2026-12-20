@@ -40,8 +40,8 @@ export function parseModelReasoningEffort(value: unknown): ReasoningEffort | und
 export function parseCompactionEffortSetting(value: unknown): CompactionEffortSetting | undefined {
   if (typeof value !== "string") return undefined;
   const normalized = value.trim().toLowerCase();
-  if (normalized === "inherit" || normalized === "inherited") return "inherit";
-  return parseModelReasoningEffort(normalized);
+  if (normalized === "inherit") return "inherit";
+  return parseReasoningEffort(normalized);
 }
 
 export type ApiStyle = "chat" | "responses";
@@ -50,10 +50,8 @@ export type ChatMaxTokensField = "max_tokens" | "max_completion_tokens";
 export function parseApiStyle(value: unknown): ApiStyle | undefined {
   if (typeof value !== "string") return undefined;
   const normalized = value.trim().toLowerCase();
-  if (normalized === "chat" || normalized === "chat-completions" || normalized === "chat/completions") {
-    return "chat";
-  }
-  if (normalized === "responses" || normalized === "response") return "responses";
+  if (normalized === "chat") return "chat";
+  if (normalized === "responses") return "responses";
   return undefined;
 }
 
@@ -96,7 +94,6 @@ export interface HarnessConfig {
   compactionModels: Record<string, string[]>;
   modelRoles: Record<string, string[]>;
   compactionEffort: CompactionEffortSetting;
-  modelEfforts: Record<string, ReasoningEffort[]>;
   contextWindow: number | undefined;
   autoCompact: boolean;
   precomputeCompaction: boolean;
@@ -120,18 +117,11 @@ export interface HarnessConfig {
   sessionIdHeaders: string[];
   extraHeaders: Record<string, string>;
   extraBody: Record<string, unknown>;
-  chatExtraBody: Record<string, unknown>;
-  responsesExtraBody: Record<string, unknown>;
-  user?: string;
-  metadata?: Record<string, unknown>;
-  promptCacheKey?: string;
-  safetyIdentifier?: string;
   serviceTier?: string;
   providerRouting?: Record<string, unknown>;
   apiKeyHeader: string;
   apiKeyPrefix: string;
   apiKeyQueryParam?: string;
-  maxTokensField: ChatMaxTokensField;
   includeStreamUsage: boolean;
   responseStore?: boolean;
   responsesPreviousResponseId?: boolean;
@@ -155,53 +145,14 @@ function parseBoolean(value: string): boolean | undefined {
   return undefined;
 }
 
-const loadedDotEnvKeys = new Set<string>();
-
-function normalizeDotEnvKey(key: string): string {
-  return process.platform === "win32" ? key.toUpperCase() : key;
-}
-
 export function buildChildEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const result: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(source)) {
     if (value === undefined) continue;
     if (key.toUpperCase().startsWith("POCKET_HARNESS_")) continue;
-    if (loadedDotEnvKeys.has(normalizeDotEnvKey(key))) continue;
     result[key] = value;
   }
   return result;
-}
-
-function loadDotEnv(filePath: string, loaded: string[]): void {
-  if (!fs.existsSync(filePath)) return;
-  let text: string;
-  try {
-    text = fs.readFileSync(filePath, "utf8");
-  } catch {
-    return;
-  }
-  loaded.push(filePath);
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line.length === 0 || line.startsWith("#")) continue;
-    const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
-    if (!match) continue;
-    const key = match[1]!;
-    let value = match[2]!.trim();
-    if (
-      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
-      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
-    ) {
-      value = value.slice(1, -1);
-    } else {
-      const commentAt = value.indexOf(" #");
-      if (commentAt >= 0) value = value.slice(0, commentAt).trimEnd();
-    }
-    if (process.env[key] === undefined) {
-      process.env[key] = value;
-      loadedDotEnvKeys.add(normalizeDotEnvKey(key));
-    }
-  }
 }
 
 function readJsonObject(filePath: string, loaded: string[], issues: string[]): Record<string, unknown> {
@@ -365,10 +316,6 @@ function parseModelRefList(
   issues: string[],
 ): string[] | undefined {
   if (value === undefined) return undefined;
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    return trimmed.length === 0 ? [] : [trimmed];
-  }
   if (Array.isArray(value)) {
     const refs: string[] = [];
     for (const entry of value) {
@@ -380,7 +327,7 @@ function parseModelRefList(
     }
     return refs;
   }
-  issues.push(`${label} must be a model id or an array of model ids.`);
+  issues.push(`${label} must be an array of model ids.`);
   return undefined;
 }
 
@@ -408,7 +355,7 @@ function pickModelRefMap(
   const value = raw[key];
   if (value === undefined) return {};
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    issues.push(`${key} must be an object mapping names to model ids or arrays of model ids.`);
+    issues.push(`${key} must be an object mapping names to arrays of model ids.`);
     return {};
   }
   const result: Record<string, string[]> = {};
@@ -417,36 +364,6 @@ function pickModelRefMap(
     if (trimmedName.length === 0) continue;
     const refs = parseModelRefList(entry, `${key}.${name}`, issues);
     if (refs !== undefined && refs.length > 0) result[trimmedName] = refs;
-  }
-  return result;
-}
-
-function pickModelEffortMap(
-  raw: Record<string, unknown>,
-  issues: string[],
-): Record<string, ReasoningEffort[]> {
-  const value = raw.modelEfforts;
-  if (value === undefined) return {};
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    issues.push("modelEfforts must be an object mapping model ids to arrays of effort levels.");
-    return {};
-  }
-  const result: Record<string, ReasoningEffort[]> = {};
-  for (const [modelId, entry] of Object.entries(value as Record<string, unknown>)) {
-    if (!Array.isArray(entry)) {
-      issues.push(`modelEfforts.${modelId} must be an array of effort levels.`);
-      continue;
-    }
-    const efforts: ReasoningEffort[] = [];
-    for (const effortValue of entry) {
-      const effort = parseModelReasoningEffort(effortValue);
-      if (effort === undefined) {
-        issues.push(`modelEfforts.${modelId} contains an unknown effort level: ${String(effortValue)}`);
-        continue;
-      }
-      if (!efforts.includes(effort)) efforts.push(effort);
-    }
-    if (efforts.length > 0) result[modelId.trim()] = efforts;
   }
   return result;
 }
@@ -625,6 +542,7 @@ function pickStringList(
   raw: Record<string, unknown>,
   issues: string[],
   defaultValue: string[],
+  options: { allowJsonString?: boolean } = {},
 ): string[] {
   const fromEnv = envValue(envName(key));
   if (fromEnv !== undefined) {
@@ -647,7 +565,7 @@ function pickStringList(
   }
   const value = raw[key];
   if (value === undefined) return defaultValue;
-  if (typeof value === "string") {
+  if (options.allowJsonString && typeof value === "string") {
     return value
       .split(",")
       .map((entry) => entry.trim())
@@ -656,7 +574,11 @@ function pickStringList(
   if (Array.isArray(value) && value.every((entry) => typeof entry === "string")) {
     return value.map((entry) => entry.trim()).filter((entry) => entry.length > 0);
   }
-  issues.push(`${envName(key)} must be a comma-separated string or array of strings.`);
+  issues.push(
+    options.allowJsonString
+      ? `${envName(key)} must be a comma-separated string or array of strings.`
+      : `${envName(key)} must be an array of strings.`,
+  );
   return defaultValue;
 }
 
@@ -690,9 +612,6 @@ export function loadConfig(): LoadedConfig {
   const issues: string[] = [];
   const warnings: string[] = [];
 
-  loadDotEnv(path.join(PROJECT_ROOT, ".env"), sources);
-  loadDotEnv(path.join(USER_HOME_DIR, ".env"), sources);
-
   const raw: Record<string, unknown> = {
     ...readJsonObject(path.join(USER_HOME_DIR, "config.json"), sources, issues),
     ...readJsonObject(path.join(PROJECT_ROOT, "config.json"), sources, issues),
@@ -719,13 +638,6 @@ export function loadConfig(): LoadedConfig {
   const apiKeyPrefix =
     pickRawString("apiKeyPrefix", raw, issues) ??
     (apiKeyHeader.toLowerCase() === "authorization" ? "Bearer " : "");
-  const maxTokensFieldRaw = pickString("maxTokensField", raw, issues) ?? "max_tokens";
-  if (maxTokensFieldRaw !== "max_tokens" && maxTokensFieldRaw !== "max_completion_tokens") {
-    issues.push("POCKET_HARNESS_MAX_TOKENS_FIELD must be max_tokens or max_completion_tokens.");
-  }
-  const maxTokensField: ChatMaxTokensField =
-    maxTokensFieldRaw === "max_completion_tokens" ? "max_completion_tokens" : "max_tokens";
-  const metadata = pickJsonObject("metadata", raw, issues);
   const providerRouting = pickJsonObject("providerRouting", raw, issues);
   const responseStore = pickBoolean("responseStore", raw, issues);
   const responsesPreviousResponseId = pickBoolean("responsesPreviousResponseId", raw, issues);
@@ -745,7 +657,6 @@ export function loadConfig(): LoadedConfig {
     ...(pickString("apiKeyQueryParam", raw, issues) === undefined
       ? {}
       : { apiKeyQueryParam: pickString("apiKeyQueryParam", raw, issues)! }),
-    maxTokensField,
     includeStreamUsage: pickBoolean("includeStreamUsage", raw, issues) ?? true,
     ...(responseStore === undefined ? {} : { responseStore }),
     ...(responsesPreviousResponseId === undefined ? {} : { responsesPreviousResponseId }),
@@ -757,18 +668,6 @@ export function loadConfig(): LoadedConfig {
     ]),
     extraHeaders: pickStringMap("extraHeaders", raw, issues),
     extraBody: pickJsonObject("extraBody", raw, issues) ?? {},
-    chatExtraBody: pickJsonObject("chatExtraBody", raw, issues) ?? {},
-    responsesExtraBody: pickJsonObject("responsesExtraBody", raw, issues) ?? {},
-    ...(pickString("user", raw, issues) === undefined
-      ? {}
-      : { user: pickString("user", raw, issues)! }),
-    ...(metadata === undefined ? {} : { metadata }),
-    ...(pickString("promptCacheKey", raw, issues) === undefined
-      ? {}
-      : { promptCacheKey: pickString("promptCacheKey", raw, issues)! }),
-    ...(pickString("safetyIdentifier", raw, issues) === undefined
-      ? {}
-      : { safetyIdentifier: pickString("safetyIdentifier", raw, issues)! }),
     ...(pickString("serviceTier", raw, issues) === undefined
       ? {}
       : { serviceTier: pickString("serviceTier", raw, issues)! }),
@@ -782,7 +681,6 @@ export function loadConfig(): LoadedConfig {
     compactionModels: pickModelRefMap("compactionModels", raw, issues),
     modelRoles: pickModelRefMap("modelRoles", raw, issues),
     compactionEffort: pickCompactionEffort(raw, issues),
-    modelEfforts: pickModelEffortMap(raw, issues),
     contextWindow: pickNumber("contextWindow", raw, issues, { integer: true, min: 256 }),
     autoCompact: pickBoolean("autoCompact", raw, issues) ?? true,
     precomputeCompaction: pickBoolean("precomputeCompaction", raw, issues) ?? true,
@@ -812,7 +710,9 @@ export function loadConfig(): LoadedConfig {
       pickString("webSearchUrl", raw, issues) ?? "https://html.duckduckgo.com/html/?q={query}",
     allowLocalWebRequests: pickBoolean("allowLocalWebRequests", raw, issues) ?? false,
     dataDir,
-    trustedExtensionDirs: pickStringList("trustedExtensionDirs", raw, issues, []),
+    trustedExtensionDirs: pickStringList("trustedExtensionDirs", raw, issues, [], {
+      allowJsonString: true,
+    }),
     fullAccess: pickBoolean("fullAccess", raw, issues) ?? false,
     debug: pickBoolean("debug", raw, issues) ?? false,
   };
@@ -884,13 +784,6 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
         : "(none)"
     }`,
     `compactionEffort:   ${config.compactionEffort}`,
-    `modelEfforts:       ${
-      Object.keys(config.modelEfforts).length > 0
-        ? Object.entries(config.modelEfforts)
-            .map(([model, efforts]) => `${model} -> ${efforts.join(", ")}`)
-            .join("; ")
-        : "(catalog when available)"
-    }`,
     `contextWindow:      ${config.contextWindow ?? "(from model catalog when available)"}`,
     `autoCompact:        ${config.autoCompact}`,
     `precomputeCompaction: ${config.precomputeCompaction}`,
@@ -908,7 +801,6 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `apiKeyHeader:       ${config.apiKeyHeader}`,
     `apiKeyPrefix:       ${JSON.stringify(config.apiKeyPrefix)}`,
     `apiKeyQueryParam:   ${config.apiKeyQueryParam ?? "(unset)"}`,
-    `maxTokensField:     ${config.maxTokensField}`,
     `includeStreamUsage: ${config.includeStreamUsage}`,
     `responseStore:      ${config.responseStore === undefined ? "(unset)" : String(config.responseStore)}`,
     `responsesPreviousResponseId: ${config.responsesPreviousResponseId === undefined ? "(automatic)" : String(config.responsesPreviousResponseId)}`,
@@ -916,12 +808,6 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `sessionIdHeaders:   ${config.sessionIdHeaders.join(", ") || "(none)"}`,
     `extraHeaders:       ${Object.keys(config.extraHeaders).join(", ") || "(none)"}`,
     `extraBody:          ${Object.keys(config.extraBody).join(", ") || "(none)"}`,
-    `chatExtraBody:      ${Object.keys(config.chatExtraBody).join(", ") || "(none)"}`,
-    `responsesExtraBody: ${Object.keys(config.responsesExtraBody).join(", ") || "(none)"}`,
-    `user:               ${config.user ?? "(unset)"}`,
-    `metadata:           ${config.metadata === undefined ? "(unset)" : Object.keys(config.metadata).join(", ") || "(empty object)"}`,
-    `promptCacheKey:     ${config.promptCacheKey ?? "(unset)"}`,
-    `safetyIdentifier:   ${config.safetyIdentifier ?? "(unset)"}`,
     `serviceTier:        ${config.serviceTier ?? "(unset)"}`,
     `providerRouting:    ${config.providerRouting === undefined ? "(unset)" : Object.keys(config.providerRouting).join(", ") || "(empty object)"}`,
     `dataDir:            ${config.dataDir}`,

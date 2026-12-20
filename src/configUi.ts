@@ -19,7 +19,6 @@ import {
   projectRoot,
   userConfigDir,
   type ApiStyle,
-  type ChatMaxTokensField,
   type CompactionEffortSetting,
   type HarnessConfig,
   type ReasoningEffort,
@@ -50,13 +49,11 @@ export interface ConfigUiServer {
   waitUntilClosed(): Promise<void>;
 }
 
-type OverrideSource = "env" | "project-dotenv" | "personal-dotenv" | "project-json" | "personal-json" | "default";
+type OverrideSource = "env" | "project-json" | "personal-json" | "default";
 
 interface FieldOverrideInfo {
   source: OverrideSource;
   label: string;
-  canClearDotEnv: boolean;
-  dotEnvScope?: ConfigScope;
   envKey: string;
 }
 
@@ -550,7 +547,6 @@ const ALL_CONFIG_KEYS = [
   "compactionModel",
   "compactionModels",
   "modelRoles",
-  "modelEfforts",
   "maxSteps",
   "maxTokens",
   "temperature",
@@ -562,21 +558,14 @@ const ALL_CONFIG_KEYS = [
   "apiKeyHeader",
   "apiKeyPrefix",
   "apiKeyQueryParam",
-  "maxTokensField",
   "includeStreamUsage",
   "responseStore",
   "responsesPreviousResponseId",
   "replayReasoningItems",
   "sessionIdHeaders",
-  "user",
-  "promptCacheKey",
-  "safetyIdentifier",
   "serviceTier",
   "extraHeaders",
   "extraBody",
-  "chatExtraBody",
-  "responsesExtraBody",
-  "metadata",
   "providerRouting",
   "dataDir",
   "trustedExtensionDirs",
@@ -585,7 +574,7 @@ const ALL_CONFIG_KEYS = [
 ] as const;
 
 const KNOWN_KEY_SET = new Set<string>(ALL_CONFIG_KEYS);
-const JSON_ONLY_KEYS = new Set<string>(["compactionModels", "modelRoles", "modelEfforts", "modelCatalog"]);
+const JSON_ONLY_KEYS = new Set<string>(["compactionModels", "modelRoles", "modelCatalog"]);
 const BOOLEAN_KEYS = new Set<string>([
   "autoCompact",
   "precomputeCompaction",
@@ -599,36 +588,6 @@ const BOOLEAN_KEYS = new Set<string>([
 
 function envKeyFor(key: string): string {
   return `POCKET_HARNESS_${key.replace(/[A-Z]/g, (letter) => `_${letter}`).toUpperCase()}`;
-}
-
-function parseDotEnvFile(filePath: string): Record<string, string> {
-  if (!fs.existsSync(filePath)) return {};
-  let text: string;
-  try {
-    text = fs.readFileSync(filePath, "utf8");
-  } catch {
-    return {};
-  }
-  const result: Record<string, string> = {};
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line.length === 0 || line.startsWith("#")) continue;
-    const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
-    if (!match) continue;
-    const key = match[1]!;
-    let value = match[2]!.trim();
-    if (
-      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
-      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
-    ) {
-      value = value.slice(1, -1);
-    } else {
-      const commentAt = value.indexOf(" #");
-      if (commentAt >= 0) value = value.slice(0, commentAt).trimEnd();
-    }
-    if (result[key] === undefined) result[key] = value;
-  }
-  return result;
 }
 
 function readJsonFile(filePath: string): { exists: boolean; data: Record<string, unknown>; issue?: string } {
@@ -676,27 +635,6 @@ function writeFileAtomic(filePath: string, content: string): void {
   }
 }
 
-function removeDotEnvKey(filePath: string, envKey: string): boolean {
-  if (!fs.existsSync(filePath)) return false;
-  const text = fs.readFileSync(filePath, "utf8");
-  const lineEnding = text.includes("\r\n") ? "\r\n" : "\n";
-  const lines = text.split(/\r?\n/);
-  let removed = false;
-  const kept = lines.filter((rawLine) => {
-    const line = rawLine.trim();
-    if (line.length === 0 || line.startsWith("#")) return true;
-    const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line);
-    if (match && match[1] === envKey) {
-      removed = true;
-      return false;
-    }
-    return true;
-  });
-  if (!removed) return false;
-  writeFileAtomic(filePath, kept.join(lineEnding));
-  return true;
-}
-
 function parseBoolString(value: string): boolean | undefined {
   const normalized = value.trim().toLowerCase();
   if (["1", "true", "yes", "on"].includes(normalized)) return true;
@@ -711,74 +649,38 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function resolveRawKeyValue(
   key: string,
   env: NodeJS.ProcessEnv,
-  projectDotEnv: Record<string, string>,
-  personalDotEnv: Record<string, string>,
   projectJson: Record<string, unknown>,
   personalJson: Record<string, unknown>,
 ): { value: unknown; fromEnvString: boolean; info: FieldOverrideInfo } {
   const eKey = envKeyFor(key);
   if (!JSON_ONLY_KEYS.has(key)) {
     const rawEnv = env[eKey];
-    if (rawEnv !== undefined) {
-      if (key === "apiKeyPrefix" || rawEnv.trim().length > 0) {
-        return {
-          value: key === "apiKeyPrefix" ? rawEnv : rawEnv.trim(),
-          fromEnvString: true,
-          info: { source: "env", label: "Environment", canClearDotEnv: false, envKey: eKey },
-        };
-      }
-      // Defined in process env as empty: blocks .env loading, falls through to JSON.
-    } else if (projectDotEnv[eKey] !== undefined) {
-      const rawProjEnv = projectDotEnv[eKey]!;
-      if (key === "apiKeyPrefix" || rawProjEnv.trim().length > 0) {
-        return {
-          value: key === "apiKeyPrefix" ? rawProjEnv : rawProjEnv.trim(),
-          fromEnvString: true,
-          info: {
-            source: "project-dotenv",
-            label: "Project .env",
-            canClearDotEnv: true,
-            dotEnvScope: "project",
-            envKey: eKey,
-          },
-        };
-      }
-      // Defined in project .env as empty: blocks personal .env, falls through to JSON.
-    } else if (personalDotEnv[eKey] !== undefined) {
-      const rawUserEnv = personalDotEnv[eKey]!;
-      if (key === "apiKeyPrefix" || rawUserEnv.trim().length > 0) {
-        return {
-          value: key === "apiKeyPrefix" ? rawUserEnv : rawUserEnv.trim(),
-          fromEnvString: true,
-          info: {
-            source: "personal-dotenv",
-            label: "Personal .env",
-            canClearDotEnv: true,
-            dotEnvScope: "personal",
-            envKey: eKey,
-          },
-        };
-      }
+    if (rawEnv !== undefined && (key === "apiKeyPrefix" || rawEnv.trim().length > 0)) {
+      return {
+        value: key === "apiKeyPrefix" ? rawEnv : rawEnv.trim(),
+        fromEnvString: true,
+        info: { source: "env", label: "Environment", envKey: eKey },
+      };
     }
   }
   if (projectJson[key] !== undefined) {
     return {
       value: projectJson[key],
       fromEnvString: false,
-      info: { source: "project-json", label: "Project settings", canClearDotEnv: false, envKey: eKey },
+      info: { source: "project-json", label: "Project settings", envKey: eKey },
     };
   }
   if (personalJson[key] !== undefined) {
     return {
       value: personalJson[key],
       fromEnvString: false,
-      info: { source: "personal-json", label: "Personal settings", canClearDotEnv: false, envKey: eKey },
+      info: { source: "personal-json", label: "Personal settings", envKey: eKey },
     };
   }
   return {
     value: undefined,
     fromEnvString: false,
-    info: { source: "default", label: "Default", canClearDotEnv: false, envKey: eKey },
+    info: { source: "default", label: "Default", envKey: eKey },
   };
 }
 
@@ -961,44 +863,6 @@ function validateAndSanitizePatch(
       }
     }
     sanitized[key] = out;
-  };
-
-  const checkModelEfforts = (): void => {
-    const raw = input.modelEfforts;
-    if (raw === undefined || raw === null || raw === "") return;
-    let parsed: unknown = raw;
-    if (typeof raw === "string") {
-      const trimmed = raw.trim();
-      if (trimmed.length === 0) return;
-      try {
-        parsed = JSON.parse(trimmed);
-      } catch (error) {
-        errors.push(`modelEfforts must be valid JSON: ${error instanceof Error ? error.message : String(error)}`);
-        return;
-      }
-    }
-    if (!isPlainObject(parsed)) {
-      errors.push("modelEfforts must be a JSON object mapping model IDs to effort lists.");
-      return;
-    }
-    const out: Record<string, ReasoningEffort[]> = {};
-    for (const [modelId, entry] of Object.entries(parsed)) {
-      if (!Array.isArray(entry)) {
-        errors.push(`modelEfforts.${modelId} must be a list of effort levels.`);
-        return;
-      }
-      const efforts: ReasoningEffort[] = [];
-      for (const value of entry) {
-        const effort = parseModelReasoningEffort(value);
-        if (effort === undefined) {
-          errors.push(`modelEfforts.${modelId} has an unknown effort level: ${String(value)}.`);
-          return;
-        }
-        if (!efforts.includes(effort)) efforts.push(effort);
-      }
-      if (efforts.length > 0) out[modelId.trim()] = efforts;
-    }
-    sanitized.modelEfforts = out;
   };
 
   const checkModelCatalog = (): void => {
@@ -1231,7 +1095,6 @@ function validateAndSanitizePatch(
   checkStringList("compactionModel");
   checkModelRefMap("compactionModels");
   checkModelRefMap("modelRoles");
-  checkModelEfforts();
 
   checkNumber("maxSteps", { integer: true, min: 1 });
   checkNumber("maxTokens", { integer: true, min: 1 });
@@ -1246,30 +1109,16 @@ function validateAndSanitizePatch(
   checkString("apiKeyPrefix", true);
   checkString("apiKeyQueryParam");
 
-  if (input.maxTokensField !== undefined && input.maxTokensField !== null && input.maxTokensField !== "") {
-    if (input.maxTokensField === "max_tokens" || input.maxTokensField === "max_completion_tokens") {
-      sanitized.maxTokensField = input.maxTokensField;
-    } else {
-      errors.push("Max tokens field must be max_tokens or max_completion_tokens.");
-    }
-  }
-
   checkBoolean("includeStreamUsage");
   checkBoolean("responseStore");
   checkBoolean("responsesPreviousResponseId");
   checkBoolean("replayReasoningItems");
   checkStringList("sessionIdHeaders");
 
-  checkString("user");
-  checkString("promptCacheKey");
-  checkString("safetyIdentifier");
   checkString("serviceTier");
 
   checkJsonObject("extraHeaders", true);
   checkJsonObject("extraBody");
-  checkJsonObject("chatExtraBody");
-  checkJsonObject("responsesExtraBody");
-  checkJsonObject("metadata");
   checkJsonObject("providerRouting");
 
   checkString("dataDir");
@@ -1288,13 +1137,9 @@ async function buildState(
 ): Promise<ConfigStateResponse> {
   const personalJsonPath = path.join(userDir, "config.json");
   const projectJsonPath = path.join(projectDir, "config.json");
-  const personalDotEnvPath = path.join(userDir, ".env");
-  const projectDotEnvPath = path.join(projectDir, ".env");
 
   const personalJsonFile = readJsonFile(personalJsonPath);
   const projectJsonFile = readJsonFile(projectJsonPath);
-  const personalDotEnv = parseDotEnvFile(personalDotEnvPath);
-  const projectDotEnv = parseDotEnvFile(projectDotEnvPath);
 
   const issues: string[] = [];
   const warnings: string[] = [];
@@ -1308,8 +1153,6 @@ async function buildState(
     const resolved = resolveRawKeyValue(
       key,
       env,
-      projectDotEnv,
-      personalDotEnv,
       projectJsonFile.data,
       personalJsonFile.data,
     );
@@ -1414,7 +1257,6 @@ function buildTestConfig(draft: Record<string, unknown>): { config?: HarnessConf
     ...(typeof sanitized.apiKeyQueryParam === "string"
       ? { apiKeyQueryParam: sanitized.apiKeyQueryParam }
       : {}),
-    maxTokensField: (sanitized.maxTokensField as ChatMaxTokensField | undefined) ?? "max_tokens",
     includeStreamUsage: typeof sanitized.includeStreamUsage === "boolean" ? sanitized.includeStreamUsage : true,
     ...(typeof sanitized.responseStore === "boolean" ? { responseStore: sanitized.responseStore } : {}),
     ...(typeof sanitized.responsesPreviousResponseId === "boolean"
@@ -1429,14 +1271,6 @@ function buildTestConfig(draft: Record<string, unknown>): { config?: HarnessConf
       ? (sanitized.extraHeaders as Record<string, string>)
       : {},
     extraBody: isPlainObject(sanitized.extraBody) ? sanitized.extraBody : {},
-    chatExtraBody: isPlainObject(sanitized.chatExtraBody) ? sanitized.chatExtraBody : {},
-    responsesExtraBody: isPlainObject(sanitized.responsesExtraBody) ? sanitized.responsesExtraBody : {},
-    ...(typeof sanitized.user === "string" ? { user: sanitized.user } : {}),
-    ...(isPlainObject(sanitized.metadata) ? { metadata: sanitized.metadata } : {}),
-    ...(typeof sanitized.promptCacheKey === "string" ? { promptCacheKey: sanitized.promptCacheKey } : {}),
-    ...(typeof sanitized.safetyIdentifier === "string"
-      ? { safetyIdentifier: sanitized.safetyIdentifier }
-      : {}),
     ...(typeof sanitized.serviceTier === "string" ? { serviceTier: sanitized.serviceTier } : {}),
     ...(isPlainObject(sanitized.providerRouting) ? { providerRouting: sanitized.providerRouting } : {}),
     requestRetries: typeof sanitized.requestRetries === "number" ? sanitized.requestRetries : 3,
@@ -1450,9 +1284,6 @@ function buildTestConfig(draft: Record<string, unknown>): { config?: HarnessConf
       ? (sanitized.modelRoles as Record<string, string[]>)
       : {},
     compactionEffort: (sanitized.compactionEffort as CompactionEffortSetting | undefined) ?? "inherit",
-    modelEfforts: isPlainObject(sanitized.modelEfforts)
-      ? (sanitized.modelEfforts as Record<string, ReasoningEffort[]>)
-      : {},
     contextWindow: typeof sanitized.contextWindow === "number" ? sanitized.contextWindow : undefined,
     autoCompact: typeof sanitized.autoCompact === "boolean" ? sanitized.autoCompact : true,
     precomputeCompaction:
@@ -1680,46 +1511,6 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
         return;
       }
 
-      if (request.method === "POST" && pathname === "/api/clear-dotenv-override") {
-        let body: unknown;
-        try {
-          body = await readJsonBody(request);
-        } catch (error) {
-          sendJson(response, 400, { error: error instanceof Error ? error.message : "Invalid JSON." });
-          return;
-        }
-        if (!isPlainObject(body)) {
-          sendJson(response, 400, { error: "Request body must be a JSON object." });
-          return;
-        }
-        const scope = body.scope;
-        const key = body.key;
-        if ((scope !== "personal" && scope !== "project") || typeof key !== "string" || !KNOWN_KEY_SET.has(key)) {
-          sendJson(response, 400, { error: "Invalid override target." });
-          return;
-        }
-        const dotEnvPath = path.join(scope === "personal" ? userDir : projectDir, ".env");
-        try {
-          const guarded = await runIfNoRunningAgents(runningAgentsDir, () => {
-            removeDotEnvKey(dotEnvPath, envKeyFor(key));
-          });
-          if (!guarded.ok) {
-            sendJson(response, 409, {
-              error: `Settings cannot be changed while ${guarded.runningAgents.length} agent${guarded.runningAgents.length === 1 ? " is" : "s are"} running. Stop running agents first.`,
-              runningAgents: guarded.runningAgents,
-            });
-            return;
-          }
-        } catch (error) {
-          sendJson(response, 500, {
-            error: `Could not update .env: ${error instanceof Error ? error.message : String(error)}`,
-          });
-          return;
-        }
-        sendJson(response, 200, await buildState(projectDir, userDir, env, runningAgentsDir));
-        return;
-      }
-
       if (request.method === "POST" && (pathname === "/api/test-connection" || pathname === "/api/test-model")) {
         let body: unknown;
         try {
@@ -1728,42 +1519,30 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
           sendJson(response, 400, { error: error instanceof Error ? error.message : "Invalid JSON." });
           return;
         }
-        if (!isPlainObject(body)) {
-          sendJson(response, 400, { error: "Missing config to test." });
+        if (!isPlainObject(body) || (body.scope !== "personal" && body.scope !== "project") || !isPlainObject(body.draft)) {
+          sendJson(response, 400, { error: "Missing config scope and draft to test." });
           return;
         }
-        let candidateConfig: Record<string, unknown>;
-        if ((body.scope === "personal" || body.scope === "project") && isPlainObject(body.draft)) {
-          const { sanitized, errors } = validateAndSanitizePatch(body.draft);
-          if (errors.length > 0) {
-            sendJson(response, 400, { error: errors.join(" ") });
-            return;
-          }
-          const personalJsonFile = readJsonFile(path.join(userDir, "config.json"));
-          const projectJsonFile = readJsonFile(path.join(projectDir, "config.json"));
-          const personalDotEnv = parseDotEnvFile(path.join(userDir, ".env"));
-          const projectDotEnv = parseDotEnvFile(path.join(projectDir, ".env"));
-          const effectivePersonal = body.scope === "personal" ? sanitized : personalJsonFile.data;
-          const effectiveProject = body.scope === "project" ? sanitized : projectJsonFile.data;
-          candidateConfig = {};
-          for (const key of ALL_CONFIG_KEYS) {
-            const resolved = resolveRawKeyValue(
-              key,
-              env,
-              projectDotEnv,
-              personalDotEnv,
-              effectiveProject,
-              effectivePersonal,
-            );
-            if (resolved.value !== undefined) {
-              candidateConfig[key] = normalizeEffectiveValue(key, resolved.value, resolved.fromEnvString);
-            }
-          }
-        } else if (isPlainObject(body.config)) {
-          candidateConfig = body.config;
-        } else {
-          sendJson(response, 400, { error: "Missing config to test." });
+        const { sanitized, errors } = validateAndSanitizePatch(body.draft);
+        if (errors.length > 0) {
+          sendJson(response, 400, { error: errors.join(" ") });
           return;
+        }
+        const personalJsonFile = readJsonFile(path.join(userDir, "config.json"));
+        const projectJsonFile = readJsonFile(path.join(projectDir, "config.json"));
+        const effectivePersonal = body.scope === "personal" ? sanitized : personalJsonFile.data;
+        const effectiveProject = body.scope === "project" ? sanitized : projectJsonFile.data;
+        const candidateConfig: Record<string, unknown> = {};
+        for (const key of ALL_CONFIG_KEYS) {
+          const resolved = resolveRawKeyValue(
+            key,
+            env,
+            effectiveProject,
+            effectivePersonal,
+          );
+          if (resolved.value !== undefined) {
+            candidateConfig[key] = normalizeEffectiveValue(key, resolved.value, resolved.fromEnvString);
+          }
         }
         const built = buildTestConfig(candidateConfig);
         if (built.error || !built.config) {

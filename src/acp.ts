@@ -966,8 +966,6 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       .slice(-8)
       .map((entry) => ({ role: entry.role as "user" | "assistant", content: entry.text.slice(0, 8000) }));
     const baseExtraBody = stripReasoningOverrides(config.extraBody);
-    const baseChatExtraBody = stripReasoningOverrides(config.chatExtraBody);
-    const baseResponsesExtraBody = stripReasoningOverrides(config.responsesExtraBody);
     const baseRequestConfig: HarnessConfig = {
       ...config,
       model: session.model,
@@ -976,8 +974,6 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       previousResponseId: undefined,
       responsesPreviousResponseId: false,
       extraBody: baseExtraBody,
-      chatExtraBody: baseChatExtraBody,
-      responsesExtraBody: baseResponsesExtraBody,
     };
     setImmediate(() => {
       if (controller.signal.aborted || suggestionJobs.get(session.id) !== controller) return;
@@ -995,8 +991,8 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           const primaryConfig: HarnessConfig =
             supportedEfforts === undefined || supportedEfforts.includes("off")
               ? config.apiStyle === "responses"
-                ? { ...baseRequestConfig, responsesExtraBody: { ...baseResponsesExtraBody, reasoning: { effort: "none" } } }
-                : { ...baseRequestConfig, chatExtraBody: { ...baseChatExtraBody, reasoning_effort: "none" } }
+                ? { ...baseRequestConfig, extraBody: { ...baseExtraBody, reasoning: { effort: "none" } } }
+                : { ...baseRequestConfig, extraBody: { ...baseExtraBody, reasoning_effort: "none" } }
               : supportedEfforts.includes("low")
                 ? { ...baseRequestConfig, reasoningEffort: "low" }
                 : baseRequestConfig;
@@ -1434,7 +1430,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
               update: { sessionUpdate, messageId: entry.id, content },
             });
           }
-        } else if (entry.text.length > 0 || (entry.images ?? []).length === 0) {
+        } else {
           await context.client.notify("session/update", {
             _meta: { isReplay: true },
             sessionId: session.id,
@@ -1442,21 +1438,6 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
               sessionUpdate,
               messageId: entry.id,
               content: { type: "text", text: entry.text },
-            },
-          });
-        }
-        for (const image of entry.images ?? []) {
-          await context.client.notify("session/update", {
-            _meta: { isReplay: true },
-            sessionId: session.id,
-            update: {
-              sessionUpdate,
-              messageId: entry.id,
-              content: {
-                type: "image",
-                data: image.data,
-                mimeType: image.mimeType,
-              },
             },
           });
         }

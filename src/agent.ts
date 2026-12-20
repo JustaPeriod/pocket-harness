@@ -22,7 +22,6 @@ import {
   archiveMessagesForStorage,
   buildCompactionUserMessage,
   collectGroundingFacts,
-  compactArchivedImagePayloads,
   compactionThreshold,
   countUserTurns,
   effectiveContextWindow,
@@ -400,13 +399,13 @@ async function emitModelUsage(host: AgentHost, result: LlmResult): Promise<void>
 function transcriptEntry(
   role: "user" | "assistant",
   text: string,
-  images?: WireImage[],
+  parts?: WireContentPart[],
 ): TranscriptEntry {
   return {
     id: newId("msg"),
     role,
     text,
-    ...(images !== undefined && images.length > 0 ? { images } : {}),
+    ...(parts !== undefined && parts.length > 0 ? { parts } : {}),
   };
 }
 
@@ -640,8 +639,7 @@ export class HarnessCore {
       allowOutsideRoots: fullAccess,
     });
     const effectiveSystemPrompt = clientSystemPrompt ?? stored.clientSystemPrompt;
-    const storedArchived = stored.archivedMessages ?? [];
-    const archivedMessages = compactArchivedImagePayloads(storedArchived).messages;
+    const archivedMessages = [...(stored.archivedMessages ?? [])];
     trimArchivedMessages(archivedMessages, this.archivedMessageLimit());
     let instructionPaths: string[] = [];
     const session: AgentSession = {
@@ -875,7 +873,7 @@ export class HarnessCore {
     const issues = configIssues(this.config, []);
     if (issues.length > 0) {
       throw new HarnessError(
-        `Pocket Harness is not configured. ${issues.join(" ")} Set POCKET_HARNESS_* in .env or ~/.pocket-harness/config.json, then run "pocket-harness doctor".`,
+        `Pocket Harness is not configured. ${issues.join(" ")} Run "pocket-harness config" or edit ~/.pocket-harness/config.json, then run "pocket-harness doctor".`,
       );
     }
     const originalUserText = prompt.text;
@@ -1009,24 +1007,24 @@ export class HarnessCore {
         promptParts.push({ type: "text", text: `Additional context from hooks:\n${promptHook.output}` });
       }
     }
-    const userEntry = transcriptEntry("user", userText, promptParts === undefined ? promptImages : undefined);
-    if (promptParts !== undefined) userEntry.parts = structuredClone(promptParts);
-    session.transcript.push(userEntry);
-    session.messages.push({
-      role: "user",
-      content:
-        promptParts !== undefined
-          ? structuredClone(promptParts)
-          : promptImages.length === 0
-          ? userText
-          : [
+    const effectiveParts: WireContentPart[] | undefined =
+      promptParts !== undefined
+        ? structuredClone(promptParts)
+        : promptImages.length > 0
+          ? [
               ...(userText.length > 0 ? [{ type: "text" as const, text: userText }] : []),
               ...promptImages.map((image) => ({
                 type: "image" as const,
                 data: image.data,
                 mimeType: image.mimeType,
               })),
-            ],
+            ]
+          : undefined;
+    const userEntry = transcriptEntry("user", userText, effectiveParts);
+    session.transcript.push(userEntry);
+    session.messages.push({
+      role: "user",
+      content: effectiveParts !== undefined ? structuredClone(effectiveParts) : userText,
     });
     if (checkpoint !== undefined && host.cursorCreated !== undefined) {
       const cursor: StoredCursor = {

@@ -1023,9 +1023,6 @@ export function renderHtml(token: string): string {
     const allBtn = document.getElementById("saveAllModelsBtn");
     if (onlyBtn) onlyBtn.disabled = locked;
     if (allBtn) allBtn.disabled = locked;
-    document.querySelectorAll('[data-clear-override="1"]').forEach((btn) => {
-      btn.disabled = locked;
-    });
   }
 
   async function refreshRunningAgents() {
@@ -1099,7 +1096,7 @@ export function renderHtml(token: string): string {
   function isOverriddenForCurrentScope(key) {
     if (!serverState || !serverState.sources || !serverState.sources[key]) return null;
     const src = serverState.sources[key];
-    if (src.source === "env" || src.source === "project-dotenv" || src.source === "personal-dotenv") {
+    if (src.source === "env") {
       return src;
     }
     if (activeScope === "personal" && src.source === "project-json") {
@@ -2353,7 +2350,7 @@ export function renderHtml(token: string): string {
   function getInheritedFallback(key) {
     if (!serverState) return undefined;
     const src = serverState.sources && serverState.sources[key];
-    if (src && (src.source === "env" || src.source === "project-dotenv" || src.source === "personal-dotenv")) {
+    if (src && src.source === "env") {
       return serverState.effective[key];
     }
     if (activeScope === "personal") {
@@ -2427,29 +2424,6 @@ export function renderHtml(token: string): string {
       ov.className = "badge override";
       ov.textContent = "Overridden by " + override.label;
       badges.appendChild(ov);
-      if (override.canClearDotEnv) {
-        const clearBtn = document.createElement("button");
-        clearBtn.type = "button";
-        clearBtn.className = "mini-link";
-        clearBtn.dataset.clearOverride = "1";
-        clearBtn.disabled = hasRunningAgents();
-        clearBtn.textContent = "Clear override";
-        clearBtn.addEventListener("click", async () => {
-          try {
-            clearBanner();
-            serverState = await api("/api/clear-dotenv-override", {
-              method: "POST",
-              body: JSON.stringify({ scope: override.dotEnvScope, key: field.key }),
-            });
-            updateScopeChrome();
-            renderSections();
-            showBanner("ok", "Removed the overriding entry from " + override.label + ".");
-          } catch (err) {
-            showBanner("err", err.message);
-          }
-        });
-        badges.appendChild(clearBtn);
-      }
     }
     if (draft[field.key] !== undefined) {
       const resetBtn = document.createElement("button");

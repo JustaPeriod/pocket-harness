@@ -209,18 +209,11 @@ test("config UI saves settings, preserves unknown keys, and validates hostile in
   }
 });
 
-test("config UI reports overrides and safely removes specific .env overrides", async () => {
+test("config UI reports environment overrides and ignores .env files", async () => {
   const dirs = makeTempDirs();
-  const dotEnvPath = path.join(dirs.projectDir, ".env");
   fs.writeFileSync(
-    dotEnvPath,
-    [
-      "# Project settings",
-      "POCKET_HARNESS_MODEL=env-model",
-      "POCKET_HARNESS_BASE_URL=https://override.example/v1",
-      "UNRELATED_KEY=stay-put",
-      "",
-    ].join("\n"),
+    path.join(dirs.projectDir, ".env"),
+    "POCKET_HARNESS_MODEL=ignored-dotenv-model\n",
     "utf8",
   );
 
@@ -234,22 +227,14 @@ test("config UI reports overrides and safely removes specific .env overrides", a
     const initial = await apiFetch(server, "/api/config");
     assert.equal(initial.status, 200);
     assert.equal(initial.body.sources.apiKey.source, "env");
-    assert.equal(initial.body.sources.apiKey.canClearDotEnv, false);
-    assert.equal(initial.body.sources.model.source, "project-dotenv");
-    assert.equal(initial.body.sources.model.canClearDotEnv, true);
+    assert.equal(initial.body.sources.model.source, "default");
+    assert.equal(initial.body.effective.model, undefined);
 
-    const cleared = await apiFetch(server, "/api/clear-dotenv-override", {
+    const legacyClear = await apiFetch(server, "/api/clear-dotenv-override", {
       method: "POST",
       body: JSON.stringify({ scope: "project", key: "model" }),
     });
-    assert.equal(cleared.status, 200);
-    assert.equal(cleared.body.sources.model.source, "default");
-
-    const updatedEnv = fs.readFileSync(dotEnvPath, "utf8");
-    assert.ok(!updatedEnv.includes("POCKET_HARNESS_MODEL"));
-    assert.ok(updatedEnv.includes("# Project settings"));
-    assert.ok(updatedEnv.includes("POCKET_HARNESS_BASE_URL=https://override.example/v1"));
-    assert.ok(updatedEnv.includes("UNRELATED_KEY=stay-put"));
+    assert.equal(legacyClear.status, 404);
   } finally {
     await server.close();
     dirs.cleanup();
@@ -287,10 +272,22 @@ test("config UI tests provider connection and handles shutdown cleanly", async (
   });
 
   try {
-    const okRes = await apiFetch(server, "/api/test-connection", {
+    const legacyShape = await apiFetch(server, "/api/test-connection", {
       method: "POST",
       body: JSON.stringify({
         config: {
+          baseUrl: `http://127.0.0.1:${providerPort}/v1`,
+          apiKey: "test-key",
+        },
+      }),
+    });
+    assert.equal(legacyShape.status, 400);
+
+    const okRes = await apiFetch(server, "/api/test-connection", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        draft: {
           baseUrl: `http://127.0.0.1:${providerPort}/v1`,
           apiKey: "test-key",
           apiStyle: "chat",
@@ -308,7 +305,8 @@ test("config UI tests provider connection and handles shutdown cleanly", async (
     const errRes = await apiFetch(server, "/api/test-connection", {
       method: "POST",
       body: JSON.stringify({
-        config: {
+        scope: "personal",
+        draft: {
           baseUrl: `http://127.0.0.1:${providerPort}/v1`,
           apiKey: "bad-key",
           apiStyle: "chat",
@@ -423,7 +421,6 @@ test("config UI preserves meaningful empty lists and objects on save", async () 
           extraBody: "{}",
           compactionModels: {},
           modelRoles: {},
-          modelEfforts: {},
         },
       }),
     });
@@ -435,7 +432,6 @@ test("config UI preserves meaningful empty lists and objects on save", async () 
     assert.deepEqual(onDisk.extraBody, {});
     assert.deepEqual(onDisk.compactionModels, {});
     assert.deepEqual(onDisk.modelRoles, {});
-    assert.deepEqual(onDisk.modelEfforts, {});
   } finally {
     await server.close();
     dirs.cleanup();
@@ -444,11 +440,6 @@ test("config UI preserves meaningful empty lists and objects on save", async () 
 
 test("config UI normalizes env values, ignores JSON-only env vars, and matches empty env precedence", async () => {
   const dirs = makeTempDirs();
-  fs.writeFileSync(
-    path.join(dirs.projectDir, ".env"),
-    "POCKET_HARNESS_MODEL=from-dotenv\nPOCKET_HARNESS_AUTO_COMPACT=false\nPOCKET_HARNESS_MODEL_ROLES={\"a\":[\"b\"]}\n",
-    "utf8",
-  );
   fs.writeFileSync(
     path.join(dirs.userDir, "config.json"),
     JSON.stringify({ model: "from-json", apiStyle: "responses" }),
@@ -460,25 +451,24 @@ test("config UI normalizes env values, ignores JSON-only env vars, and matches e
     userDir: dirs.userDir,
     env: {
       POCKET_HARNESS_MODEL: "",
+      POCKET_HARNESS_AUTO_COMPACT: "false",
       POCKET_HARNESS_MODEL_ROLES: '{"env":["nope"]}',
       POCKET_HARNESS_COMPACTION_MODELS: '{"a":["b"]}',
-      POCKET_HARNESS_MODEL_EFFORTS: '{"a":["low"]}',
     },
   });
 
   try {
     const state = await apiFetch(server, "/api/config");
     assert.equal(state.status, 200);
-    // Empty process env blocks .env and falls through to JSON
+    // Empty process env falls through to JSON
     assert.equal(state.body.effective.model, "from-json");
     assert.equal(state.body.sources.model.source, "personal-json");
-    // Boolean from .env is normalized to a real boolean
+    // Boolean from env is normalized to a real boolean
     assert.strictEqual(state.body.effective.autoCompact, false);
-    // JSON-only keys ignore env and .env
+    // JSON-only keys ignore env
     assert.equal(state.body.sources.modelRoles.source, "default");
     assert.equal(state.body.effective.modelRoles, undefined);
     assert.equal(state.body.sources.compactionModels.source, "default");
-    assert.equal(state.body.sources.modelEfforts.source, "default");
   } finally {
     await server.close();
     dirs.cleanup();
@@ -704,7 +694,8 @@ test("config UI enriches live provider models with models.dev details without ov
     const res = await apiFetch(server, "/api/test-connection", {
       method: "POST",
       body: JSON.stringify({
-        config: {
+        scope: "personal",
+        draft: {
           baseUrl: `http://127.0.0.1:${providerPort}/v1`,
           apiKey: "test-key",
         },
@@ -792,7 +783,7 @@ test("config UI tests selected model live and restricts advertised models when a
     // Missing model -> 400
     const missing = await apiFetch(server, "/api/test-model", {
       method: "POST",
-      body: JSON.stringify({ config: { baseUrl, apiKey: "k" } }),
+      body: JSON.stringify({ scope: "personal", draft: { baseUrl, apiKey: "k" } }),
     });
     assert.equal(missing.status, 400);
 
@@ -800,7 +791,8 @@ test("config UI tests selected model live and restricts advertised models when a
     const okRes = await apiFetch(server, "/api/test-model", {
       method: "POST",
       body: JSON.stringify({
-        config: {
+        scope: "personal",
+        draft: {
           baseUrl,
           apiKey: "k",
           model: "alpha-1",
@@ -827,7 +819,8 @@ test("config UI tests selected model live and restricts advertised models when a
     const getAllRes = await apiFetch(server, "/api/test-connection", {
       method: "POST",
       body: JSON.stringify({
-        config: { baseUrl, apiKey: "k", model: "alpha-1", availableModels: ["alpha-1"] },
+        scope: "personal",
+        draft: { baseUrl, apiKey: "k", model: "alpha-1", availableModels: ["alpha-1"] },
       }),
     });
     assert.equal(getAllRes.status, 200);
@@ -841,7 +834,8 @@ test("config UI tests selected model live and restricts advertised models when a
     const errRes = await apiFetch(server, "/api/test-model", {
       method: "POST",
       body: JSON.stringify({
-        config: { baseUrl, apiKey: "k", model: "missing-model", apiStyle: "chat" },
+        scope: "personal",
+        draft: { baseUrl, apiKey: "k", model: "missing-model", apiStyle: "chat" },
       }),
     });
     assert.equal(errRes.status, 502);
@@ -1047,11 +1041,10 @@ test("config UI tests selected model live and restricts advertised models when a
   }
 });
 
-test("config UI blocks saving and clearing overrides while agents are running, and cleans stale markers", async () => {
+test("config UI blocks saving while agents are running, and cleans stale markers", async () => {
   const dirs = makeTempDirs();
   const runningDir = path.join(dirs.userDir, "running");
   fs.mkdirSync(runningDir, { recursive: true });
-  fs.writeFileSync(path.join(dirs.projectDir, ".env"), "POCKET_HARNESS_MODEL=old-model\n", "utf8");
 
   // Write a stale marker for a dead PID and a stale marker with a reused live PID (closed port)
   const stalePath = path.join(runningDir, "pid-99999999-dead.json");
@@ -1145,14 +1138,6 @@ test("config UI blocks saving and clearing overrides while agents are running, a
       });
       assert.equal(blockedSave.status, 409);
       assert.equal(fs.existsSync(path.join(dirs.userDir, "config.json")), false);
-
-      // Clearing .env override is also blocked with 409
-      const blockedClear = await apiFetch(server, "/api/clear-dotenv-override", {
-        method: "POST",
-        body: JSON.stringify({ scope: "project", key: "model" }),
-      });
-      assert.equal(blockedClear.status, 409);
-      assert.ok(fs.readFileSync(path.join(dirs.projectDir, ".env"), "utf8").includes("POCKET_HARNESS_MODEL"));
     } finally {
       release();
     }

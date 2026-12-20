@@ -72,15 +72,11 @@ export function resolveCompactionEffort(input: {
 }
 
 export function supportedEffortsForModel(
-  modelId: string,
-  config: HarnessConfig,
+  _modelId: string,
+  _config: HarnessConfig,
   catalogModel: CatalogModel | undefined,
 ): readonly ReasoningEffort[] | undefined {
-  const configured =
-    config.modelEfforts === undefined
-      ? undefined
-      : findCaseInsensitive(config.modelEfforts, modelId)?.[1];
-  return configured ?? catalogModel?.supportedEfforts;
+  return catalogModel?.supportedEfforts;
 }
 
 function expandModelRefs(
