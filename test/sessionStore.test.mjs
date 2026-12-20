@@ -190,60 +190,30 @@ test("stale journal generations do not keep removed attachments against the quot
   }
 });
 
-test("saving older inline attachments migrates them without changing replay data", () => {
-  const dataDir = tempDir("store-inline-attachments");
+test("session store rejects snapshots without a valid generation or with raw inline attachments", () => {
+  const dataDir = tempDir("store-strict-format");
   try {
-    const id = "ph_inline1";
-    const data = Buffer.alloc(1024, 7).toString("base64");
-    const part = { type: "audio", mimeType: "audio/wav", data };
-    const state = makeSession(id, { messages: [{ role: "user", content: [part] }], transcript: [{ id: "m1", role: "user", text: "", parts: [part] }] });
     const sessionsDir = path.join(dataDir, "sessions");
     fs.mkdirSync(sessionsDir, { recursive: true });
-    const snapshotPath = path.join(sessionsDir, `${id}.json`);
-    fs.writeFileSync(snapshotPath, JSON.stringify(state));
     const store = new SessionStore(dataDir, { snapshotFsync: false });
-    const loaded = store.load(id);
-    store.save(loaded);
-    assert.equal(fs.readFileSync(snapshotPath, "utf8").includes(data), false);
-    assert.deepEqual(new SessionStore(dataDir, { snapshotFsync: false }).load(id).transcript, state.transcript);
+
+    const missingGen = makeSession("ph_nogen");
+    fs.writeFileSync(path.join(sessionsDir, "ph_nogen.json"), JSON.stringify(missingGen));
+    assert.throws(() => store.load("ph_nogen"), /missing or invalid snapshot generation/);
+
+    const inlineData = Buffer.alloc(128, 7).toString("base64");
+    const part = { type: "audio", mimeType: "audio/wav", data: inlineData };
+    const inlineSession = {
+      ...makeSession("ph_inline1", {
+        messages: [{ role: "user", content: [part] }],
+        transcript: [{ id: "m1", role: "user", text: "", parts: [part] }],
+      }),
+      __pocketHarnessGeneration: 1,
+    };
+    fs.writeFileSync(path.join(sessionsDir, "ph_inline1.json"), JSON.stringify(inlineSession));
+    assert.throws(() => store.load("ph_inline1"), /Invalid saved attachment reference/);
   } finally {
     removeDir(dataDir);
-  }
-});
-
-test("oversized legacy attachments migrate and remain usable while new intake is limited", () => {
-  for (const [sizeA, sizeB] of [[5, 3], [4, 4]]) {
-    const dataDir = tempDir("store-oversized-legacy");
-    try {
-      const id = "ph_legacy_large";
-      const options = { snapshotFsync: false, maxAttachmentBytes: 4, maxSessionAttachmentBytes: 6 };
-      const a = { type: "audio", mimeType: "audio/wav", data: Buffer.alloc(sizeA, 1).toString("base64") };
-      const b = { type: "file", mimeType: "application/pdf", filename: "b.pdf", uri: "file:///b.pdf", data: Buffer.alloc(sizeB, 2).toString("base64") };
-      const state = makeSession(id, { messages: [{ role: "user", content: [a, b] }], transcript: [{ id: "m1", role: "user", text: "", parts: [a, b] }] });
-      const sessionsDir = path.join(dataDir, "sessions");
-      fs.mkdirSync(sessionsDir, { recursive: true });
-      fs.writeFileSync(path.join(sessionsDir, `${id}.json`), JSON.stringify(state));
-      const store = new SessionStore(dataDir, options);
-      const loaded = store.load(id);
-      store.save(loaded);
-      store.saveCursor(id, "before", { messages: loaded.messages, transcript: loaded.transcript });
-      assert.deepEqual(new SessionStore(dataDir, options).load(id).messages, state.messages);
-      assert.deepEqual(store.loadCursor(id, "before").transcript, state.transcript);
-      store.assertAttachmentCapacity(id, { ...loaded, archivedMessages: [] }, []);
-      store.assertAttachmentCapacity(id, { ...loaded, archivedMessages: [] }, [b]);
-      const fresh = { ...b, data: Buffer.from([3]).toString("base64") };
-      assert.throws(() => store.assertAttachmentCapacity(id, { ...loaded, archivedMessages: [] }, [fresh]), SessionAttachmentLimitError);
-
-      const fork = { ...loaded, id: "ph_legacy_fork", parentSessionId: id };
-      store.save(fork);
-      assert.deepEqual(new SessionStore(dataDir, options).load(fork.id).messages, state.messages);
-      const reduced = { ...loaded, messages: [{ role: "user", content: [b] }], transcript: [{ id: "m2", role: "user", text: "", parts: [b] }] };
-      store.save(reduced);
-      store.deleteCursor(id, "before");
-      store.assertAttachmentCapacity(id, { ...reduced, archivedMessages: [] }, [fresh]);
-    } finally {
-      removeDir(dataDir);
-    }
   }
 });
 
@@ -507,24 +477,33 @@ test("session store uses write locks, clears stale locks, and detects conflictin
     const base = makeSession(id, { updatedAt: "2026-01-01T00:00:00.000Z" });
     store.save(base);
 
-    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, createdAt: Date.now() }), "utf8");
+    const lockDir = `${lockPath}.d`;
+    fs.mkdirSync(lockDir, { recursive: true });
+    const liveTicket = path.join(lockDir, "ticket-1-00000000-0000-0000-0000-000000000001");
+    fs.writeFileSync(
+      liveTicket,
+      JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: "00000000-0000-0000-0000-000000000001", ticket: 1 }),
+      "utf8",
+    );
     assert.throws(
       () => store.save({ ...base, updatedAt: "2026-01-01T00:00:01.000Z" }),
       /Timed out waiting for session lock/,
     );
-    assert.equal(fs.existsSync(lockPath), true);
-    fs.unlinkSync(lockPath);
+    assert.equal(fs.existsSync(liveTicket), true);
+    fs.unlinkSync(liveTicket);
+    fs.rmdirSync(lockDir);
 
+    fs.mkdirSync(lockDir, { recursive: true });
+    const deadTicket = path.join(lockDir, "ticket-1-00000000-0000-0000-0000-000000000002");
     fs.writeFileSync(
-      lockPath,
-      JSON.stringify({ pid: 999_999_999, createdAt: Date.now() - 5_000 }),
+      deadTicket,
+      JSON.stringify({ pid: 999_999_999, createdAt: Date.now() - 5_000, token: "00000000-0000-0000-0000-000000000002", ticket: 1 }),
       "utf8",
     );
     store.save({ ...base, updatedAt: "2026-01-01T00:00:02.000Z" });
-    assert.equal(fs.existsSync(lockPath), false);
+    assert.equal(fs.existsSync(deadTicket), false);
 
     // An old lock owned by a live process must NOT be evicted solely due to age.
-    const lockDir = `${lockPath}.d`;
     fs.mkdirSync(lockDir, { recursive: true });
     const oldLiveTicket = path.join(lockDir, "ticket-1-11111111-1111-1111-1111-111111111111");
     fs.writeFileSync(
@@ -547,23 +526,16 @@ test("session store uses write locks, clears stale locks, and detects conflictin
     fs.unlinkSync(oldLiveTicket);
     fs.rmdirSync(lockDir);
 
-    // Legacy running-agent bare-PID lock ("<pid>\n") must be treated as live even past staleMs.
-    fs.writeFileSync(lockPath, `${process.pid}\n`, "utf8");
-    fs.utimesSync(lockPath, past, past);
-    assert.throws(
-      () => store.save({ ...base, updatedAt: "2026-01-01T00:00:04.000Z" }),
-      /Timed out waiting for session lock/,
-    );
-    assert.equal(fs.existsSync(lockPath), true);
-    fs.unlinkSync(lockPath);
-
     // On platforms with exact OS process identity checks, verify a matching live
     // pidIdentity past the ceiling is kept, while a mismatched (reused PID) one is reclaimed.
     if (process.platform === "win32" || process.platform === "linux") {
       const farPast = new Date(Date.now() - 10 * 60_000);
       const probePath = path.join(sessionsDir, "probe-id.lock");
       const releaseProbe = acquireBakeryLockSync(probePath, { lockTimeoutMs: 2_000, lockStaleMs: 5_000 });
-      const currentIdentity = JSON.parse(fs.readFileSync(probePath, "utf8")).pidIdentity;
+      const probeDir = `${probePath}.d`;
+      const probeTicket = fs.readdirSync(probeDir).find((name) => name.startsWith("ticket-"));
+      assert.ok(probeTicket);
+      const currentIdentity = JSON.parse(fs.readFileSync(path.join(probeDir, probeTicket), "utf8")).pidIdentity;
       releaseProbe();
       assert.equal(typeof currentIdentity, "string");
 

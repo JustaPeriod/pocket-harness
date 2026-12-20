@@ -1181,8 +1181,8 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
         !Number.isSafeInteger(cursor.position) || (cursor.position as number) <= 0 ||
         !Number.isSafeInteger(cursor.lines) || (cursor.lines as number) < 0 || (cursor.lines as number) >= Number.MAX_SAFE_INTEGER ||
         typeof cursor.cr !== "boolean" || typeof cursor.open !== "boolean" ||
-        (cursor.target !== undefined && (!Number.isSafeInteger(cursor.target) || (cursor.target as number) < 1)) ||
-        (cursor.limit !== undefined && (!Number.isSafeInteger(cursor.limit) || (cursor.limit as number) < 1 || (cursor.limit as number) > MAX_READ_LINES))) {
+        !Number.isSafeInteger(cursor.target) || (cursor.target as number) < 1 ||
+        !Number.isSafeInteger(cursor.limit) || (cursor.limit as number) < 1 || (cursor.limit as number) > MAX_READ_LINES) {
       throw invalidCursor();
     }
     if (cursor.file !== fileKey) {
@@ -1195,11 +1195,10 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     completeLines = cursor.lines as number;
     previousCR = cursor.cr;
     continuedLine = cursor.open;
-    cursorTarget = cursor.target as number | undefined;
-    cursorLimit = cursor.limit as number | undefined;
+    cursorTarget = cursor.target as number;
+    cursorLimit = cursor.limit as number;
   }
-  // Old cursors have no saved range; they still accept the original arguments.
-  const target = requestedOffset ?? cursorTarget ?? (cursorArg === undefined ? 1 : completeLines + 1);
+  const target = requestedOffset ?? cursorTarget ?? 1;
   const limit = requestedLimit ?? cursorLimit ?? DEFAULT_READ_LINES;
   const windowEnd = Math.min(Number.MAX_SAFE_INTEGER, target + limit - 1);
   const offset = Math.max(target, completeLines + 1);

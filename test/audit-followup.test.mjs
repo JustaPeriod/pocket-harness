@@ -309,7 +309,7 @@ test("read_file continues correctly when a page ends near a line break", async (
   } finally { removeDir(root); }
 });
 
-test("read_file preserves malformed UTF-8 and accepts existing cursor format", async () => {
+test("read_file preserves malformed UTF-8 and rejects cursors without saved range", async () => {
   const root = tempDir();
   try {
     const part = Buffer.from([0xf0, 0x9f, 0x92, 0xa9, 0xe1, 0x80, 0x41, 0xc2, 0xc2, 0xa2, 0xed, 0xa0, 0x80, 0xe0, 0x80, 0x80, 0xf4, 0x90, 0x80, 0x80, 0xfe, 0xff]);
@@ -319,17 +319,20 @@ test("read_file preserves malformed UTF-8 and accepts existing cursor format", a
     let rendered = "";
     let pages = 0;
     do {
-      const result = await executeTool("read_file", cursor === undefined ? { path: "invalid.txt", offset: 1, limit: 1 } : { path: "invalid.txt", offset: 1, limit: 1, cursor }, context(root));
+      const result = await executeTool("read_file", cursor === undefined ? { path: "invalid.txt", offset: 1, limit: 1 } : { path: "invalid.txt", cursor }, context(root));
       assert.equal(result.isError, false, result.output);
       const line = result.output.split("\n").find((row) => /^\s*1 \| /u.test(row));
       assert.ok(line);
       rendered += line.replace(/^\s*1 \| /u, "").replace(/ … \(line continues; use the cursor to read more\)$/u, "");
       cursor = result.rawOutput.nextCursor;
       if (cursor !== undefined && pages === 0) {
-        const legacy = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
-        delete legacy.target;
-        delete legacy.limit;
-        cursor = Buffer.from(JSON.stringify(legacy)).toString("base64url");
+        const missingRange = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+        delete missingRange.target;
+        delete missingRange.limit;
+        const badCursor = Buffer.from(JSON.stringify(missingRange)).toString("base64url");
+        const rejected = await executeTool("read_file", { path: "invalid.txt", offset: 1, limit: 1, cursor: badCursor }, context(root));
+        assert.equal(rejected.isError, true);
+        assert.match(rejected.output, /Invalid read_file cursor/);
       }
       assert.ok(++pages < 20);
     } while (cursor !== undefined);
@@ -433,7 +436,7 @@ test("foreground shell preserves late failure text after output truncation", asy
     const result = await executeTool("shell", { command }, context(root));
     assert.equal(result.isError, true);
     assert.equal(result.rawOutput.exitCode, 7);
-    assert.match(result.rawOutput.stdout, /LATE-FAILURE$/);
+    assert.match(result.rawOutput.stdout, /LATE-FAILURE\r?\n?$/);
     assert.match(result.output, /LATE-FAILURE/);
     assert.match(result.output, /earlier stdout truncated/);
   } finally { removeDir(root); }
@@ -487,7 +490,7 @@ test("prompt images share attachment quota and checkpoints remain recoverable", 
   } finally { removeDir(root); }
 });
 
-test("cursor chunks share unchanged history, load legacy checkpoints, and preserve data on corruption", () => {
+test("cursor chunks share unchanged history, reject unchunked checkpoints, and preserve data on corruption", () => {
   const root = tempDir();
   try {
     const now = new Date().toISOString();
@@ -507,9 +510,10 @@ test("cursor chunks share unchanged history, load legacy checkpoints, and preser
     assert.deepEqual(store.loadCursor(session.id, "first"), checkpoint);
     assert.deepEqual(store.loadCursor(session.id, "second"), next);
     const cursorDir = path.join(root, "sessions", "cursors.cursors");
-    const legacy = { messages: [{ role: "user", content: "legacy" }], archivedMessages: [], transcript: [] };
-    fs.writeFileSync(path.join(cursorDir, "legacy.json"), JSON.stringify(legacy));
-    assert.deepEqual(store.loadCursor(session.id, "legacy"), legacy);
+    const unchunked = { messages: [{ role: "user", content: "legacy" }], archivedMessages: [], transcript: [] };
+    fs.writeFileSync(path.join(cursorDir, "unchunked.json"), JSON.stringify(unchunked));
+    assert.throws(() => store.loadCursor(session.id, "unchunked"), /Invalid cursor checkpoint manifest/);
+    fs.unlinkSync(path.join(cursorDir, "unchunked.json"));
     session.messages = [];
     store.save(session);
     const manifest = JSON.parse(fs.readFileSync(path.join(cursorDir, "first.json"), "utf8"));

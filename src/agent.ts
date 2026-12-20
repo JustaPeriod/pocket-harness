@@ -538,23 +538,6 @@ function messageFingerprint(message: WireMessage): string {
   return NodeCrypto.createHash("sha256").update(JSON.stringify(message)).digest("hex");
 }
 
-function restoreToolImageOrigins(messages: WireMessage[]): WireMessage[] {
-  return messages.map((message, index) => {
-    if (
-      message === null || typeof message !== "object" ||
-      message.role !== "user" || message.origin !== undefined ||
-      messages[index - 1]?.role !== "tool" || !Array.isArray(message.content)
-    ) return message;
-    const [first, ...rest] = message.content;
-    if (
-      first?.type !== "text" ||
-      !/^Images returned by tool .+ \(\d+ image\(s\)\):$/u.test(first.text) ||
-      !rest.some((part) => part !== null && typeof part === "object" && part.type === "image")
-    ) return message;
-    return { ...message, origin: "tool" };
-  });
-}
-
 export class HarnessCore {
   constructor(
     readonly config: HarnessConfig,
@@ -684,7 +667,7 @@ export class HarnessCore {
       ...(this.config.contextWindow === undefined
         ? {}
         : { contextWindow: this.config.contextWindow }),
-      messages: restoreToolImageOrigins(stored.messages),
+      messages: stored.messages,
       archivedMessages: [...archivedMessages],
       transcript: stored.transcript,
       mcpTools: [],

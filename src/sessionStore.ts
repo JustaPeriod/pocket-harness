@@ -183,7 +183,7 @@ interface JournalArrayPatch {
 
 interface JournalRecord {
   v: 1;
-  g?: number;
+  g: number;
   meta?: Record<string, unknown>;
   removed?: string[];
   arrays?: Partial<Record<ArrayField, JournalArrayPatch>>;
@@ -195,12 +195,20 @@ interface CursorManifest {
   arrays: Partial<Record<ArrayField, string[]>>;
 }
 
-function parseCursorManifest(value: unknown): CursorManifest | undefined {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+function parseCursorManifest(value: unknown): CursorManifest {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Invalid cursor checkpoint manifest.");
+  }
   const record = value as Record<string, unknown>;
-  if (record.__pocketHarnessCursor !== 1) return undefined;
-  if (record.data === null || typeof record.data !== "object" || Array.isArray(record.data) ||
-      record.arrays === null || typeof record.arrays !== "object" || Array.isArray(record.arrays)) {
+  if (
+    record.__pocketHarnessCursor !== 1 ||
+    record.data === null ||
+    typeof record.data !== "object" ||
+    Array.isArray(record.data) ||
+    record.arrays === null ||
+    typeof record.arrays !== "object" ||
+    Array.isArray(record.arrays)
+  ) {
     throw new Error("Invalid cursor checkpoint manifest.");
   }
   const arrays = record.arrays as Record<string, unknown>;
@@ -217,8 +225,7 @@ function isValidJournalRecord(value: unknown): value is JournalRecord {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
   if (record.v !== 1) return false;
-  if (record.g !== undefined &&
-      (typeof record.g !== "number" || !Number.isInteger(record.g) || record.g < 0)) return false;
+  if (typeof record.g !== "number" || !Number.isInteger(record.g) || record.g < 1) return false;
   if (record.meta !== undefined &&
       (record.meta === null || typeof record.meta !== "object" || Array.isArray(record.meta))) return false;
   if (record.meta !== undefined && ARRAY_FIELDS.some((field) => Object.hasOwn(record.meta as object, field))) return false;
@@ -250,7 +257,6 @@ interface SessionCacheEntry {
   signature: string;
   journalRecords: number;
   generation: number;
-  inlineAttachments: boolean;
 }
 
 function isValidWireImage(value: unknown): value is WireImage {
@@ -726,7 +732,7 @@ function buildJournalRecord(
   previousFingerprints: ArrayFingerprints,
   nextState: StoredSession,
   nextFingerprints: ArrayFingerprints,
-): Omit<JournalRecord, "v"> | undefined {
+): Omit<JournalRecord, "v" | "g"> | undefined {
   const nextMeta = metaFromSession(nextState);
   const meta: Record<string, unknown> = {};
   const removed: string[] = [];
@@ -763,7 +769,7 @@ function buildJournalRecord(
     );
     if (patch !== undefined) arrays[field] = patch;
   }
-  const result: Omit<JournalRecord, "v"> = {};
+  const result: Omit<JournalRecord, "v" | "g"> = {};
   if (Object.keys(meta).length > 0) result.meta = meta;
   if (removed.length > 0) result.removed = removed;
   if (Object.keys(arrays).length > 0) result.arrays = arrays;
@@ -1064,8 +1070,6 @@ export class SessionStore {
       // Reclaim those files before applying the quota to a new prompt.
       this.pruneAttachments(id);
       const retained = this.attachmentInventory(id);
-      // Older sessions may contain inline media above today's limits. Count it
-      // as existing data without applying the limits until new data is added.
       mapSessionAttachments(value, (data) => {
         const ref = ATTACHMENT_REF_PATTERN.exec(data);
         if (ref !== null) {
@@ -1105,7 +1109,7 @@ export class SessionStore {
     const cache = new Map<string, string>();
     return mapSessionAttachments(value, (data) => {
       const match = ATTACHMENT_REF_PATTERN.exec(data);
-      if (match === null) return data;
+      if (match === null) throw new Error("Invalid saved attachment reference.");
       const hash = match[1]!;
       const cached = cache.get(hash);
       if (cached !== undefined) return cached;
@@ -1146,7 +1150,9 @@ export class SessionStore {
         const parsed: unknown = JSON.parse(snapshot);
         if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && (parsed as { id?: unknown }).id === id) {
           const raw = (parsed as Record<string, unknown>)[SNAPSHOT_GENERATION_KEY];
-          snapshotGeneration = typeof raw === "number" && Number.isInteger(raw) && raw >= 0 ? raw : 0;
+          if (typeof raw === "number" && Number.isInteger(raw) && raw >= 1) {
+            snapshotGeneration = raw;
+          }
         }
       } catch {
         // If the snapshot cannot be interpreted, retain all journal references.
@@ -1161,8 +1167,9 @@ export class SessionStore {
             const parsed: unknown = JSON.parse(line);
             if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && (parsed as { v?: unknown }).v === 1) {
               const raw = (parsed as { g?: unknown }).g;
-              const generation = typeof raw === "number" && Number.isInteger(raw) && raw >= 0 ? raw : 0;
-              stale = generation < snapshotGeneration;
+              if (typeof raw === "number" && Number.isInteger(raw) && raw >= 1) {
+                stale = raw < snapshotGeneration;
+              }
             }
           } catch {
             // A malformed record is conservatively kept for this cleanup.
@@ -1244,35 +1251,35 @@ export class SessionStore {
       let committed = false;
       try {
         const stored = this.prepareAttachments(id, checkpoint, true);
-        let persisted: unknown = stored;
-        if (stored !== null && typeof stored === "object" && !Array.isArray(stored)) {
-          const data = { ...(stored as Record<string, unknown>) };
-          const arrays: CursorManifest["arrays"] = {};
-          for (const field of ARRAY_FIELDS) {
-            const items = data[field];
-            if (!Array.isArray(items)) continue;
-            const hashes: string[] = [];
-            for (let offset = 0; offset < items.length; offset += 128) {
-              const text = JSON.stringify(items.slice(offset, offset + 128));
-              const hash = NodeCrypto.createHash("sha256").update(text).digest("hex");
-              const chunk = this.cursorChunkPath(id, hash);
-              if (!fs.existsSync(chunk)) {
-                fs.mkdirSync(path.dirname(chunk), { recursive: true });
-                const chunkTemp = `${chunk}.${NodeCrypto.randomUUID()}.tmp`;
-                try {
-                  fs.writeFileSync(chunkTemp, text, { encoding: "utf8", mode: 0o600 });
-                  fs.renameSync(chunkTemp, chunk);
-                } finally {
-                  try { fs.unlinkSync(chunkTemp); } catch { /* Renamed or never created. */ }
-                }
-              }
-              hashes.push(hash);
-            }
-            arrays[field] = hashes;
-            delete data[field];
-          }
-          persisted = { __pocketHarnessCursor: 1, data, arrays } satisfies CursorManifest;
+        if (stored === null || typeof stored !== "object" || Array.isArray(stored)) {
+          throw new Error("Cursor checkpoint must be an object.");
         }
+        const data = { ...(stored as Record<string, unknown>) };
+        const arrays: CursorManifest["arrays"] = {};
+        for (const field of ARRAY_FIELDS) {
+          const items = data[field];
+          if (!Array.isArray(items)) continue;
+          const hashes: string[] = [];
+          for (let offset = 0; offset < items.length; offset += 128) {
+            const text = JSON.stringify(items.slice(offset, offset + 128));
+            const hash = NodeCrypto.createHash("sha256").update(text).digest("hex");
+            const chunk = this.cursorChunkPath(id, hash);
+            if (!fs.existsSync(chunk)) {
+              fs.mkdirSync(path.dirname(chunk), { recursive: true });
+              const chunkTemp = `${chunk}.${NodeCrypto.randomUUID()}.tmp`;
+              try {
+                fs.writeFileSync(chunkTemp, text, { encoding: "utf8", mode: 0o600 });
+                fs.renameSync(chunkTemp, chunk);
+              } finally {
+                try { fs.unlinkSync(chunkTemp); } catch { /* Renamed or never created. */ }
+              }
+            }
+            hashes.push(hash);
+          }
+          arrays[field] = hashes;
+          delete data[field];
+        }
+        const persisted: CursorManifest = { __pocketHarnessCursor: 1, data, arrays };
         fs.writeFileSync(temp, JSON.stringify(persisted), { encoding: "utf8", mode: 0o600 });
         fs.renameSync(temp, target);
         committed = true;
@@ -1290,7 +1297,6 @@ export class SessionStore {
     return this.withLock(id, () => {
       const raw: unknown = JSON.parse(fs.readFileSync(target, "utf8"));
       const manifest = parseCursorManifest(raw);
-      if (manifest === undefined) return this.hydrateAttachments(id, raw);
       const checkpoint = { ...manifest.data };
       for (const field of ARRAY_FIELDS) {
         const hashes = manifest.arrays[field];
@@ -1401,7 +1407,6 @@ export class SessionStore {
     fingerprints: ArrayFingerprints,
     journalRecords: number,
     generation: number,
-    inlineAttachments = false,
   ): void {
     this.cache.set(id, {
       meta: structuredClone(metaFromSession(state)),
@@ -1409,7 +1414,6 @@ export class SessionStore {
       signature,
       journalRecords,
       generation,
-      inlineAttachments,
     });
   }
 
@@ -1441,7 +1445,6 @@ export class SessionStore {
     signature: string;
     journalRecords: number;
     generation: number;
-    inlineAttachments: boolean;
   } {
     const snapshotPath = this.snapshotPath(id);
     let text: string;
@@ -1465,10 +1468,10 @@ export class SessionStore {
       parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
         ? (parsed as Record<string, unknown>)[SNAPSHOT_GENERATION_KEY]
         : undefined;
-    const generation =
-      typeof rawGeneration === "number" && Number.isInteger(rawGeneration) && rawGeneration >= 0
-        ? rawGeneration
-        : 0;
+    if (typeof rawGeneration !== "number" || !Number.isInteger(rawGeneration) || rawGeneration < 1) {
+      throw new Error(`Session ${id} is corrupt: missing or invalid snapshot generation.`);
+    }
+    const generation = rawGeneration;
     let base = parseStoredSession(parsed);
     if (base.id !== id) {
       throw new Error(`Session file ${snapshotPath} contains a different session id.`);
@@ -1499,19 +1502,13 @@ export class SessionStore {
           throw new Error(`Session ${id} journal is corrupt: an invalid complete record was found. The journal was preserved.`);
         }
         const journalRecord = record;
-        const recordGeneration =
-          typeof journalRecord.g === "number" &&
-          Number.isInteger(journalRecord.g) &&
-          journalRecord.g >= 0
-            ? journalRecord.g
-            : 0;
-        if (recordGeneration < generation) {
+        if (journalRecord.g < generation) {
           // A crash during compaction can leave stale pre-snapshot records behind.
           rewriteJournal = true;
           truncateTailOnly = false;
           continue;
         }
-        if (recordGeneration > generation) {
+        if (journalRecord.g > generation) {
           throw new Error(`Session ${id} journal is corrupt: a record has a newer generation than the snapshot. The journal was preserved.`);
         }
         applyJournalRecord(base, journalRecord);
@@ -1529,11 +1526,6 @@ export class SessionStore {
         }
       }
     }
-    let inlineAttachments = false;
-    mapSessionAttachments(base, (data) => {
-      if (!ATTACHMENT_REF_PATTERN.test(data)) inlineAttachments = true;
-      return data;
-    });
     const state = hydrate ? this.hydrateAttachments(id, base) : base;
     return {
       state,
@@ -1541,7 +1533,6 @@ export class SessionStore {
       signature: this.fileSignature(id),
       journalRecords,
       generation,
-      inlineAttachments,
     };
   }
 
@@ -1559,7 +1550,6 @@ export class SessionStore {
         result.fingerprints,
         result.journalRecords,
         result.generation,
-        result.inlineAttachments,
       );
       return result.state;
     });
@@ -1675,7 +1665,6 @@ export class SessionStore {
             signature: loaded.signature,
             journalRecords: loaded.journalRecords,
             generation: loaded.generation,
-            inlineAttachments: loaded.inlineAttachments,
           };
           this.cache.set(id, entry);
         }
@@ -1686,16 +1675,6 @@ export class SessionStore {
           );
         }
         const nextFingerprints = computeFingerprints(session, this.largeStrings);
-        if (entry.inlineAttachments) {
-          const nextGeneration = entry.generation + 1;
-          attachmentsStaged = true;
-          const stored = this.prepareAttachments(id, session, true);
-          writeSnapshotAtomic(snapshotPath, stored, this.snapshotFsync, nextGeneration);
-          try { fs.unlinkSync(journalPath); }
-          catch { /* The new generation makes any old journal records stale. */ }
-          this.rememberCommittedSave(id, session, nextFingerprints, 0, nextGeneration);
-          return;
-        }
         const diff = buildJournalRecord(
           entry.meta,
           entry.fingerprints,

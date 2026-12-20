@@ -93,10 +93,6 @@ function parseLockMetadata(rawText: string): LockMetadata | undefined {
   if (trimmed.length === 0) return undefined;
   try {
     const raw: unknown = JSON.parse(trimmed);
-    if (typeof raw === "number" && Number.isInteger(raw) && raw > 0) {
-      // Legacy running-agent lock files contain only "<pid>\n", which JSON.parse reads as a number.
-      return { pid: raw };
-    }
     if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
       const record = raw as Record<string, unknown>;
       return {
@@ -120,16 +116,6 @@ function parseLockMetadata(rawText: string): LockMetadata | undefined {
     }
     return {};
   } catch {
-    // Support legacy newline-delimited lock files written as "<pid>\n[token]\n".
-    const lines = trimmed.split(/\r?\n/u);
-    const parsedPid = Number.parseInt(lines[0] ?? "", 10);
-    if (Number.isInteger(parsedPid) && parsedPid > 0) {
-      const token = lines[1]?.trim();
-      return {
-        pid: parsedPid,
-        ...(token && token.length > 0 ? { token } : {}),
-      };
-    }
     return undefined;
   }
 }
@@ -178,18 +164,16 @@ function isLockSnapshotStale(snapshot: LockSnapshot, staleMs: number): boolean {
   return false;
 }
 
-function startLockHeartbeat(paths: readonly string[], token: string, staleMs: number): () => void {
+function startLockHeartbeat(filePath: string, token: string, staleMs: number): () => void {
   const intervalMs = Math.max(1_000, Math.min(30_000, Math.floor(staleMs / 3)));
   const timer = setInterval(() => {
     const now = new Date();
-    for (const filePath of paths) {
-      const snap = readLockSnapshot(filePath);
-      if (snap?.meta?.token !== token) continue;
-      try {
-        fs.utimesSync(filePath, now, now);
-      } catch {
-        // The file may have just been released.
-      }
+    const snap = readLockSnapshot(filePath);
+    if (snap?.meta?.token !== token) return;
+    try {
+      fs.utimesSync(filePath, now, now);
+    } catch {
+      // The file may have just been released.
     }
   }, intervalMs);
   timer.unref?.();
@@ -213,81 +197,12 @@ function cleanupEmptyDir(lockDir: string): void {
   }
 }
 
-// Legacy single-file locks may exist (written by older processes or tests).
-// Only the winning Bakery ticket holder calls this among new processes, and
-// staleness is independently revalidated on the claimed file using a single fd.
-function checkLegacyLock(lockPath: string, staleMs: number): "absent" | "live" | "removed" | "failed" {
-  const snapshot = readLockSnapshot(lockPath);
-  if (snapshot === undefined) {
-    return fs.existsSync(lockPath) ? "failed" : "absent";
-  }
-  if (!isLockSnapshotStale(snapshot, staleMs)) return "live";
-
-  const claimPath = `${lockPath}.stale.${process.pid}.${NodeCrypto.randomUUID()}`;
-  try {
-    fs.renameSync(lockPath, claimPath);
-  } catch {
-    return fs.existsSync(lockPath) ? "failed" : "absent";
-  }
-
-  const claimed = readLockSnapshot(claimPath);
-  if (claimed === undefined || isLockSnapshotStale(claimed, staleMs)) {
-    safeUnlink(claimPath);
-    return "removed";
-  }
-
-  // A fresh legacy lock replaced the stale one before renameSync; restore without
-  // overwriting any newer lock at lockPath.
-  try {
-    fs.linkSync(claimPath, lockPath);
-  } catch {
-    // Another process already holds lockPath.
-  }
-  safeUnlink(claimPath);
-  return "live";
-}
-
 function writeUniqueLockFile(filePath: string, payload: LockMetadata): void {
   const fd = fs.openSync(filePath, "wx", 0o600);
   try {
     fs.writeFileSync(fd, JSON.stringify(payload), "utf8");
   } finally {
     fs.closeSync(fd);
-  }
-}
-
-function tryAcquireLegacyLock(lockPath: string, token: string, staleMs: number): "acquired" | "wait" {
-  const pidIdentity = currentProcessIdentity();
-  const payload: LockMetadata = {
-    pid: process.pid,
-    ...(pidIdentity === undefined ? {} : { pidIdentity }),
-    createdAt: Date.now(),
-    token,
-    heartbeat: true,
-  };
-  try {
-    writeUniqueLockFile(lockPath, payload);
-    return "acquired";
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    const status = checkLegacyLock(lockPath, staleMs);
-    if (status === "removed" || status === "absent") {
-      try {
-        writeUniqueLockFile(lockPath, { ...payload, createdAt: Date.now() });
-        return "acquired";
-      } catch (retryError) {
-        if ((retryError as NodeJS.ErrnoException).code !== "EEXIST") throw retryError;
-        return "wait";
-      }
-    }
-    return "wait";
-  }
-}
-
-function releaseLegacyLock(lockPath: string, token: string): void {
-  const snapshot = readLockSnapshot(lockPath);
-  if (snapshot?.meta?.token === token) {
-    safeUnlink(lockPath);
   }
 }
 
@@ -404,7 +319,6 @@ export function acquireBakeryLockSync(
     options.timeoutMessage ?? `Timed out waiting for lock ${lockPath}.`;
 
   let ticketInfo: { choosingPath: string; ticketPath: string; ticket: number } | undefined;
-  let holdsLegacy = false;
   try {
     while (ticketInfo === undefined) {
       try {
@@ -432,31 +346,18 @@ export function acquireBakeryLockSync(
       sleepSync(pollMs);
     }
 
-    // Also hold the plain lockPath so older processes that only check lockPath
-    // mutually exclude against this Bakery ticket holder.
-    while (true) {
-      if (tryAcquireLegacyLock(lockPath, token, options.lockStaleMs) === "acquired") {
-        holdsLegacy = true;
-        break;
-      }
-      if (Date.now() >= deadline) throw new Error(timeoutMessage);
-      sleepSync(pollMs);
-    }
-
     const stopHeartbeat = startLockHeartbeat(
-      [ticketInfo.ticketPath, lockPath],
+      ticketInfo.ticketPath,
       token,
       options.lockStaleMs,
     );
     return () => {
       stopHeartbeat();
-      if (holdsLegacy) releaseLegacyLock(lockPath, token);
       safeUnlink(ticketInfo!.choosingPath);
       safeUnlink(ticketInfo!.ticketPath);
       cleanupEmptyDir(lockDir);
     };
   } catch (error) {
-    if (holdsLegacy) releaseLegacyLock(lockPath, token);
     if (ticketInfo !== undefined) {
       safeUnlink(ticketInfo.choosingPath);
       safeUnlink(ticketInfo.ticketPath);
@@ -478,7 +379,6 @@ export async function acquireBakeryLock(
     options.timeoutMessage ?? `Timed out waiting for lock ${lockPath}.`;
 
   let ticketInfo: { choosingPath: string; ticketPath: string; ticket: number } | undefined;
-  let holdsLegacy = false;
   try {
     while (ticketInfo === undefined) {
       try {
@@ -506,29 +406,18 @@ export async function acquireBakeryLock(
       await new Promise((resolve) => setTimeout(resolve, pollMs));
     }
 
-    while (true) {
-      if (tryAcquireLegacyLock(lockPath, token, options.lockStaleMs) === "acquired") {
-        holdsLegacy = true;
-        break;
-      }
-      if (Date.now() >= deadline) throw new Error(timeoutMessage);
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
-    }
-
     const stopHeartbeat = startLockHeartbeat(
-      [ticketInfo.ticketPath, lockPath],
+      ticketInfo.ticketPath,
       token,
       options.lockStaleMs,
     );
     return () => {
       stopHeartbeat();
-      if (holdsLegacy) releaseLegacyLock(lockPath, token);
       safeUnlink(ticketInfo!.choosingPath);
       safeUnlink(ticketInfo!.ticketPath);
       cleanupEmptyDir(lockDir);
     };
   } catch (error) {
-    if (holdsLegacy) releaseLegacyLock(lockPath, token);
     if (ticketInfo !== undefined) {
       safeUnlink(ticketInfo.choosingPath);
       safeUnlink(ticketInfo.ticketPath);

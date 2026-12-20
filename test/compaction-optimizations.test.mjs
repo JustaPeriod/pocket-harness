@@ -664,11 +664,6 @@ test("automatic compaction keeps the active request when a tool returns an image
     assert.ok(!session.archivedMessages.some((message) => message.content === "Keep this exact current request"));
     const saved = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
     assert.ok(saved.messages.some((message) => message.origin === "tool"));
-    const legacy = saved.messages.find((message) => message.origin === "tool");
-    delete legacy.origin;
-    const legacyStore = new SessionStore(dataDir, { snapshotFsync: false });
-    legacyStore.load(session.id);
-    legacyStore.save(saved);
     const restored = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false })).loadSession(session.id);
     assert.ok(restored.messages.some((message) => message.origin === "tool"));
   } finally {

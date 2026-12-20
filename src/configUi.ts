@@ -1817,7 +1817,7 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
         const catalog = new ModelCatalog(
           unrestrictedConfig,
           (msg) => {
-            lastError = msg;
+            if (!msg.startsWith("Performance:")) lastError = msg;
           },
           2000,
         );
