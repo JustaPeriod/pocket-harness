@@ -279,7 +279,34 @@ function toPromptResponseUsage(usage: TokenUsage | undefined): acp.Usage | undef
   };
 }
 
-function mergeAdjacentDeltaEvents(previous: AgentEvent, next: AgentEvent): AgentEvent | undefined {
+const MAX_REPLAY_DELTA_CHARS = 256 * 1024;
+
+function deltaEventTextLength(event: AgentEvent): number | undefined {
+  if (
+    event.type === "message_delta" ||
+    event.type === "thought_delta" ||
+    event.type === "compaction_summary_delta"
+  ) {
+    return event.text.length;
+  }
+  if (event.type === "subagent_event") {
+    return deltaEventTextLength(event.event);
+  }
+  return undefined;
+}
+
+function mergeAdjacentDeltaEvents(
+  previous: AgentEvent,
+  next: AgentEvent,
+  maxChars?: number,
+): AgentEvent | undefined {
+  if (maxChars !== undefined) {
+    const prevLen = deltaEventTextLength(previous);
+    const nextLen = deltaEventTextLength(next);
+    if (prevLen === undefined || nextLen === undefined || prevLen + nextLen > maxChars) {
+      return undefined;
+    }
+  }
   if (
     (previous.type === "message_delta" && next.type === "message_delta") ||
     (previous.type === "thought_delta" && next.type === "thought_delta")
@@ -299,7 +326,7 @@ function mergeAdjacentDeltaEvents(previous: AgentEvent, next: AgentEvent): Agent
     next.type === "subagent_event" &&
     previous.sessionId === next.sessionId
   ) {
-    const mergedInner = mergeAdjacentDeltaEvents(previous.event, next.event);
+    const mergedInner = mergeAdjacentDeltaEvents(previous.event, next.event, maxChars);
     if (mergedInner !== undefined) {
       return { ...previous, event: mergedInner };
     }
@@ -335,6 +362,7 @@ export function makeAcpHost(
   let notifyTime = 0;
   let notifyMax = 0;
   let notifyFailures = 0;
+  const subagentHosts = new Map<string, AgentHost>();
   const notifyUpdate = async (update: acp.SessionUpdate): Promise<void> => {
     const started = performance.now();
     try {
@@ -404,7 +432,18 @@ export function makeAcpHost(
             options.onTurnUsage?.(event.event.usage);
           }
           if (options.supportsSubagents) {
-            await makeAcpHost(client, event.sessionId, config, { ...options, supportsSubagents: false, supportsCursors: false, cursorDelivery: undefined, onTurnUsage: undefined }).emit(event.event);
+            let subagentHost = subagentHosts.get(event.sessionId);
+            if (subagentHost === undefined) {
+              subagentHost = makeAcpHost(client, event.sessionId, config, {
+                ...options,
+                supportsSubagents: false,
+                supportsCursors: false,
+                cursorDelivery: undefined,
+                onTurnUsage: undefined,
+              });
+              subagentHosts.set(event.sessionId, subagentHost);
+            }
+            await subagentHost.emit(event.event);
           }
           return;
         case "message_delta":
@@ -1519,18 +1558,56 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         cursorDelivery,
         replay: true,
       });
-      const streamedMessageIds = new Set(session.transcript.flatMap((entry) =>
-        entry.event?.type === "message_delta" ? [entry.event.messageId] : [],
-      ));
+      const streamedMessageIds = new Set<string>();
+      for (const entry of session.transcript) {
+        if (entry.event?.type === "message_delta") streamedMessageIds.add(entry.event.messageId);
+      }
+      const userCursorsByMessageId = new Map<string, StoredCursor[]>();
+      const endCursorsByAnchorId = new Map<string, StoredCursor[]>();
+      if (clientSupportsCursors && session.cursors !== undefined) {
+        for (const cursor of session.cursors) {
+          if (cursor.endAnchorMessageId === undefined) {
+            const list = userCursorsByMessageId.get(cursor.messageId);
+            if (list === undefined) userCursorsByMessageId.set(cursor.messageId, [cursor]);
+            else list.push(cursor);
+          } else {
+            const list = endCursorsByAnchorId.get(cursor.endAnchorMessageId);
+            if (list === undefined) endCursorsByAnchorId.set(cursor.endAnchorMessageId, [cursor]);
+            else list.push(cursor);
+          }
+        }
+      }
+      let pendingReplayEvent: AgentEvent | undefined;
+      const flushPendingReplayEvent = async (): Promise<void> => {
+        if (pendingReplayEvent === undefined) return;
+        const event = pendingReplayEvent;
+        pendingReplayEvent = undefined;
+        await replayHost.emit(event);
+      };
       for (const entry of session.transcript) {
         if (entry.role === "event") {
-          if (entry.event !== undefined && entry.event.type !== "plan_update") await replayHost.emit(entry.event);
+          if (entry.event !== undefined && entry.event.type !== "plan_update") {
+            if (pendingReplayEvent !== undefined) {
+              const merged = mergeAdjacentDeltaEvents(
+                pendingReplayEvent,
+                entry.event,
+                MAX_REPLAY_DELTA_CHARS,
+              );
+              if (merged !== undefined) {
+                pendingReplayEvent = merged;
+                continue;
+              }
+              await flushPendingReplayEvent();
+            }
+            pendingReplayEvent = entry.event;
+          }
           continue;
         }
+        await flushPendingReplayEvent();
         if (entry.role === "assistant" && streamedMessageIds.has(entry.id)) {
           if (clientSupportsCursors) {
-            for (const cursor of session.cursors ?? []) {
-              if (cursor.endAnchorMessageId === entry.id) await publishCursor(context.client, session.id, cursor, false, true, cursorDelivery);
+            for (const cursor of endCursorsByAnchorId.get(entry.id) ?? []) {
+              await publishCursor(context.client, session.id, cursor, false, true, cursorDelivery);
             }
           }
           continue;
@@ -1560,16 +1637,17 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         }
         if (entry.role === "assistant") cursorDelivery.visibleAgentMessages.add(entry.id);
         if (entry.role === "user" && clientSupportsCursors) {
-          for (const cursor of session.cursors ?? []) {
-            if (cursor.messageId === entry.id && cursor.endAnchorMessageId === undefined) await publishCursor(context.client, session.id, cursor, clientSupportsPrivateRewind, true, cursorDelivery);
+          for (const cursor of userCursorsByMessageId.get(entry.id) ?? []) {
+            await publishCursor(context.client, session.id, cursor, clientSupportsPrivateRewind, true, cursorDelivery);
           }
         }
         if (entry.role === "assistant" && clientSupportsCursors) {
-          for (const cursor of session.cursors ?? []) {
-            if (cursor.endAnchorMessageId === entry.id) await publishCursor(context.client, session.id, cursor, false, true, cursorDelivery);
+          for (const cursor of endCursorsByAnchorId.get(entry.id) ?? []) {
+            await publishCursor(context.client, session.id, cursor, false, true, cursorDelivery);
           }
         }
       }
+      await flushPendingReplayEvent();
       if (session.todos !== undefined) await replayHost.emit({ type: "plan_update", todos: session.todos });
       replayHost.reportCommunicationTiming();
       await publishAvailableCommands(context.client, session, availableCommands);
@@ -1831,12 +1909,22 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         }
         offset = Number(cursor);
       }
+      const targetCwdKey = typeof cwd === "string" ? sessionCwdKey(cwd) : undefined;
+      const cwdKeyCache = targetCwdKey === undefined ? undefined : new Map<string, string>();
+      const cachedCwdKey = (value: string): string => {
+        let key = cwdKeyCache!.get(value);
+        if (key === undefined) {
+          key = sessionCwdKey(value);
+          cwdKeyCache!.set(value, key);
+        }
+        return key;
+      };
       const all = store.list().filter((session) => {
         if (session.subagentParentSessionId !== undefined) return false;
         if (archived === "exclude" && session.archived === true) return false;
         if (archived === "only" && session.archived !== true) return false;
-        if (typeof cwd !== "string") return true;
-        return sessionCwdKey(session.cwd) === sessionCwdKey(cwd);
+        if (targetCwdKey === undefined) return true;
+        return cachedCwdKey(session.cwd) === targetCwdKey;
       });
       const page = all.slice(offset, offset + SESSION_LIST_PAGE_SIZE);
       const nextOffset = offset + page.length;

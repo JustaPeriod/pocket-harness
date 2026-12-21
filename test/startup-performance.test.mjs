@@ -266,3 +266,155 @@ test("ACP session/new overlaps model catalog grace wait with MCP connection", as
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("ACP session/list caches realpath lookups per call and session/load coalesces adjacent replay deltas", async () => {
+  const fsBuiltin = (await import("node:fs")).default;
+  const { syncBuiltinESMExports } = await import("node:module");
+  const { createAcpApp } = await import("../dist/acp.js");
+  const { SessionStore } = await import("../dist/sessionStore.js");
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-list-replay-"));
+  const dataDir = path.join(root, "data");
+  const workspaceA = path.join(root, "ws-a");
+  const workspaceB = path.join(root, "ws-b");
+  fs.mkdirSync(workspaceA, { recursive: true });
+  fs.mkdirSync(workspaceB, { recursive: true });
+
+  const store = new SessionStore(dataDir);
+  const now = new Date().toISOString();
+  for (let i = 0; i < 6; i++) {
+    const id = `ph_list_${i}`;
+    store.save({
+      id,
+      cwd: i < 4 ? workspaceA : workspaceB,
+      additionalDirectories: [],
+      createdAt: now,
+      updatedAt: now,
+      title: `Session ${i}`,
+      messages: [],
+      transcript: [],
+    });
+  }
+
+  // Save a session with unmerged adjacent delta events (as produced across save boundaries or older versions).
+  const replayId = "ph_replay_coalesce";
+  store.save({
+    id: replayId,
+    cwd: workspaceA,
+    additionalDirectories: [],
+    createdAt: now,
+    updatedAt: now,
+    title: "Long replay",
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "Hello world!" },
+    ],
+    transcript: [
+      { id: "u1", role: "user", text: "hi" },
+      { id: "e1", role: "event", text: "", event: { type: "thought_delta", messageId: "t1", text: "Think " } },
+      { id: "e2", role: "event", text: "", event: { type: "thought_delta", messageId: "t1", text: "hard" } },
+      { id: "e3", role: "event", text: "", event: { type: "message_delta", messageId: "a1", text: "Hello " } },
+      { id: "e4", role: "event", text: "", event: { type: "message_delta", messageId: "a1", text: "world" } },
+      { id: "e5", role: "event", text: "", event: { type: "message_delta", messageId: "a1", text: "!" } },
+      { id: "a1", role: "assistant", text: "Hello world!" },
+      { id: "e6", role: "event", text: "", event: { type: "subagent_event", sessionId: "sub1", event: { type: "message_delta", messageId: "sa1", text: "Sub " } } },
+      { id: "e7", role: "event", text: "", event: { type: "subagent_event", sessionId: "sub1", event: { type: "message_delta", messageId: "sa1", text: "reply" } } },
+      { id: "e8", role: "event", text: "", event: { type: "message_delta", messageId: "a2", text: "x".repeat(200_000) } },
+      { id: "e9", role: "event", text: "", event: { type: "message_delta", messageId: "a2", text: "y".repeat(200_000) } },
+    ],
+  });
+
+  const toAgent = new TransformStream();
+  const toClient = new TransformStream();
+  const { app, close } = createAcpApp({
+    ...loadConfig().config,
+    apiStyle: "chat",
+    baseUrl: "http://127.0.0.1:1/v1",
+    apiKey: "test",
+    model: "fake-model",
+    availableModels: ["fake-model"],
+    dataDir,
+    debug: false,
+  });
+  app.connect({ readable: toAgent.readable, writable: toClient.writable });
+  const writer = toAgent.writable.getWriter();
+  const reader = toClient.readable.getReader();
+  const pending = new Map();
+  const notifications = [];
+  let nextId = 1;
+  let closed = false;
+  const pump = (async () => {
+    try {
+      while (!closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value.id !== undefined && value.method === undefined) {
+          const entry = pending.get(value.id);
+          if (entry !== undefined) {
+            pending.delete(value.id);
+            if (value.error !== undefined) entry.reject(Object.assign(new Error(value.error.message), value.error));
+            else entry.resolve(value.result);
+          }
+        } else if (value.method === "session/update") {
+          notifications.push(value.params);
+        }
+      }
+    } catch {
+      // Stream closed during teardown.
+    }
+  })();
+  const request = (method, params) => {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      void writer.write({ jsonrpc: "2.0", id, method, params });
+    });
+  };
+
+  const originalRealpathNative = fsBuiltin.realpathSync.native;
+  let realpathCalls = 0;
+  try {
+    await request("initialize", { protocolVersion: 1, clientCapabilities: { subagents: {} } });
+
+    fsBuiltin.realpathSync.native = (...args) => {
+      realpathCalls += 1;
+      return originalRealpathNative(...args);
+    };
+    syncBuiltinESMExports();
+
+    const listed = await request("session/list", { cwd: workspaceA });
+    fsBuiltin.realpathSync.native = originalRealpathNative;
+    syncBuiltinESMExports();
+
+    assert.equal(listed.sessions.length, 5); // 4 ph_list_* + replayId
+    // 7 sessions across only 2 unique cwds + 1 target cwd: at most 3 realpath calls instead of 14.
+    assert.ok(realpathCalls <= 3, `expected <= 3 realpathSync.native calls, got ${realpathCalls}`);
+
+    notifications.length = 0;
+    await request("session/load", { sessionId: replayId, cwd: workspaceA, mcpServers: [] });
+    const replayUpdates = notifications
+      .filter((entry) => entry._meta?.isReplay === true)
+      .map((entry) => ({ sessionId: entry.sessionId, update: entry.update }));
+    const thoughtChunks = replayUpdates.filter((entry) => entry.update.sessionUpdate === "agent_thought_chunk");
+    const agentChunksA1 = replayUpdates.filter((entry) => entry.sessionId === replayId && entry.update.sessionUpdate === "agent_message_chunk" && entry.update.messageId === "a1");
+    const agentChunksA2 = replayUpdates.filter((entry) => entry.sessionId === replayId && entry.update.sessionUpdate === "agent_message_chunk" && entry.update.messageId === "a2");
+    const subagentChunks = replayUpdates.filter((entry) => entry.sessionId === "sub1" && entry.update.sessionUpdate === "agent_message_chunk");
+
+    assert.equal(thoughtChunks.length, 1);
+    assert.equal(thoughtChunks[0].update.content.text, "Think hard");
+    assert.equal(agentChunksA1.length, 1);
+    assert.equal(agentChunksA1[0].update.content.text, "Hello world!");
+    assert.equal(agentChunksA2.length, 2);
+    assert.equal(agentChunksA2[0].update.content.text.length, 200_000);
+    assert.equal(agentChunksA2[1].update.content.text.length, 200_000);
+    assert.equal(subagentChunks.length, 1);
+    assert.equal(subagentChunks[0].update.content.text, "Sub reply");
+  } finally {
+    fsBuiltin.realpathSync.native = originalRealpathNative;
+    syncBuiltinESMExports();
+    closed = true;
+    close();
+    await Promise.allSettled([writer.close(), reader.cancel(), pump]);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

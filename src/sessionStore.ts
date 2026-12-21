@@ -1723,14 +1723,19 @@ export class SessionStore {
     }
   }
 
-  private readSummary(id: string): SessionSummary {
+  private readSummary(
+    id: string,
+    knownFiles?: { hasSummary?: boolean },
+  ): SessionSummary {
     const signature = this.fileSignature(id);
-    try {
-      const raw: unknown = JSON.parse(fs.readFileSync(this.summaryPath(id), "utf8"));
-      const parsed = parseSummaryFile(raw, id);
-      if (parsed.sourceSignature === signature) return parsed.summary;
-    } catch {
-      // Missing or stale summary; rebuild it from the snapshot and journal below.
+    if (knownFiles?.hasSummary !== false) {
+      try {
+        const raw: unknown = JSON.parse(fs.readFileSync(this.summaryPath(id), "utf8"));
+        const parsed = parseSummaryFile(raw, id);
+        if (parsed.sourceSignature === signature) return parsed.summary;
+      } catch {
+        // Missing or stale summary; rebuild it from the snapshot and journal below.
+      }
     }
     return this.withLock(id, () => {
       const result = this.readCompositeLocked(id, false, false);
@@ -1977,13 +1982,18 @@ export class SessionStore {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw error;
     }
+    const existingFiles = new Set(names);
     const sessions: SessionSummary[] = [];
     for (const name of names) {
       if (!name.endsWith(".json")) continue;
       const id = name.slice(0, -5);
       if (!SESSION_ID_PATTERN.test(id)) continue;
       try {
-        sessions.push(this.readSummary(id));
+        sessions.push(
+          this.readSummary(id, {
+            hasSummary: existingFiles.has(`${id}.json.meta`),
+          }),
+        );
       } catch {
         // Skip corrupt or unreadable session files instead of failing the list.
       }
