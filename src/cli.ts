@@ -5,7 +5,7 @@ import * as readline from "node:readline/promises";
 
 import { runAcpServer } from "./acp.js";
 import { HarnessCore, HarnessError, type AgentSession } from "./agent.js";
-import { ModelCatalog, applyModelMetadata } from "./catalog.js";
+import { ModelCatalog, STARTUP_CATALOG_GRACE_MS, applyModelMetadata } from "./catalog.js";
 import { CliHost, formatTokenCount, formatUsageReport } from "./cliHost.js";
 import {
   configIssues,
@@ -341,7 +341,7 @@ async function applyCatalogMetadata(
   session: AgentSession,
 ): Promise<void> {
   if (core.catalog === undefined) return;
-  const models = await core.catalog.ensureLoaded();
+  const models = await core.catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS });
   applyModelMetadata(session, core.config, models);
 }
 
@@ -410,6 +410,11 @@ async function runOneShot(
     options.resume === undefined
       ? core.newSession(options.cwd)
       : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit, loaded.config.fullAccess === true);
+  if (core.catalog instanceof ModelCatalog) {
+    core.catalog.setUpdatedListener((models) => {
+      applyModelMetadata(session, core.config, models);
+    });
+  }
   await applyCatalogMetadata(core, session);
   const host = new CliHost(session.model, options.autoApprove, {
     ...(process.stdin.isTTY === undefined ? {} : { isTTY: process.stdin.isTTY }),
@@ -442,6 +447,7 @@ async function runOneShot(
     throw error;
   } finally {
     core.cancelBackgroundWork(session);
+    if (core.catalog instanceof ModelCatalog) core.catalog.dispose();
     process.removeListener("SIGINT", onSigint);
     rl?.close();
   }

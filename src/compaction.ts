@@ -174,7 +174,10 @@ export function resolveCompactionCandidates(input: {
   if (largest !== undefined) candidates.push(largest.id);
 
   let unique = [...new Set(candidates.map((candidate) => candidate.trim()).filter(Boolean))];
-  if (catalogLive && catalogModels.length > 0) {
+  const hasExplicitAllowedModels =
+    config.availableModels !== undefined &&
+    config.availableModels.some((entry) => entry.trim().length > 0);
+  if ((catalogLive || hasExplicitAllowedModels) && catalogModels.length > 0) {
     const known = new Set(catalogModels.map((model) => model.id));
     const filtered = unique.filter((candidate) => known.has(candidate));
     if (filtered.length > 0) {

@@ -3253,3 +3253,111 @@ test("ACP defers session config changes made during an active turn until the nex
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test("ACP session/new uses warm disk cache during slow /models and pushes background refresh without overwriting selection", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-warm-cat-ws-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-warm-cat-data-"));
+  const sockets = new Set();
+  let holdModels = false;
+  let releaseModels = () => {};
+  let modelsGate = Promise.resolve();
+  let served = [
+    { id: "model-a", context_length: 128000 },
+    { id: "model-b", context_length: 64000 },
+  ];
+  const server = http.createServer(async (request, response) => {
+    if (request.method === "GET" && request.url === "/v1/models") {
+      if (holdModels) await modelsGate;
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ data: served }));
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  const env = {
+    ...serverEnvironment(baseUrl, dataDir),
+    HOME: dataDir,
+    USERPROFILE: dataDir,
+    POCKET_HARNESS_API_STYLE: "chat",
+    POCKET_HARNESS_MODEL: "model-a",
+  };
+  let warmClient;
+  try {
+    // Seed the local model catalog cache with an initial cold run.
+    const seedClient = new AcpClient(env);
+    try {
+      await seedClient.request("initialize", t3InitializeParams());
+      const seeded = await seedClient.request("session/new", { cwd: workspace, mcpServers: [] });
+      assert.deepEqual(
+        seeded.configOptions.find((entry) => entry.id === "model").options.map((opt) => opt.value),
+        ["model-a", "model-b"],
+      );
+    } finally {
+      await seedClient.close();
+    }
+
+    // Next launch: /models is held open and will return an updated list with model-c.
+    holdModels = true;
+    modelsGate = new Promise((resolve) => {
+      releaseModels = resolve;
+    });
+    served = [
+      { id: "model-a", context_length: 128000 },
+      { id: "model-b", context_length: 64000 },
+      { id: "model-c", context_length: 256000 },
+    ];
+    warmClient = new AcpClient(env);
+    await warmClient.request("initialize", t3InitializeParams());
+    const started = performance.now();
+    const created = await warmClient.request("session/new", { cwd: workspace, mcpServers: [] });
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 2000, `expected session/new to return promptly from cache, took ${elapsed}ms`);
+    const initialModelOpt = created.configOptions.find((entry) => entry.id === "model");
+    assert.deepEqual(
+      initialModelOpt.options.map((opt) => opt.value),
+      ["model-a", "model-b"],
+    );
+
+    // User picks model-b before the background /models refresh finishes.
+    const changed = await warmClient.request("session/set_config_option", {
+      sessionId: created.sessionId,
+      configId: "model",
+      value: "model-b",
+    });
+    assert.equal(changed.configOptions.find((entry) => entry.id === "model").currentValue, "model-b");
+
+    // Release /models and verify config_option_update delivers model-c while preserving model-b.
+    const beforeUpdates = warmClient.notifications.length;
+    releaseModels();
+    const deadline = Date.now() + 3000;
+    let refreshedUpdate;
+    while (Date.now() < deadline) {
+      refreshedUpdate = warmClient.notifications
+        .slice(beforeUpdates)
+        .find((entry) => entry.params?.update?.sessionUpdate === "config_option_update");
+      if (refreshedUpdate !== undefined) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(refreshedUpdate, "expected config_option_update after background /models finished");
+    const updatedModelOpt = refreshedUpdate.params.update.configOptions.find((entry) => entry.id === "model");
+    assert.equal(updatedModelOpt.currentValue, "model-b");
+    assert.deepEqual(
+      updatedModelOpt.options.map((opt) => opt.value),
+      ["model-a", "model-b", "model-c"],
+    );
+  } finally {
+    releaseModels();
+    await warmClient?.close();
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});

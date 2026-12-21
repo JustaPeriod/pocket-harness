@@ -206,6 +206,20 @@ test("compaction model candidates use override, roles, @aliases, availability, a
     }),
     ["custom/model", "active/model"],
   );
+  // Explicit single-model restriction still filters compaction candidates even when /models was skipped.
+  assert.deepEqual(
+    resolveCompactionCandidates({
+      activeModel: "active/model",
+      config: makeConfig({
+        availableModels: ["active/model"],
+        compactionModel: ["custom/model"],
+        modelRoles: { compaction: ["other/model"] },
+      }),
+      catalogModels: [{ id: "active/model", name: "Active", contextLength: 128_000 }],
+      catalogLive: false,
+    }),
+    ["active/model"],
+  );
 });
 
 function sse(payload) {

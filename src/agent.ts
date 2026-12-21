@@ -1,7 +1,7 @@
 import * as NodeCrypto from "node:crypto";
 
 import { abortError, isAbortError, throwIfAborted } from "./abort.js";
-import type { CatalogLookup, CatalogModel } from "./catalog.js";
+import { STARTUP_CATALOG_GRACE_MS, type CatalogLookup, type CatalogModel } from "./catalog.js";
 import {
   resolveCompactionCandidates,
   resolveCompactionEffort,
@@ -1935,7 +1935,7 @@ export class HarnessCore {
       const catalogModels: CatalogModel[] =
         this.catalog === undefined
           ? []
-          : await this.catalog.ensureLoaded();
+          : await this.catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS });
       throwIfAborted(signal);
       const catalogLive = this.catalog?.hasLiveModels() ?? false;
       const candidates = resolveCompactionCandidates({

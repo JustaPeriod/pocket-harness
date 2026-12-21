@@ -1103,6 +1103,273 @@ test("large model catalogs preserve metadata for configured and allowed models p
   }
 });
 
+test("single selected model skips /models at startup while keeping model metadata separate", async () => {
+  let modelRequests = 0;
+  const server = http.createServer((request, response) => {
+    if (request.url === "/v1/models") {
+      modelRequests += 1;
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          data: [
+            { id: "only-model", context_length: 64000 },
+            { id: "other-model", context_length: 32000 },
+          ],
+        }),
+      );
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  const realNow = Date.now;
+  try {
+    const logs = [];
+    const single = new ModelCatalog(
+      makeConfig(baseUrl, ".", {
+        model: "only-model",
+        availableModels: [" only-model ", "only-model"],
+        modelCatalog: {
+          "only-model": {
+            name: "Only Model",
+            contextLength: 200000,
+            maxOutputTokens: 16384,
+            supportedEfforts: ["off", "high"],
+          },
+        },
+      }),
+      (line) => logs.push(line),
+    );
+    const first = await single.ensureLoaded();
+    assert.equal(modelRequests, 0);
+    assert.equal(single.hasLiveModels(), false);
+    assert.equal(first.length, 1);
+    assert.equal(first[0].id, "only-model");
+    assert.equal(first[0].name, "Only Model");
+    assert.equal(first[0].contextLength, 200000);
+    assert.equal(first[0].maxOutputTokens, 16384);
+    assert.deepEqual(first[0].supportedEfforts, ["off", "high"]);
+    assert.ok(logs.some((line) => line.includes("source=single_model")));
+
+    // Repeated calls even after the retry cooldown never hit /models.
+    const nowValue = realNow();
+    Date.now = () => nowValue + 60_000;
+    const second = await single.ensureLoaded();
+    assert.equal(modelRequests, 0);
+    assert.deepEqual(second, first);
+
+    // Having only model metadata (modelCatalog) without availableModels is still "all models" default -> fetches /models.
+    const metadataOnly = new ModelCatalog(
+      makeConfig(baseUrl, ".", {
+        model: "only-model",
+        modelCatalog: {
+          "only-model": { contextLength: 200000 },
+        },
+      }),
+    );
+    const loadedDefault = await metadataOnly.ensureLoaded();
+    assert.equal(modelRequests, 1);
+    assert.equal(metadataOnly.hasLiveModels(), true);
+    assert.deepEqual(
+      loadedDefault.map((m) => m.id),
+      ["only-model", "other-model"],
+    );
+    assert.equal(loadedDefault[0].contextLength, 200000);
+
+    // Whitespace-only availableModels is treated as unset (all models) -> fetches /models.
+    const blankList = new ModelCatalog(
+      makeConfig(baseUrl, ".", {
+        model: "only-model",
+        availableModels: ["   "],
+      }),
+    );
+    await blankList.ensureLoaded();
+    assert.equal(modelRequests, 2);
+
+    // Distinct configured model + availableModels entry means 2 models -> fetches /models.
+    const twoModels = new ModelCatalog(
+      makeConfig(baseUrl, ".", {
+        model: "only-model",
+        availableModels: ["other-model"],
+      }),
+    );
+    const loadedTwo = await twoModels.ensureLoaded();
+    assert.equal(modelRequests, 3);
+    assert.deepEqual(
+      loadedTwo.map((m) => m.id),
+      ["only-model", "other-model"],
+    );
+  } finally {
+    Date.now = realNow;
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("model catalog caches live list on disk, uses grace window when cached, and notifies on background refresh", async () => {
+  const dataDir = tempDir("catalog-cache");
+  let delayMs = 0;
+  let servedModels = [
+    { id: "model-a", context_length: 128000 },
+    { id: "model-b", context_length: 64000 },
+  ];
+  let failModels = false;
+  let requests = 0;
+  const server = http.createServer((request, response) => {
+    if (request.url === "/v1/models") {
+      requests += 1;
+      const snapshot = servedModels;
+      const shouldFail = failModels;
+      const wait = delayMs;
+      setTimeout(() => {
+        if (shouldFail) {
+          response.writeHead(503, { "Content-Type": "text/plain" });
+          response.end("unavailable");
+          return;
+        }
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ data: snapshot }));
+      }, wait);
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  try {
+    // 1. Cold start (no disk cache yet): waits for live /models even with maxWaitMs so probes get full list.
+    delayMs = 120;
+    const cold = new ModelCatalog(makeConfig(baseUrl, dataDir, { model: "model-a" }));
+    let coldUpdates = 0;
+    cold.setUpdatedListener(() => {
+      coldUpdates += 1;
+    });
+    const coldModels = await cold.ensureLoaded({ maxWaitMs: 25 });
+    assert.equal(requests, 1);
+    assert.equal(cold.hasLiveModels(), true);
+    assert.equal(coldUpdates, 0);
+    assert.deepEqual(
+      coldModels.map((m) => m.id),
+      ["model-a", "model-b"],
+    );
+    assert.ok(fs.existsSync(path.join(dataDir, "model-catalog-cache.json")));
+
+    // 2. Warm start (disk cache exists) with slow /models: returns cached list after grace window,
+    //    then pushes updated live list via updatedListener when /models finishes in background.
+    delayMs = 250;
+    servedModels = [
+      { id: "model-a", context_length: 256000 },
+      { id: "model-b", context_length: 64000 },
+      { id: "model-c", context_length: 32000 },
+    ];
+    const warm = new ModelCatalog(makeConfig(baseUrl, dataDir, { model: "model-a" }));
+    const pushed = [];
+    const pushedDone = new Promise((resolve) => {
+      warm.setUpdatedListener((models) => {
+        pushed.push(models);
+        resolve(models);
+      });
+    });
+    const started = performance.now();
+    const immediate = await warm.ensureLoaded({ maxWaitMs: 40 });
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 200, `expected early return from cache, took ${elapsed}ms`);
+    assert.equal(warm.hasLiveModels(), false);
+    assert.deepEqual(
+      immediate.map((m) => m.id),
+      ["model-a", "model-b"],
+    );
+    assert.equal(immediate[0].contextLength, 128000);
+
+    // Subsequent ensureLoaded({ maxWaitMs }) calls while the same refresh is pending do not repeat the grace wait.
+    const secondStarted = performance.now();
+    const secondImmediate = await warm.ensureLoaded({ maxWaitMs: 300 });
+    const secondElapsed = performance.now() - secondStarted;
+    assert.ok(secondElapsed < 100, `expected 0ms wait after cache already served, took ${secondElapsed}ms`);
+    assert.deepEqual(
+      secondImmediate.map((m) => m.id),
+      ["model-a", "model-b"],
+    );
+
+    const refreshed = await pushedDone;
+    assert.equal(pushed.length, 1);
+    assert.equal(warm.hasLiveModels(), true);
+    assert.deepEqual(
+      refreshed.map((m) => m.id),
+      ["model-a", "model-b", "model-c"],
+    );
+    assert.equal(refreshed[0].contextLength, 256000);
+
+    // Single selected model skips /models but still reuses cached live metadata when modelCatalog omits it.
+    const requestsBeforeSingle = requests;
+    const singleFromCache = new ModelCatalog(
+      makeConfig(baseUrl, dataDir, {
+        model: "model-a",
+        availableModels: ["model-a"],
+      }),
+    );
+    const singleLoaded = await singleFromCache.ensureLoaded();
+    assert.equal(requests, requestsBeforeSingle);
+    assert.equal(singleLoaded.length, 1);
+    assert.equal(singleLoaded[0].id, "model-a");
+    assert.equal(singleLoaded[0].contextLength, 256000);
+
+    // 3. Fast /models finishing within grace window returns fresh live list directly with no extra notification.
+    delayMs = 10;
+    const fast = new ModelCatalog(makeConfig(baseUrl, dataDir, { model: "model-a" }));
+    let fastUpdates = 0;
+    fast.setUpdatedListener(() => {
+      fastUpdates += 1;
+    });
+    const fastModels = await fast.ensureLoaded({ maxWaitMs: 300 });
+    assert.equal(fast.hasLiveModels(), true);
+    assert.equal(fastUpdates, 0);
+    assert.deepEqual(
+      fastModels.map((m) => m.id),
+      ["model-a", "model-b", "model-c"],
+    );
+
+    // 4. Different apiStyle does not reuse chat cache (cache is keyed by apiStyle + baseUrl).
+    delayMs = 100;
+    const responsesCatalog = new ModelCatalog(
+      makeConfig(baseUrl, dataDir, { model: "model-a", apiStyle: "responses" }),
+    );
+    const responsesModels = await responsesCatalog.ensureLoaded({ maxWaitMs: 20 });
+    assert.equal(responsesCatalog.hasLiveModels(), true);
+    assert.deepEqual(
+      responsesModels.map((m) => m.id),
+      ["model-a", "model-b", "model-c"],
+    );
+
+    // 5. Offline provider with warm disk cache falls back to cached models instead of 1-model fallback.
+    delayMs = 0;
+    failModels = true;
+    const offline = new ModelCatalog(makeConfig(baseUrl, dataDir, { model: "model-a" }));
+    const offlineModels = await offline.ensureLoaded();
+    assert.equal(offline.hasLiveModels(), false);
+    assert.deepEqual(
+      offlineModels.map((m) => m.id),
+      ["model-a", "model-b", "model-c"],
+    );
+
+    // 6. Corrupt cache file is ignored safely without throwing.
+    fs.writeFileSync(path.join(dataDir, "model-catalog-cache.json"), "{not valid json", "utf8");
+    failModels = false;
+    const afterCorrupt = new ModelCatalog(makeConfig(baseUrl, dataDir, { model: "model-a" }));
+    const recoveredModels = await afterCorrupt.ensureLoaded({ maxWaitMs: 20 });
+    assert.equal(afterCorrupt.hasLiveModels(), true);
+    assert.deepEqual(
+      recoveredModels.map((m) => m.id),
+      ["model-a", "model-b", "model-c"],
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    removeDir(dataDir);
+  }
+});
+
 test("generic provider rejection retries once with full history without permanently disabling chaining", async () => {
   const workspace = tempDir("provider-generic-reject-ws");
   const dataDir = tempDir("provider-generic-reject-data");

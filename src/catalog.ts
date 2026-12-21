@@ -1,3 +1,7 @@
+import * as NodeCrypto from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+
 import type {
   ApiStyle,
   HarnessConfig,
@@ -27,8 +31,12 @@ export interface CatalogModel {
 }
 
 const MAX_ADVERTISED_MODELS = 256;
+const MAX_CACHED_MODELS_PER_PROVIDER = 2_000;
+const MAX_CACHED_PROVIDERS = 16;
+const CATALOG_CACHE_FILENAME = "model-catalog-cache.json";
 const CATALOG_TIMEOUT_MS = 15_000;
 const CATALOG_FAILURE_RETRY_COOLDOWN_MS = 10_000;
+export const STARTUP_CATALOG_GRACE_MS = 300;
 
 function supportsApi(record: Record<string, unknown>, apiStyle: ApiStyle): boolean {
   const endpoints = record.supported_endpoints;
@@ -194,15 +202,50 @@ export function applyModelMetadata(
   target.maxOutputTokens = model?.maxOutputTokens;
 }
 
+export interface CatalogLoadOptions {
+  maxWaitMs?: number;
+}
+
 export interface CatalogLookup {
-  ensureLoaded(): Promise<CatalogModel[]>;
+  ensureLoaded(options?: CatalogLoadOptions): Promise<CatalogModel[]>;
   hasLiveModels(): boolean;
+}
+
+interface CachedCatalogEntry {
+  updatedAt: string;
+  models: CatalogModel[];
+}
+
+interface CachedCatalogFile {
+  version: 1;
+  entries: Record<string, CachedCatalogEntry>;
+}
+
+function sanitizeCachedModel(raw: unknown): CatalogModel | undefined {
+  if (!isRecord(raw)) return undefined;
+  const id = typeof raw.id === "string" ? raw.id.trim() : "";
+  if (id.length === 0) return undefined;
+  const name = typeof raw.name === "string" && raw.name.trim().length > 0 ? raw.name.trim() : id;
+  const contextLength = positiveInteger(raw.contextLength);
+  const maxOutputTokens = positiveInteger(raw.maxOutputTokens);
+  const supportedEfforts = extractEffortNames(raw.supportedEfforts);
+  return {
+    id,
+    name,
+    ...(contextLength === undefined ? {} : { contextLength }),
+    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+    ...(supportedEfforts === undefined ? {} : { supportedEfforts }),
+  };
 }
 
 export class ModelCatalog implements CatalogLookup {
   private models: CatalogModel[] | undefined;
+  private diskCacheLoaded = false;
+  private diskCachedRawModels: CatalogModel[] | undefined;
   private pending: Promise<CatalogModel[]> | undefined;
+  private fetchController: AbortController | undefined;
   private live = false;
+  private servedBeforeLive = false;
   private lastFailureAt = 0;
   private retryTimer: NodeJS.Timeout | undefined;
   private disposed = false;
@@ -217,6 +260,10 @@ export class ModelCatalog implements CatalogLookup {
     if (this.retryTimer !== undefined) {
       clearTimeout(this.retryTimer);
       this.retryTimer = undefined;
+    }
+    if (this.fetchController !== undefined) {
+      this.fetchController.abort();
+      this.fetchController = undefined;
     }
   }
 
@@ -323,35 +370,139 @@ export class ModelCatalog implements CatalogLookup {
     return ordered.slice(0, this.maxModels);
   }
 
+  private cacheFilePath(): string | undefined {
+    const dir = this.config.dataDir?.trim();
+    if (!dir || !path.isAbsolute(dir)) return undefined;
+    const base = this.config.baseUrl?.trim();
+    if (!base) return undefined;
+    return path.join(dir, CATALOG_CACHE_FILENAME);
+  }
+
+  private cacheKey(): string {
+    const style = this.config.apiStyle ?? "chat";
+    const normalizedBase = this.config.baseUrl.trim().replace(/\/+$/u, "");
+    return NodeCrypto.createHash("sha256").update(`${style}\0${normalizedBase}`).digest("hex");
+  }
+
+  private readDiskCache(): CatalogModel[] | undefined {
+    if (this.diskCacheLoaded) return this.diskCachedRawModels;
+    this.diskCacheLoaded = true;
+    const filePath = this.cacheFilePath();
+    if (filePath === undefined) return undefined;
+    try {
+      const raw: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.entries)) return undefined;
+      const entry = raw.entries[this.cacheKey()];
+      if (!isRecord(entry) || !Array.isArray(entry.models)) return undefined;
+      const parsed: CatalogModel[] = [];
+      const seen = new Set<string>();
+      for (const item of entry.models) {
+        const model = sanitizeCachedModel(item);
+        if (model === undefined || seen.has(model.id)) continue;
+        seen.add(model.id);
+        parsed.push(model);
+        if (parsed.length >= MAX_CACHED_MODELS_PER_PROVIDER) break;
+      }
+      if (parsed.length > 0) this.diskCachedRawModels = parsed;
+    } catch {
+      // Missing, unreadable, or corrupt cache is ignored safely.
+    }
+    return this.diskCachedRawModels;
+  }
+
+  private writeDiskCache(rawModels: readonly CatalogModel[]): void {
+    if (rawModels.length === 0) return;
+    const filePath = this.cacheFilePath();
+    if (filePath === undefined) return;
+    const storedModels = rawModels.slice(0, MAX_CACHED_MODELS_PER_PROVIDER);
+    this.diskCacheLoaded = true;
+    this.diskCachedRawModels = storedModels;
+    try {
+      let entries: Record<string, CachedCatalogEntry> = {};
+      try {
+        const existing: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
+        if (isRecord(existing) && existing.version === 1 && isRecord(existing.entries)) {
+          for (const [key, value] of Object.entries(existing.entries)) {
+            if (isRecord(value) && typeof value.updatedAt === "string" && Array.isArray(value.models)) {
+              entries[key] = value as unknown as CachedCatalogEntry;
+            }
+          }
+        }
+      } catch {
+        // Start a fresh cache file when none exists or it cannot be parsed.
+      }
+      entries[this.cacheKey()] = {
+        updatedAt: new Date().toISOString(),
+        models: storedModels,
+      };
+      const sorted = Object.entries(entries)
+        .sort((left, right) => right[1].updatedAt.localeCompare(left[1].updatedAt))
+        .slice(0, MAX_CACHED_PROVIDERS);
+      entries = Object.fromEntries(sorted);
+      const payload: CachedCatalogFile = { version: 1, entries };
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const tempPath = `${filePath}.${process.pid}.${NodeCrypto.randomUUID()}.tmp`;
+      try {
+        fs.writeFileSync(tempPath, JSON.stringify(payload), "utf8");
+        fs.renameSync(tempPath, filePath);
+      } finally {
+        try {
+          fs.unlinkSync(tempPath);
+        } catch {
+          // Renamed or never created.
+        }
+      }
+    } catch {
+      // Best-effort cache; ignore disk write failures.
+    }
+  }
+
+  private immediateModels(): { models: CatalogModel[]; source: "cache" | "fallback" } {
+    const cached = this.readDiskCache();
+    if (cached !== undefined && cached.length > 0) {
+      return { models: this.normalizeModels(cached), source: "cache" };
+    }
+    return { models: this.fallbackModels(), source: "fallback" };
+  }
+
   private async fetchModels(): Promise<CatalogModel[]> {
     const endpoint = providerUrl(
       this.config,
       `${this.config.baseUrl.replace(/\/+$/u, "")}/models`,
     );
     const headers = providerRequestHeaders(this.config, "application/json");
-    const response = await fetch(endpoint, {
-      method: "GET",
-      headers,
-      signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS),
-    });
-    if (!response.ok) {
-      const detail = (await response.text()).slice(0, 300);
-      throw new Error(`HTTP ${response.status}${detail.trim().length > 0 ? `: ${detail.trim()}` : ""}`);
+    const controller = new AbortController();
+    this.fetchController = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(CATALOG_TIMEOUT_MS)]);
+    let response: Response;
+    try {
+      response = await fetch(endpoint, {
+        method: "GET",
+        headers,
+        signal,
+      });
+      if (!response.ok) {
+        const detail = (await response.text()).slice(0, 300);
+        throw new Error(`HTTP ${response.status}${detail.trim().length > 0 ? `: ${detail.trim()}` : ""}`);
+      }
+      const payload: unknown = await response.json();
+      const models: CatalogModel[] = [];
+      const seen = new Set<string>();
+      for (const entry of collectEntries(payload)) {
+        const model = parseModel(entry, this.config.apiStyle ?? "chat");
+        if (model === undefined || seen.has(model.id)) continue;
+        seen.add(model.id);
+        models.push(model);
+      }
+      if (models.length === 0) {
+        const apiLabel = this.config.apiStyle === "responses" ? "responses" : "chat-completions";
+        throw new Error(`The endpoint returned no ${apiLabel} models.`);
+      }
+      this.writeDiskCache(models);
+      return this.normalizeModels(models);
+    } finally {
+      if (this.fetchController === controller) this.fetchController = undefined;
     }
-    const payload: unknown = await response.json();
-    const models: CatalogModel[] = [];
-    const seen = new Set<string>();
-    for (const entry of collectEntries(payload)) {
-      const model = parseModel(entry, this.config.apiStyle ?? "chat");
-      if (model === undefined || seen.has(model.id)) continue;
-      seen.add(model.id);
-      models.push(model);
-    }
-    if (models.length === 0) {
-      const apiLabel = this.config.apiStyle === "responses" ? "responses" : "chat-completions";
-      throw new Error(`The endpoint returned no ${apiLabel} models.`);
-    }
-    return this.normalizeModels(models);
   }
 
   private startRefresh(): Promise<CatalogModel[]> {
@@ -365,22 +516,28 @@ export class ModelCatalog implements CatalogLookup {
       this.pending = this.fetchModels()
         .then((models) => {
           this.log?.(`Performance: model catalog fetch finished source=live models=${models.length} duration_ms=${Math.round(performance.now() - started)}`);
-          const recovered = !this.live && this.models !== undefined;
+          const shouldNotify = (!this.live && this.models !== undefined) || this.servedBeforeLive;
           this.models = models;
           this.live = true;
+          this.servedBeforeLive = false;
           this.lastFailureAt = 0;
           this.pending = undefined;
-          if (recovered && !this.disposed) this.updatedListener?.(models);
+          if (shouldNotify && !this.disposed) this.updatedListener?.(models);
           return models;
         })
         .catch((error: unknown) => {
           this.pending = undefined;
+          if (this.disposed) {
+            return this.models ?? this.immediateModels().models;
+          }
           this.lastFailureAt = Date.now();
           const message = error instanceof Error ? error.message : String(error);
           this.log?.(`Could not load the model catalog: ${message}. Using configured or saved models.`);
-          this.models = this.fallbackModels();
-          this.log?.(`Performance: model catalog fetch finished source=fallback models=${this.models.length} duration_ms=${Math.round(performance.now() - started)}`);
+          const immediate = this.immediateModels();
+          this.models = immediate.models;
+          this.log?.(`Performance: model catalog fetch finished source=${immediate.source} models=${this.models.length} duration_ms=${Math.round(performance.now() - started)}`);
           this.live = false;
+          this.servedBeforeLive = false;
           if (!this.disposed && this.updatedListener !== undefined) {
             this.retryTimer = setTimeout(() => {
               this.retryTimer = undefined;
@@ -394,13 +551,77 @@ export class ModelCatalog implements CatalogLookup {
     return this.pending;
   }
 
-  async ensureLoaded(): Promise<CatalogModel[]> {
+  private singleSelectedModelId(): string | undefined {
+    const available = this.config.availableModels;
+    if (!available || available.length === 0) return undefined;
+    const allowed: string[] = [];
+    for (const rawId of available) {
+      const id = rawId.trim();
+      if (id.length > 0 && !allowed.includes(id)) allowed.push(id);
+    }
+    if (allowed.length === 0) return undefined;
+    const ids: string[] = [];
+    const configured = this.config.model.trim();
+    if (configured.length > 0) ids.push(configured);
+    for (const id of allowed) {
+      if (!ids.includes(id)) ids.push(id);
+    }
+    return ids.length === 1 ? ids[0] : undefined;
+  }
+
+  async ensureLoaded(options?: CatalogLoadOptions): Promise<CatalogModel[]> {
+    const singleModelId = this.singleSelectedModelId();
+    if (singleModelId !== undefined) {
+      if (this.models === undefined) {
+        const cachedBase = this.readDiskCache()?.find((model) => model.id === singleModelId);
+        this.models = [this.applySavedMetadata(cachedBase ?? { id: singleModelId, name: singleModelId })];
+        this.live = false;
+        this.log?.(
+          `Performance: model catalog fetch skipped source=single_model model=${singleModelId}`,
+        );
+      }
+      return this.models;
+    }
     if (this.models !== undefined) {
       if (!this.live && Date.now() - this.lastFailureAt >= CATALOG_FAILURE_RETRY_COOLDOWN_MS) {
         void this.startRefresh();
       }
       return this.models;
     }
-    return this.startRefresh();
+    const pending = this.startRefresh();
+    const maxWaitMs = options?.maxWaitMs;
+    if (maxWaitMs === undefined) return pending;
+    const cached = this.readDiskCache();
+    if (cached === undefined || cached.length === 0) return pending;
+    const waitMs = Math.max(0, Math.floor(maxWaitMs));
+    if (waitMs === 0 || this.servedBeforeLive) {
+      this.servedBeforeLive = true;
+      const models = this.normalizeModels(cached);
+      this.log?.(
+        `Performance: model catalog returned early source=cache models=${models.length} wait_ms=0`,
+      );
+      return models;
+    }
+    const GRACE_EXPIRED = Symbol("grace_expired");
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const winner = await Promise.race([
+        pending,
+        new Promise<typeof GRACE_EXPIRED>((resolve) => {
+          timer = setTimeout(() => resolve(GRACE_EXPIRED), waitMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (winner !== GRACE_EXPIRED) return winner;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    if (this.models !== undefined) return this.models;
+    this.servedBeforeLive = true;
+    const models = this.normalizeModels(cached);
+    this.log?.(
+      `Performance: model catalog returned early source=cache models=${models.length} wait_ms=${waitMs}`,
+    );
+    return models;
   }
 }

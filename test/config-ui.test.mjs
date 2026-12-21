@@ -841,12 +841,20 @@ test("config UI tests selected model live and restricts advertised models when a
     assert.equal(errRes.status, 502);
     assert.ok(errRes.body.error.includes("Model not found"));
 
-    // ModelCatalog restricts advertised models when availableModels is set (Save only selected model)
+    // ModelCatalog skips /models when a single model is selected via availableModels (Save only selected model)
+    // and applies saved modelCatalog metadata directly.
     const restrictedCatalog = new ModelCatalog({
-      baseUrl,
+      baseUrl: "http://127.0.0.1:1/v1",
       apiKey: "k",
       model: "alpha-1",
       availableModels: ["alpha-1"],
+      modelCatalog: {
+        "alpha-1": {
+          name: "Alpha Saved",
+          contextLength: 128000,
+          maxOutputTokens: 16384,
+        },
+      },
       apiStyle: "chat",
       apiKeyHeader: "Authorization",
       apiKeyPrefix: "Bearer ",
@@ -888,7 +896,10 @@ test("config UI tests selected model live and restricts advertised models when a
       restricted.map((m) => m.id),
       ["alpha-1"],
     );
+    assert.equal(restricted[0].name, "Alpha Saved");
     assert.equal(restricted[0].contextLength, 128000);
+    assert.equal(restricted[0].maxOutputTokens, 16384);
+    assert.equal(restrictedCatalog.hasLiveModels(), false);
 
     // Without availableModels (Save all models), all provider models are advertised
     const openCatalog = new ModelCatalog({
