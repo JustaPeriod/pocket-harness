@@ -47,12 +47,13 @@ import {
 import {
   discoverCommands,
   discoverExtensionSources,
-  discoverSkills,
   expandCustomCommand,
   hookMatchesTool,
   isWorkspaceTrustedForExtensions,
   loadHookDefinitionsFromFiles,
   loadPluginsFromFiles,
+  loadSkillsByPaths,
+  type CachedSkillFile,
   type HookDefinition,
   type HookResult,
   type PluginTool,
@@ -622,6 +623,7 @@ function messageFingerprint(message: WireMessage): string {
 
 export class HarnessCore {
   private readonly runningSubagentIds = new Map<string, Promise<void>>();
+  private readonly skillFileCache = new Map<string, CachedSkillFile>();
 
   constructor(
     readonly config: HarnessConfig,
@@ -1198,7 +1200,8 @@ export class HarnessCore {
           await this.autoCompactIfNeeded(session, host, signal, requestConfig, tools);
           if (this.config.debug) host.debug?.(`Performance: context preparation session=${session.id} duration_ms=${Math.round(performance.now() - preparationStarted)}`);
           throwIfAborted(signal);
-          localRequestTokens = this.localContextTokens(session, tools);
+          const summaryCtx = this.summaryContext(session);
+          localRequestTokens = this.localContextTokens(session, tools, summaryCtx);
           const useResponsesChain =
             shouldUseResponsesChaining(requestConfig) &&
             session.responsesChainingDisabled !== true &&
@@ -1217,7 +1220,6 @@ export class HarnessCore {
                   responsesPreviousResponseId: false,
                 }
               : requestConfig;
-          const summaryCtx = this.summaryContext(session);
           const compactionLiveState = formatPostCompactionLiveState(session.historySummary, summaryCtx);
           const liveState = compactionLiveState ?? this.formatUnreadSubagentNotice(session, summaryCtx.subagents);
           const previousLiveState = useResponsesChain
@@ -1819,12 +1821,14 @@ export class HarnessCore {
       ) {
         skills = [];
       } else {
-        const discovered =
-          session.workspace === undefined ? [] : discoverSkills(session.workspace.roots);
-        const byPath = new Map<string, (typeof discovered)[number]>();
-        for (const skill of discovered) {
-          byPath.set(skill.path, skill);
-        }
+        const byPath =
+          session.workspace === undefined
+            ? new Map<string, SkillInfo>()
+            : loadSkillsByPaths(
+                session.workspace.roots,
+                session.loadedSkills.map((ref) => ref.path),
+                this.skillFileCache,
+              );
         skills = session.loadedSkills.map((ref) => {
           const loaded = byPath.get(ref.path);
           if (loaded === undefined) return { id: ref.id, path: ref.path };
@@ -1881,13 +1885,14 @@ export class HarnessCore {
   private localContextTokens(
     session: AgentSession,
     tools: readonly ToolDefinition[],
+    summaryCtx?: ConversationSummaryContext,
   ): number {
     return estimateRequestTokens(
       session.systemPrompt,
       session.historySummary,
       session.messages,
       tools,
-      this.summaryContext(session),
+      summaryCtx ?? this.summaryContext(session),
     );
   }
 
@@ -4451,7 +4456,7 @@ export class HarnessCore {
       child.title =
         description.length > 100 ? `${description.slice(0, 97)}...` : description || "Subagent";
       if ((session.loadedSkills ?? []).length > 0 && !childDisabledTools.includes("skill")) {
-        const availablePaths = new Set(discoverSkills(child.workspace.roots).map((skill) => skill.path));
+        const availablePaths = new Set((child.discoveredSkills ?? []).map((skill) => skill.path));
         const skillIds = [
           ...new Set(
             session.loadedSkills!

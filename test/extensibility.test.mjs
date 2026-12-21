@@ -13,6 +13,7 @@ import {
   discoverSkills,
   expandCustomCommand,
   loadSkill,
+  loadSkillsByPaths,
 } from "../dist/extensibility.js";
 import { buildSystemPrompt, discoverNestedInstructions } from "../dist/prompt.js";
 import { SessionStore } from "../dist/sessionStore.js";
@@ -578,6 +579,97 @@ test("workspace skills include compatible directories but personal skills come o
     assert.equal(loadSkill([personalHome], "foreign-codex", personalHome), undefined);
   } finally {
     removeDir(workspace);
+    removeDir(personalHome);
+  }
+});
+
+test("loadSkillsByPaths reads active skills directly, caches unchanged files, detects edits/deletions, and enforces scope", () => {
+  const workspace = tempDir("skills-direct-ws");
+  const otherWorkspace = tempDir("skills-direct-other");
+  const personalHome = tempDir("skills-direct-home");
+  const originalReaddir = fsBuiltin.readdirSync;
+  const originalReadFile = fsBuiltin.readFileSync;
+  try {
+    writeFile(
+      workspace,
+      ".pocket-harness/skills/active/SKILL.md",
+      "---\nname: active-skill\ndescription: Active skill\n---\nOriginal rule.\n",
+    );
+    const activePath = path.join(workspace, ".pocket-harness", "skills", "active", "SKILL.md");
+    writeFile(
+      workspace,
+      ".pocket-harness/skills/unused/SKILL.md",
+      "---\nname: unused-skill\n---\nUnused rule.\n",
+    );
+    writeFile(
+      personalHome,
+      ".codex/skills/foreign/SKILL.md",
+      "---\nname: foreign-skill\n---\nMust not load.\n",
+    );
+    const foreignHomePath = path.join(personalHome, ".codex", "skills", "foreign", "SKILL.md");
+    writeFile(
+      otherWorkspace,
+      ".pocket-harness/skills/active/SKILL.md",
+      "---\nname: active-skill\n---\nWrong workspace.\n",
+    );
+    const otherWsPath = path.join(otherWorkspace, ".pocket-harness", "skills", "active", "SKILL.md");
+    writeFile(
+      workspace,
+      ".pocket-harness/skills/node_modules/SKILL.md",
+      "---\nname: skipped\n---\nSkipped.\n",
+    );
+    const skippedDirPath = path.join(workspace, ".pocket-harness", "skills", "node_modules", "SKILL.md");
+
+    const cache = new Map();
+    let readdirCalls = 0;
+    let readFileCalls = 0;
+    fsBuiltin.readdirSync = (...args) => {
+      readdirCalls += 1;
+      return originalReaddir(...args);
+    };
+    fsBuiltin.readFileSync = (...args) => {
+      readFileCalls += 1;
+      return originalReadFile(...args);
+    };
+    syncBuiltinESMExports();
+
+    const first = loadSkillsByPaths(
+      [workspace],
+      [activePath, foreignHomePath, otherWsPath, skippedDirPath],
+      cache,
+      personalHome,
+    );
+    assert.equal(readdirCalls, 0);
+    assert.equal(readFileCalls, 1);
+    assert.equal(first.size, 1);
+    assert.equal(first.get(activePath)?.body.trim(), "Original rule.");
+
+    // Second call with unchanged file reuses cached body without reading from disk.
+    const second = loadSkillsByPaths([workspace], [activePath], cache, personalHome);
+    assert.equal(readdirCalls, 0);
+    assert.equal(readFileCalls, 1);
+    assert.equal(second.get(activePath)?.body.trim(), "Original rule.");
+
+    // Live edit on disk invalidates the cached entry immediately.
+    fs.writeFileSync(
+      activePath,
+      "---\nname: active-skill\ndescription: Active skill\n---\nUpdated live rule.\n",
+    );
+    const third = loadSkillsByPaths([workspace], [activePath], cache, personalHome);
+    assert.equal(readFileCalls, 2);
+    assert.equal(third.get(activePath)?.body.trim(), "Updated live rule.");
+
+    // Deleting the file removes it from the result and evicts it from cache.
+    fs.unlinkSync(activePath);
+    const fourth = loadSkillsByPaths([workspace], [activePath], cache, personalHome);
+    assert.equal(fourth.size, 0);
+    assert.equal(cache.has(activePath), false);
+  } finally {
+    fsBuiltin.readdirSync = originalReaddir;
+    fsBuiltin.readFileSync = originalReadFile;
+    syncBuiltinESMExports();
+    removeDir(workspace);
+    removeDir(otherWorkspace);
     removeDir(personalHome);
   }
 });

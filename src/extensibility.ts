@@ -212,64 +212,154 @@ export function expandCustomCommand(command: CustomCommand, argumentsText: strin
   return expanded.trim();
 }
 
-export function discoverSkills(
+export interface CachedSkillFile {
+  signature: string;
+  skill: SkillInfo;
+}
+
+const MAX_SKILL_FILE_CACHE_ENTRIES = 64;
+
+function normalizePathForCompare(target: string): string {
+  const resolved = path.resolve(target);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function parseSkillFile(skillPath: string, entryName: string, text: string): SkillInfo | undefined {
+  const parsed = parseFrontmatter(text);
+  const name = parsed.attributes.name?.trim() || entryName;
+  const id = name.replace(/[^A-Za-z0-9_-]/gu, "-");
+  if (id.length === 0) return undefined;
+  const description =
+    parsed.attributes.description?.trim() ||
+    parsed.body
+      .split(/\r?\n/u)
+      .map((line) => line.replace(/^#+\s*/u, "").trim())
+      .find((line) => line.length > 0) ||
+    `Skill ${name}`;
+  return {
+    id,
+    name,
+    description,
+    body: parsed.body,
+    path: skillPath,
+    disableModelInvocation: /^(?:true|"true"|'true')(?:\s+#.*)?$/iu.test(
+      parsed.attributes["disable-model-invocation"] ?? "",
+    ),
+  };
+}
+
+function skillDirectoriesForRoots(
   roots: readonly string[],
   personalHome: string = os.homedir(),
-): SkillInfo[] {
-  const skills: SkillInfo[] = [];
-  const seen = new Set<string>();
+): string[] {
   const skillRoots = [...EXTENSION_ROOTS, ".codex"];
   const canonicalHome = canonicalizePath(personalHome);
+  const directories: string[] = [];
   for (const [root, allowedRoots] of [
     ...roots.map((root) => [root, path.relative(canonicalHome, canonicalizePath(root)) === "" ? [".pocket-harness"] : skillRoots] as const),
     [personalHome, [".pocket-harness"]] as const,
   ]) {
     for (const extensionRoot of allowedRoots) {
       const baseDir = path.join(root, extensionRoot, "skills");
-      const directories = extensionRoot === ".codex"
-        ? [baseDir, path.join(baseDir, ".system")]
-        : [baseDir];
-      for (const skillsDir of directories) {
-        let entries: fs.Dirent[];
-        try {
-          entries = fs.readdirSync(skillsDir, { withFileTypes: true });
-        } catch {
-          continue;
-        }
-        entries.sort((left, right) => left.name.localeCompare(right.name));
-        for (const entry of entries) {
-          if (!entry.isDirectory() || SKIP_DIRS.has(entry.name)) continue;
-          const skillPath = path.join(skillsDir, entry.name, "SKILL.md");
-          const text = readTextFile(skillPath);
-          if (text === undefined) continue;
-          const parsed = parseFrontmatter(text);
-          const name = parsed.attributes.name?.trim() || entry.name;
-          const id = name.replace(/[^A-Za-z0-9_-]/gu, "-");
-          const normalizedId = id.toLowerCase();
-          if (id.length === 0 || seen.has(normalizedId)) continue;
-          const description =
-            parsed.attributes.description?.trim() ||
-            parsed.body
-              .split(/\r?\n/u)
-              .map((line) => line.replace(/^#+\s*/u, "").trim())
-              .find((line) => line.length > 0) ||
-            `Skill ${name}`;
-          seen.add(normalizedId);
-          skills.push({
-            id,
-            name,
-            description,
-            body: parsed.body,
-            path: skillPath,
-            disableModelInvocation: /^(?:true|"true"|'true')(?:\s+#.*)?$/iu.test(
-              parsed.attributes["disable-model-invocation"] ?? "",
-            ),
-          });
-        }
+      directories.push(baseDir);
+      if (extensionRoot === ".codex") {
+        directories.push(path.join(baseDir, ".system"));
       }
     }
   }
+  return directories;
+}
+
+export function discoverSkills(
+  roots: readonly string[],
+  personalHome: string = os.homedir(),
+): SkillInfo[] {
+  const skills: SkillInfo[] = [];
+  const seen = new Set<string>();
+  for (const skillsDir of skillDirectoriesForRoots(roots, personalHome)) {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(skillsDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      if (!entry.isDirectory() || SKIP_DIRS.has(entry.name)) continue;
+      const skillPath = path.join(skillsDir, entry.name, "SKILL.md");
+      const text = readTextFile(skillPath);
+      if (text === undefined) continue;
+      const skill = parseSkillFile(skillPath, entry.name, text);
+      if (skill === undefined) continue;
+      const normalizedId = skill.id.toLowerCase();
+      if (seen.has(normalizedId)) continue;
+      seen.add(normalizedId);
+      skills.push(skill);
+    }
+  }
   return skills;
+}
+
+/**
+ * Resolve specific previously-loaded skill file paths directly without scanning
+ * every skill directory. Reuses in-memory parsed content when file metadata is
+ * unchanged, while still enforcing workspace/home skill directory scoping and
+ * picking up live edits or deletions immediately.
+ */
+export function loadSkillsByPaths(
+  roots: readonly string[],
+  skillPaths: readonly string[],
+  cache?: Map<string, CachedSkillFile>,
+  personalHome: string = os.homedir(),
+): Map<string, SkillInfo> {
+  const result = new Map<string, SkillInfo>();
+  if (skillPaths.length === 0) return result;
+  const allowedDirs = new Set(
+    skillDirectoriesForRoots(roots, personalHome).map(normalizePathForCompare),
+  );
+  for (const skillPath of skillPaths) {
+    if (result.has(skillPath)) continue;
+    if (path.basename(skillPath) !== "SKILL.md") continue;
+    const skillDir = path.dirname(skillPath);
+    const entryName = path.basename(skillDir);
+    if (entryName.length === 0 || SKIP_DIRS.has(entryName)) continue;
+    const parentSkillsDir = path.dirname(skillDir);
+    if (!allowedDirs.has(normalizePathForCompare(parentSkillsDir))) continue;
+    try {
+      if (!fs.lstatSync(skillDir).isDirectory()) {
+        cache?.delete(skillPath);
+        continue;
+      }
+      const stat = fs.statSync(skillPath, { bigint: true });
+      if (!stat.isFile() || stat.size > 512n * 1024n) {
+        cache?.delete(skillPath);
+        continue;
+      }
+      const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+      const cached = cache?.get(skillPath);
+      if (cached !== undefined && cached.signature === signature) {
+        result.set(skillPath, cached.skill);
+        continue;
+      }
+      const text = fs.readFileSync(skillPath, "utf8");
+      const skill = parseSkillFile(skillPath, entryName, text);
+      if (skill === undefined) {
+        cache?.delete(skillPath);
+        continue;
+      }
+      if (cache !== undefined) {
+        cache.delete(skillPath);
+        cache.set(skillPath, { signature, skill });
+        while (cache.size > MAX_SKILL_FILE_CACHE_ENTRIES) {
+          cache.delete(cache.keys().next().value!);
+        }
+      }
+      result.set(skillPath, skill);
+    } catch {
+      cache?.delete(skillPath);
+    }
+  }
+  return result;
 }
 
 export function loadSkill(
