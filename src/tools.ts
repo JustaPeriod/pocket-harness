@@ -1900,6 +1900,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   const workspaceRoot = workspaceRootForPath(context, searchPath, stat.isDirectory());
 
   const blocks: BudgetedBlock[] = [];
+  const blockPaths: string[] = [];
   const matchedFiles: string[] = [];
   let selectedCount = 0;
   let resultLimitHit = false;
@@ -2074,6 +2075,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         if (fileHits.length > 0) {
           matchedFiles.push(relative);
           blocks.push({ lines: [relative], matchCount: 1 });
+          blockPaths.push(relative);
           selectedCount += 1;
           return;
         }
@@ -2095,8 +2097,11 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     }
 
     if (fileSelectedIndices.length > 0) {
+      matchedFiles.push(relative);
       selectedCount += fileSelectedIndices.length;
-      blocks.push(...buildContextBlocks(relative, lines, fileSelectedIndices, contextLines));
+      const fileBlocks = buildContextBlocks(relative, lines, fileSelectedIndices, contextLines);
+      blocks.push(...fileBlocks);
+      blockPaths.push(...fileBlocks.map(() => relative));
     }
 
     if (selectedCount >= maxResults && resumeLine < lines.length) {
@@ -2214,6 +2219,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   return {
     output: budgeted.text,
     isError: false,
+    instructionTargets: [...new Set(blockPaths.slice(0, budgeted.emittedBlocks))],
     rawOutput: {
       path: searchPath,
       matches: budgeted.emittedMatches,
@@ -2336,6 +2342,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
   return {
     output: budgeted.text,
     isError: false,
+    instructionTargets: matches.slice(0, budgeted.emittedBlocks),
     rawOutput: {
       pattern,
       path: startPath,

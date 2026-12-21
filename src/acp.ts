@@ -17,7 +17,7 @@ import { supportedEffortsForModel } from "./compaction.js";
 import { effectiveContextWindow } from "./context.js";
 import { writeDebugLog } from "./debugLog.js";
 import { discoverCommands, discoverSkills } from "./extensibility.js";
-import { LlmError, normalizeAudioMime, normalizeMimeType, streamChatCompletion, toTokenUsage } from "./llm.js";
+import { LlmError, addTokenUsage, normalizeAudioMime, normalizeMimeType, streamChatCompletion, toTokenUsage } from "./llm.js";
 import { McpManager, type McpRoot, type McpServerSpec } from "./mcp.js";
 import { isValidAttachmentData, SessionAttachmentLimitError, SessionNotFoundError, SessionStore, type StoredCursor } from "./sessionStore.js";
 import type {
@@ -258,6 +258,24 @@ interface AcpHostOptions {
   supportsTokenUsage: boolean;
   cursorDelivery?: AcpCursorDelivery;
   replay?: boolean;
+  onTurnUsage?: (usage: TokenUsage) => void;
+}
+
+function toPromptResponseUsage(usage: TokenUsage | undefined): acp.Usage | undefined {
+  if (usage === undefined) return undefined;
+  const isValid = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  if (!isValid(usage.totalTokens) || !isValid(usage.inputTokens) || !isValid(usage.outputTokens)) {
+    return undefined;
+  }
+  return {
+    totalTokens: usage.totalTokens,
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    ...(isValid(usage.cachedReadTokens) ? { cachedReadTokens: usage.cachedReadTokens } : {}),
+    ...(isValid(usage.cachedWriteTokens) ? { cachedWriteTokens: usage.cachedWriteTokens } : {}),
+    ...(isValid(usage.thoughtTokens) ? { thoughtTokens: usage.thoughtTokens } : {}),
+  };
 }
 
 export function makeAcpHost(
@@ -301,6 +319,9 @@ export function makeAcpHost(
       }
       switch (event.type) {
         case "token_usage":
+          if (!options.replay && event.background !== true) {
+            options.onTurnUsage?.(event.usage);
+          }
           if (options.supportsTokenUsage && !options.replay) {
             await client.notify("session/update", {
               sessionId,
@@ -333,8 +354,11 @@ export function makeAcpHost(
           }
           return;
         case "subagent_event":
+          if (!options.replay && event.event.type === "token_usage" && event.event.background !== true) {
+            options.onTurnUsage?.(event.event.usage);
+          }
           if (options.supportsSubagents) {
-            await makeAcpHost(client, event.sessionId, config, { ...options, supportsSubagents: false, supportsCursors: false, cursorDelivery: undefined }).emit(event.event);
+            await makeAcpHost(client, event.sessionId, config, { ...options, supportsSubagents: false, supportsCursors: false, cursorDelivery: undefined, onTurnUsage: undefined }).emit(event.event);
           }
           return;
         case "message_delta":
@@ -933,7 +957,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   const mcpActiveSessions = new Set<string>();
   // Keep the session as well as its controller until the prompt has actually
   // settled, even when the client closes it while cancellation is in flight.
-  const activePrompts = new Map<string, { controller: AbortController; session: AgentSession }>();
+  const activePrompts = new Map<string, { controller: AbortController; session: AgentSession; recordTurnUsage: (usage: TokenUsage) => void }>();
   const sessionTransitions = new Set<string>();
   let clientSupportsCompaction = false;
   let clientSupportsElicitationForm = false;
@@ -1101,19 +1125,25 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           allowLegacyT3: clientIsLegacyT3,
         },
         onConnectionFailure: (name) => { failedServers.push(name); },
-        sampling: (request, signal, callerSessionId) => core.sampleMcp(session, request, signal, async (result) => {
-          const usage = toTokenUsage(result.usage);
-          if (clientSupportsTokenUsage && usage !== undefined) {
-            const event = { usage, ...(result.model === undefined ? {} : { model: result.model }) };
-            if (sessions.get(session.id) === session && mcpActiveSessions.has(session.id)) {
-              await sendSamplingUsage(session.id, client, event);
-            } else {
-              const pending = pendingSamplingUsage.get(session) ?? [];
-              pending.push(event);
-              pendingSamplingUsage.set(session, pending);
+        sampling: (request, signal, callerSessionId) => {
+          const activePrompt = activePrompts.get(session.id);
+          return core.sampleMcp(session, request, signal, async (result, meta) => {
+            const usage = toTokenUsage(result.usage);
+            if (usage !== undefined && !meta.background && activePrompt?.session === session) {
+              activePrompt.recordTurnUsage(usage);
             }
-          }
-        }, callerSessionId),
+            if (clientSupportsTokenUsage && usage !== undefined) {
+              const event = { usage, ...(result.model === undefined ? {} : { model: result.model }) };
+              if (sessions.get(session.id) === session && mcpActiveSessions.has(session.id)) {
+                await sendSamplingUsage(session.id, client, event);
+              } else {
+                const pending = pendingSamplingUsage.get(session) ?? [];
+                pending.push(event);
+                pendingSamplingUsage.set(session, pending);
+              }
+            }
+          }, callerSessionId);
+        },
         onToolsChanged: (bindings) => {
           session.mcpTools = bindings;
           core.rebindPluginTools(session);
@@ -1593,7 +1623,14 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       } else {
         context.signal.addEventListener("abort", abortFromRequest, { once: true });
       }
-      activePrompts.set(sessionId, { controller, session });
+      let promptActive = true;
+      let turnUsage: TokenUsage | undefined;
+      const recordTurnUsage = (usage: TokenUsage): void => {
+        if (!promptActive) return;
+        if (usage.inputTokens === undefined || usage.outputTokens === undefined) return;
+        turnUsage = addTokenUsage(turnUsage, usage);
+      };
+      activePrompts.set(sessionId, { controller, session, recordTurnUsage });
       let timingHost: ReturnType<typeof makeAcpHost> | undefined;
       try {
         await sendSuggestionsCleared(sessionId, context.client, cancelSuggestions(sessionId));
@@ -1607,20 +1644,26 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
             supportsMcpAttribution: mcpActiveSessions.has(sessionId),
             supportsTokenUsage: clientSupportsTokenUsage,
             cursorDelivery: cursorDeliveryFor(sessionId),
+            onTurnUsage: recordTurnUsage,
           }, session);
         timingHost = host;
         const stopReason = await core.prompt(session, content, host, controller.signal);
+        promptActive = false;
         if (stopReason === "end_turn" && !controller.signal.aborted) {
           await core.publishEndCursor(session, host);
           publishSuggestions(session, context.client);
         }
-        return { stopReason };
+        const usage = toPromptResponseUsage(turnUsage);
+        return { stopReason, ...(usage === undefined ? {} : { usage }) };
       } catch (error) {
+        promptActive = false;
         if (controller.signal.aborted && !(error instanceof acp.RequestError)) {
-          return { stopReason: "cancelled" as const };
+          const usage = toPromptResponseUsage(turnUsage);
+          return { stopReason: "cancelled" as const, ...(usage === undefined ? {} : { usage }) };
         }
         throw toInternalError(error);
       } finally {
+        promptActive = false;
         timingHost?.reportCommunicationTiming();
         context.signal.removeEventListener("abort", abortFromRequest);
         if (activePrompts.get(sessionId)?.controller === controller) {

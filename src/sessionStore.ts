@@ -292,6 +292,7 @@ function isValidWireMessage(value: unknown): value is WireMessage {
     })) return false;
   }
   if (message.origin !== undefined && message.origin !== "tool") return false;
+  if (message.loadedInstructionPaths !== undefined && (!Array.isArray(message.loadedInstructionPaths) || !message.loadedInstructionPaths.every((entry: unknown) => typeof entry === "string"))) return false;
   if (message.tool_call_id !== undefined && typeof message.tool_call_id !== "string") return false;
   if (message.reasoning_items !== undefined && !Array.isArray(message.reasoning_items)) return false;
   if (message.tool_calls !== undefined && (!Array.isArray(message.tool_calls) || !message.tool_calls.every((call: unknown) => {

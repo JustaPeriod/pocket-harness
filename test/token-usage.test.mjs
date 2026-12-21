@@ -457,20 +457,43 @@ test("out-of-turn sampleMcp and persisted background usage survive session reloa
     assert.equal(onDisk.messages.length, 0);
 
     // MCP sampling triggered by an active subagent attributes tokens to both
-    // the child session and the parent session.
+    // the child session and the parent session, and distinguishes background vs foreground.
     session.activePrompts = 0;
     session.messages.pop();
     const child = core.newSession(workspace, undefined, undefined, { subagentParentSessionId: session.id });
     session.activeSubagents = new Set([child]);
+    const samplingFlags = [];
     await core.sampleMcp(
       session,
       { messages: [{ role: "user", content: { type: "text", text: "child ping" } }] },
       new AbortController().signal,
-      undefined,
+      async (_result, meta) => {
+        samplingFlags.push(meta.background);
+      },
       child.id,
     );
-    assert.equal(core.loadSession(child.id).tokenUsage.totalTokens, 100);
-    assert.equal(core.loadSession(session.id).tokenUsage.totalTokens, 290);
+    child.isBackgroundSubagent = true;
+    await core.sampleMcp(
+      session,
+      { messages: [{ role: "user", content: { type: "text", text: "bg child ping" } }] },
+      new AbortController().signal,
+      async (_result, meta) => {
+        samplingFlags.push(meta.background);
+      },
+      child.id,
+    );
+    await core.sampleMcp(
+      session,
+      { messages: [{ role: "user", content: { type: "text", text: "unsolicited ping" } }] },
+      new AbortController().signal,
+      async (_result, meta) => {
+        samplingFlags.push(meta.background);
+      },
+      undefined,
+    );
+    assert.deepEqual(samplingFlags, [false, true, true]);
+    assert.equal(core.loadSession(child.id).tokenUsage.totalTokens, 200);
+    assert.equal(core.loadSession(session.id).tokenUsage.totalTokens, 490);
   } finally {
     await server.close();
     fs.rmSync(dataDir, { recursive: true, force: true });

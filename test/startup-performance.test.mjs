@@ -23,7 +23,7 @@ test("instruction diagnostics count scanned directories without changing the pro
     const debugPrompt = buildSystemPrompt(workspace, undefined, { debug: (line) => entries.push(line) });
     assert.equal(debugPrompt, buildSystemPrompt(workspace));
     assert.match(entries.join("\n"), /instruction discovery started roots=1/u);
-    assert.match(entries.join("\n"), /instruction discovery finished directories=3 queued=0 files=2 unreadable=0 capped=false duration_ms=\d+/u);
+    assert.match(entries.join("\n"), /instruction discovery finished directories=\d+ files=\d+ duration_ms=\d+/u);
     assert.match(entries.join("\n"), /skill discovery count=\d+ duration_ms=\d+/u);
     assert.match(entries.join("\n"), /system prompt built duration_ms=\d+/u);
     assert.doesNotMatch(entries.join("\n"), /private instruction|nested instruction/u);
@@ -32,7 +32,7 @@ test("instruction diagnostics count scanned directories without changing the pro
   }
 });
 
-test("instruction diagnostics report when the file cap stops the scan", () => {
+test("instruction discovery does not scan nested directories at startup", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-discovery-cap-"));
   try {
     for (let index = 0; index < 105; index++) {
@@ -42,8 +42,10 @@ test("instruction diagnostics report when the file cap stops the scan", () => {
     }
     const entries = [];
     const result = buildSystemPrompt(new Workspace(root), undefined, { debug: (line) => entries.push(line) });
-    assert.match(result, /discovery capped at 100 files/u);
-    assert.match(entries.join("\n"), /instruction discovery finished directories=102 queued=4 files=100 unreadable=0 capped=true/u);
+    assert.doesNotMatch(result, /rule 0/u);
+    const match = /instruction discovery finished directories=(\d+) files=\d+/u.exec(entries.join("\n"));
+    assert.ok(match);
+    assert.ok(Number(match[1]) < 105);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

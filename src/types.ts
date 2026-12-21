@@ -29,6 +29,8 @@ export interface WireMessage {
   content: WireContent;
   /** Internal provenance for tool images represented as user messages to providers. */
   origin?: "tool";
+  /** Internal instruction provenance; never sent to a model provider. */
+  loadedInstructionPaths?: string[];
   tool_calls?: WireToolCall[];
   tool_call_id?: string;
   reasoning_items?: unknown[];
@@ -88,6 +90,8 @@ export interface ToolDescriptor {
 export interface ToolResult {
   output: string;
   isError: boolean;
+  /** Workspace paths surfaced by a search, for instruction discovery. */
+  instructionTargets?: string[];
   rawOutput?: unknown;
   acpContent?: ToolContent[];
 }

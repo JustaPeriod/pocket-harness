@@ -1,16 +1,11 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 
 import {
   discoverSkills,
   type SkillInfo,
 } from "./extensibility.js";
-import {
-  isIgnored,
-  readIgnoreFileSync,
-  readRulesForDirectorySync,
-  type IgnoreRule,
-} from "./gitignore.js";
 import type { ClientSystemPrompt } from "./types.js";
 import { detectShell } from "./tools.js";
 import type { Workspace } from "./workspace.js";
@@ -23,22 +18,18 @@ export interface BuildSystemPromptOptions {
 }
 
 const MAX_AGENTS_FILE_CHARS = 24_000;
-const MAX_AGENTS_FILES = 100;
-const MAX_AGENTS_DEPTH = 12;
-const SKIP_INSTRUCTION_DIRS = new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  "build",
-  ".next",
-  ".turbo",
-  ".cache",
-  "coverage",
-]);
+export function instructionPathKey(target: string): string {
+  const resolved = canonicalPath(target);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function samePath(a: string, b: string): boolean {
+  return instructionPathKey(a) === instructionPathKey(b);
+}
 
 function canonicalPath(target: string): string {
   try {
-    return fs.realpathSync(target);
+    return fs.realpathSync.native(target);
   } catch {
     return path.resolve(target);
   }
@@ -55,12 +46,22 @@ function readOneAgentsFile(filePath: string): string | undefined {
   }
 }
 
-interface InstructionQueueItem {
-  root: string;
-  directory: string;
-  relativeDirectory: string;
-  depth: number;
-  rules: readonly IgnoreRule[];
+function pathWithin(candidate: string, root: string): boolean {
+  const relative = path.relative(root, candidate);
+  return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+function instructionAncestors(root: string): string[] {
+  const home = canonicalPath(os.homedir());
+  const withinHome = pathWithin(root, home);
+  const directories: string[] = [];
+  for (let current = root; ; current = path.dirname(current)) {
+    directories.push(current);
+    if ((withinHome && samePath(current, home)) || fs.existsSync(path.join(current, ".git"))) break;
+    const parent = path.dirname(current);
+    if (parent === current || (!withinHome && parent === path.parse(current).root)) break;
+  }
+  return directories.reverse();
 }
 
 function readAgentsInstructions(
@@ -69,125 +70,89 @@ function readAgentsInstructions(
   onInstructionPaths?: (paths: string[]) => void,
 ): string | undefined {
   const started = performance.now();
-  let unreadableDirectories = 0;
-  let directoriesScanned = 0;
   debug?.(`Performance: instruction discovery started roots=${workspace.roots.length}`);
-  const files: Array<{ label: string; text: string }> = [];
-  let discoveryTruncated = false;
-  const seenFiles = new Set<string>();
-  const visitedDirs = new Set<string>();
-  const queue: InstructionQueueItem[] = [];
-
+  const seen = new Set<string>();
+  const files: Array<{ label: string; path: string; text: string }> = [];
+  let directoriesScanned = 0;
   for (const root of workspace.roots) {
-    const resolvedRoot = canonicalPath(root);
-    if (visitedDirs.has(resolvedRoot)) continue;
-    visitedDirs.add(resolvedRoot);
-    const rules: IgnoreRule[] = [
-      ...readIgnoreFileSync(path.join(root, ".git", "info", "exclude"), ""),
-      ...readRulesForDirectorySync(root, ""),
-    ];
-    queue.push({ root, directory: root, relativeDirectory: "", depth: 0, rules });
-  }
-
-  for (let head = 0; head < queue.length; head += 1) {
-    if (debug !== undefined && head > 0 && head % 10000 === 0) {
-      debug(`Performance: instruction discovery progress directories=${head} queued=${queue.length - head} files=${files.length} elapsed_ms=${Math.round(performance.now() - started)}`);
+    for (const directory of instructionAncestors(root)) {
+      const file = path.join(directory, "AGENTS.md");
+      const canonical = canonicalPath(file);
+      const key = instructionPathKey(canonical);
+      if (seen.has(key) || !pathWithin(canonical, canonicalPath(directory))) continue;
+      seen.add(key);
+      directoriesScanned++;
+      const text = readOneAgentsFile(file);
+      if (text === undefined) continue;
+      const label = directory === workspace.cwd ? "AGENTS.md" : file.split(path.sep).join("/");
+      files.push({ label, path: canonical, text });
     }
-    const item = queue[head]!;
-    directoriesScanned++;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(item.directory, { withFileTypes: true });
-    } catch {
-      unreadableDirectories++;
-      continue;
-    }
-    entries.sort((left, right) => {
-      if (left.name === "AGENTS.md") return -1;
-      if (right.name === "AGENTS.md") return 1;
-      return left.name.localeCompare(right.name);
-    });
-    for (const entry of entries) {
-      const fullPath = path.join(item.directory, entry.name);
-      if (entry.isFile() && entry.name === "AGENTS.md") {
-        const resolvedFile = canonicalPath(fullPath);
-        if (seenFiles.has(resolvedFile)) continue;
-        const text = readOneAgentsFile(fullPath);
-        if (text !== undefined) {
-          if (files.length >= MAX_AGENTS_FILES) {
-            discoveryTruncated = true;
-            break;
-          }
-          seenFiles.add(resolvedFile);
-          const label =
-            item.root === workspace.cwd
-              ? path.relative(workspace.cwd, fullPath).split(path.sep).join("/") || "AGENTS.md"
-              : fullPath.split(path.sep).join("/");
-          files.push({ label, text });
-        }
-      } else if (entry.isDirectory()) {
-        if (SKIP_INSTRUCTION_DIRS.has(entry.name)) continue;
-        const childRelative =
-          item.relativeDirectory.length === 0
-            ? entry.name
-            : `${item.relativeDirectory}/${entry.name}`;
-        // Check .gitignore on directories only so a gitignored personal AGENTS.md is still read.
-        if (isIgnored(item.rules, childRelative, true)) continue;
-        if (item.depth >= MAX_AGENTS_DEPTH) {
-          continue;
-        }
-        const resolvedDir = canonicalPath(fullPath);
-        if (visitedDirs.has(resolvedDir)) continue;
-        visitedDirs.add(resolvedDir);
-        const childRules = [
-          ...item.rules,
-          ...readRulesForDirectorySync(fullPath, childRelative),
-        ];
-        queue.push({
-          root: item.root,
-          directory: fullPath,
-          relativeDirectory: childRelative,
-          depth: item.depth + 1,
-          rules: childRules,
-        });
-      }
-    }
-    if (discoveryTruncated) break;
-  }
-  debug?.(`Performance: instruction discovery finished directories=${directoriesScanned} queued=${queue.length - directoriesScanned} files=${files.length} unreadable=${unreadableDirectories} capped=${discoveryTruncated} duration_ms=${Math.round(performance.now() - started)}`);
-  if (files.length === 0) {
-    onInstructionPaths?.([]);
-    return undefined;
   }
   const sections: string[] = [];
   const includedPaths: string[] = [];
   let total = 0;
   for (const file of files) {
-    const section =
-      files.length === 1 && file.label === "AGENTS.md"
-        ? file.text
-        : `### ${file.label}\n${file.text}`;
+    const section = files.length === 1 && file.label === "AGENTS.md" ? file.text : `### ${file.label}\n${file.text}`;
     const remaining = MAX_AGENTS_FILE_CHARS - total;
-    if (remaining <= 0) {
-      sections.push("...(AGENTS.md instructions truncated)");
-      break;
-    }
-    includedPaths.push(file.label);
+    if (remaining <= 0) break;
     if (section.length <= remaining) {
       sections.push(section);
+      includedPaths.push(file.path);
       total += section.length;
     } else {
       sections.push(`${section.slice(0, Math.max(0, remaining - 40))}\n...(AGENTS.md instructions truncated)`);
+      // A file larger than the entire budget cannot be loaded in full later.
+      // Files cut short only because earlier files used the budget can be retried.
+      if (section.length > MAX_AGENTS_FILE_CHARS && remaining > MAX_AGENTS_FILE_CHARS / 2) includedPaths.push(file.path);
       break;
     }
   }
   onInstructionPaths?.(includedPaths);
-  if (discoveryTruncated) {
-    sections.push(
-      `...(AGENTS.md discovery capped at ${MAX_AGENTS_FILES} files)`,
-    );
+  debug?.(`Performance: instruction discovery finished directories=${directoriesScanned} files=${files.length} duration_ms=${Math.round(performance.now() - started)}`);
+  return sections.length === 0 ? undefined : sections.join("\n\n");
+}
+
+/** Find nested instructions applicable to a successfully accessed workspace path. */
+export function discoverNestedInstructions(workspace: Workspace, target: string, includeRoot = false, includeTarget = false, skipPaths?: ReadonlySet<string>): Array<{ path: string; text: string }> {
+  const resolved = workspace.resolve(target, "read");
+  let directory = resolved;
+  try {
+    if (!fs.statSync(resolved).isDirectory()) directory = path.dirname(resolved);
+  } catch {
+    // A new file may not exist yet, but its parent instructions still apply.
+    directory = path.dirname(resolved);
+    while (!fs.existsSync(directory)) {
+      const parent = path.dirname(directory);
+      if (samePath(parent, directory)) return [];
+      directory = parent;
+    }
   }
-  return sections.join("\n\n");
+  // Prefer the most specific workspace root; callers can request that root as well.
+  const roots = workspace.roots.filter((root) => pathWithin(directory, root)).sort((a, b) => b.length - a.length).slice(0, 1);
+  const seen = new Set<string>();
+  const files: Array<{ path: string; text: string }> = [];
+  for (const root of roots) {
+    const directories: string[] = [];
+    for (let current = directory; pathWithin(current, root); current = path.dirname(current)) {
+      const atRoot = samePath(current, root);
+      if (atRoot && !includeRoot) break;
+      directories.push(current);
+      if (atRoot) break;
+    }
+    // Startup can run out of budget before reaching an ancestor of an extra root.
+    // Revisit those same bounded ancestors when a file under that root is accessed.
+    if (includeRoot) directories.push(...instructionAncestors(root).reverse().slice(1));
+    for (const current of directories) {
+      const file = canonicalPath(path.join(current, "AGENTS.md"));
+      const key = instructionPathKey(file);
+      if (!seen.has(key) && !skipPaths?.has(key) && pathWithin(file, canonicalPath(current)) && (includeTarget || !samePath(file, resolved))) {
+        seen.add(key);
+        const text = readOneAgentsFile(file);
+        if (text !== undefined) files.push({ path: file, text });
+      }
+    }
+  }
+  return files.reverse();
 }
 
 function formatSkillIndex(skills: readonly SkillInfo[]): string[] {

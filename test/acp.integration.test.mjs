@@ -987,7 +987,9 @@ test("ACP token usage reports measured model calls only to opted-in clients and 
     params.clientCapabilities.subagents = {};
     await client.request("initialize", params);
     const parent = await client.request("session/new", { cwd: workspace, mcpServers: [] });
-    await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "Create hello.txt" }] });
+    const firstTurn = await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "Create hello.txt" }] });
+    assert.equal(firstTurn.stopReason, "end_turn");
+    assert.deepEqual(firstTurn.usage, { totalTokens: 240, inputTokens: 200, outputTokens: 40, cachedReadTokens: 128 });
     const usage = client.notifications.filter((entry) => entry.params?.update?.sessionUpdate === "token_usage");
     assert.equal(usage.length, 2);
     for (const entry of usage) {
@@ -996,9 +998,18 @@ test("ACP token usage reports measured model calls only to opted-in clients and 
       assert.deepEqual(entry.params.update.usage, { totalTokens: 120, inputTokens: 100, outputTokens: 20, cachedReadTokens: 64 });
     }
     const beforeChild = client.notifications.length;
-    await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "Delegate child" }] });
+    const secondTurn = await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "Delegate child" }] });
+    assert.equal(secondTurn.stopReason, "end_turn");
     const childEvents = client.notifications.slice(beforeChild);
     const childId = childEvents.find((entry) => entry.params?.update?.sessionUpdate === "subagent_update").params.update.sessionId;
+    const secondTurnUsageCount = childEvents.filter((entry) => entry.params?.update?.sessionUpdate === "token_usage").length;
+    assert.ok(secondTurnUsageCount >= 2);
+    assert.deepEqual(secondTurn.usage, {
+      totalTokens: 120 * secondTurnUsageCount,
+      inputTokens: 100 * secondTurnUsageCount,
+      outputTokens: 20 * secondTurnUsageCount,
+      cachedReadTokens: 64 * secondTurnUsageCount,
+    });
     assert.ok(childEvents.some((entry) => entry.params?.sessionId === childId && entry.params.update.sessionUpdate === "token_usage"));
     assert.ok(childEvents.some((entry) => entry.params?.sessionId === parent.sessionId && entry.params.update.sessionUpdate === "token_usage"));
     await client.request("session/close", { sessionId: parent.sessionId });
@@ -1008,7 +1019,9 @@ test("ACP token usage reports measured model calls only to opted-in clients and 
     legacy = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
     await legacy.request("initialize", t3InitializeParams());
     const oldSession = await legacy.request("session/new", { cwd: workspace, mcpServers: [] });
-    await legacy.request("session/prompt", { sessionId: oldSession.sessionId, prompt: [{ type: "text", text: "Create hello.txt" }] });
+    const oldTurn = await legacy.request("session/prompt", { sessionId: oldSession.sessionId, prompt: [{ type: "text", text: "Create hello.txt" }] });
+    assert.equal(oldTurn.stopReason, "end_turn");
+    assert.deepEqual(oldTurn.usage, { totalTokens: 240, inputTokens: 200, outputTokens: 40, cachedReadTokens: 128 });
     assert.equal(legacy.notifications.some((entry) => entry.params?.update?.sessionUpdate === "token_usage"), false);
   } finally {
     await legacy?.close();
@@ -1028,14 +1041,117 @@ test("ACP token usage includes model calls made for MCP sampling", async () => {
     await client.request("initialize", params);
     const mcpServers = [{ name: "rich", command: process.execPath, args: [path.join(ROOT, "test", "fixtures", "fake-mcp-rich-server.mjs")], env: [] }];
     const { sessionId } = await client.request("session/new", { cwd: workspace, mcpServers });
-    await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Sample via MCP" }] });
+    const sampleTurn = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Sample via MCP" }] });
+    assert.equal(sampleTurn.stopReason, "end_turn");
     assert.ok(model.calls.some((call) => call.tools === undefined && lastUserText(call) === "MCP sample"));
     const usage = client.notifications.filter((entry) => entry.params?.sessionId === sessionId && entry.params.update?.sessionUpdate === "token_usage");
     assert.equal(usage.length, 2);
     assert.deepEqual(usage[1].params.update.usage, { totalTokens: 120, inputTokens: 100, outputTokens: 20, cachedReadTokens: 64 });
+    assert.deepEqual(sampleTurn.usage, { totalTokens: 240, inputTokens: 200, outputTokens: 40, cachedReadTokens: 128 });
   } finally {
     await client.close();
     await model.close();
+  }
+});
+
+test("ACP PromptResponse.usage returns partial usage on cancellation and omits usage when unavailable", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-prompt-usage-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-prompt-usage-data-"));
+  let callIndex = 0;
+  let releaseSecondCall;
+  let secondCallStarted;
+  const secondCallReady = new Promise((resolve) => {
+    secondCallStarted = resolve;
+  });
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      if (req.method === "GET" && req.url?.endsWith("/models")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "fake-model", context_length: 100000 }] }));
+        return;
+      }
+      callIndex += 1;
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+      if (callIndex === 1) {
+        // Turn 1: provider omits prompt/completion tokens
+        res.write(`data: ${JSON.stringify({ id: "c1", model: "fake-model", choices: [{ index: 0, delta: { role: "assistant", content: "No usage" }, finish_reason: null }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ id: "c1", model: "fake-model", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      if (callIndex === 2) {
+        // Turn 2 step 1: tool call with usage including reasoning and cache write tokens
+        res.write(`data: ${JSON.stringify({
+          id: "c2",
+          model: "fake-model",
+          choices: [{
+            index: 0,
+            delta: {
+              role: "assistant",
+              tool_calls: [{ index: 0, id: "tc_1", type: "function", function: { name: "list_dir", arguments: "{}" } }],
+            },
+            finish_reason: null,
+          }],
+        })}\n\n`);
+        res.write(`data: ${JSON.stringify({
+          id: "c2",
+          model: "fake-model",
+          choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+          usage: {
+            prompt_tokens: 150,
+            completion_tokens: 45,
+            total_tokens: 195,
+            prompt_tokens_details: { cached_tokens: 50, cache_creation_tokens: 20 },
+            completion_tokens_details: { reasoning_tokens: 15 },
+          },
+        })}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      // Turn 2 step 2: hang until cancelled
+      secondCallStarted();
+      new Promise((resolve) => {
+        releaseSecondCall = resolve;
+      }).then(() => {
+        if (!res.writableEnded) res.end();
+      });
+      req.on("close", () => releaseSecondCall?.());
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  const client = new AcpClient({ ...serverEnvironment(baseUrl, dataDir), POCKET_HARNESS_API_STYLE: "chat" });
+  try {
+    await client.request("initialize", t3InitializeParams());
+    const { sessionId } = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+
+    const noUsageTurn = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "first" }] });
+    assert.equal(noUsageTurn.stopReason, "end_turn");
+    assert.equal(noUsageTurn.usage, undefined);
+
+    const cancelPromise = client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "second" }] });
+    await secondCallReady;
+    client.notify("session/cancel", { sessionId });
+    const cancelledTurn = await cancelPromise;
+    assert.equal(cancelledTurn.stopReason, "cancelled");
+    assert.deepEqual(cancelledTurn.usage, {
+      totalTokens: 195,
+      inputTokens: 150,
+      outputTokens: 45,
+      cachedReadTokens: 50,
+      cachedWriteTokens: 20,
+      thoughtTokens: 15,
+    });
+  } finally {
+    releaseSecondCall?.();
+    await client.close();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
 

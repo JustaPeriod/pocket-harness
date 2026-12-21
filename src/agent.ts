@@ -75,7 +75,7 @@ import {
 } from "./llm.js";
 import { limitToolName, sanitizeToolName, uniqueModelToolName } from "./mcp.js";
 import { writeDebugLog } from "./debugLog.js";
-import { buildSystemPrompt } from "./prompt.js";
+import { buildSystemPrompt, discoverNestedInstructions, instructionPathKey } from "./prompt.js";
 import { SessionAttachmentLimitError, SessionStore, type CacheUsage, type PersistedSubagentState, type SessionSummary, type StoredCursor, type StoredSession, type TranscriptEntry } from "./sessionStore.js";
 import {
   MAX_ACP_TEXT_CHARS,
@@ -241,6 +241,7 @@ export interface AgentSession {
   tokenUsage?: TokenUsage;
   activePrompts?: number;
   pendingTokenUsagePersist?: boolean;
+  isBackgroundSubagent?: boolean;
   deleted?: boolean;
 }
 
@@ -1408,6 +1409,52 @@ export class HarnessCore {
         }
 
         const toolCalls = result.toolCalls;
+        // Only suppress instructions that are still present in model-visible history.
+        // A later access reloads them after compaction removes the original result.
+        const seenInstructions = new Set((session.instructionPaths ?? []).map(instructionPathKey));
+        for (const message of session.messages) {
+          if (message.role !== "tool") continue;
+          if (!Array.isArray(message.loadedInstructionPaths)) continue;
+          for (const instruction of message.loadedInstructionPaths) {
+            if (typeof instruction === "string") seenInstructions.add(instructionPathKey(instruction));
+          }
+        }
+        const collectInstructions = (targets: readonly string[], includeTarget = false): { text: string; paths: string[] } => {
+          const sections: string[] = [];
+          const paths: string[] = [];
+          const candidates: Array<{ path: string; text: string }> = [];
+          const pending = new Set(seenInstructions);
+          let remaining = 24_000;
+          for (const target of targets) {
+            for (const item of discoverNestedInstructions(session.workspace, target, true, includeTarget, pending)) {
+              const key = instructionPathKey(item.path);
+              if (pending.has(key)) continue;
+              pending.add(key);
+              candidates.push(item);
+            }
+          }
+          for (const item of candidates) {
+            const heading = `Instructions from ${item.path}:\n`;
+            const available = remaining - heading.length - 2;
+            if (item.text.length > available) continue;
+            sections.push(`${heading}${item.text}`);
+            remaining -= heading.length + item.text.length + 2;
+            paths.push(item.path);
+            seenInstructions.add(instructionPathKey(item.path));
+          }
+          // A single oversized instruction cannot fit in any future result; show a
+          // bounded prefix rather than repeatedly deferring the same operation.
+          if (sections.length === 0 && candidates.length > 0) {
+            const item = candidates[0]!;
+            const heading = `Instructions from ${item.path}:\n`;
+            const note = "\n...(instructions truncated to fit the context budget)";
+            const available = Math.max(0, remaining - heading.length - note.length - 2);
+            sections.push(`${heading}${item.text.slice(0, available)}${note}`);
+            paths.push(item.path);
+            seenInstructions.add(instructionPathKey(item.path));
+          }
+          return { text: sections.join("\n\n"), paths };
+        };
         let cancelledDuringTools = false;
         const returnedImages: Array<{ toolName: string; images: WireImage[] }> = [];
         // Reserve images as parallel calls finish, before any of them can emit
@@ -1426,7 +1473,7 @@ export class HarnessCore {
         const executeOneToolCall = async (
           call: LlmToolCall,
           callSignal: AbortSignal,
-        ): Promise<{ output: string; images: WireImage[]; cancelled: boolean }> => {
+        ): Promise<{ output: string; images: WireImage[]; cancelled: boolean; instructionTargets?: string[]; loadedInstructionPaths?: string[] }> => {
           if (callSignal.aborted) {
             return {
               output: "Error: Cancelled by the user before this tool ran.",
@@ -1439,6 +1486,9 @@ export class HarnessCore {
           let toolOutcome = "returned";
           if (this.config.debug) host.debug?.(`Performance: tool started session=${session.id} tool=${call.name} call=${call.id}`);
           try {
+            const toolMetadata: { success?: boolean; instructionTargets?: string[]; loadedInstructionPaths?: string[]; beforeEdit?: (descriptor: ToolDescriptor) => { text: string; paths: string[] } } = {
+              beforeEdit: (descriptor) => collectInstructions((descriptor.locations ?? []).map((location) => location.path), true),
+            };
             const output = await this.runToolCall(
               session,
               call,
@@ -1447,8 +1497,9 @@ export class HarnessCore {
               pendingImages,
               reservedToolImages,
               stepBindings,
+              toolMetadata,
             );
-            return { output, images: pendingImages, cancelled: false };
+            return { output, images: pendingImages, cancelled: false, ...(toolMetadata.success ? { instructionTargets: toolMetadata.instructionTargets ?? [] } : {}), ...(toolMetadata.loadedInstructionPaths === undefined ? {} : { loadedInstructionPaths: toolMetadata.loadedInstructionPaths }) };
           } catch (error) {
             toolOutcome = callSignal.aborted || error instanceof CancelledWithOutputError ? "cancelled" : "failed";
             if (error instanceof CancelledWithOutputError) {
@@ -1487,7 +1538,7 @@ export class HarnessCore {
             break;
           }
 
-          let outcomes: Array<{ output: string; images: WireImage[]; cancelled: boolean }>;
+          let outcomes: Array<{ output: string; images: WireImage[]; cancelled: boolean; instructionTargets?: string[]; loadedInstructionPaths?: string[] }>;
           if (batch.kind !== "sequential" && batch.calls.length > 1) {
             outcomes = new Array(batch.calls.length);
             const batchController = new AbortController();
@@ -1534,10 +1585,25 @@ export class HarnessCore {
           for (let index = 0; index < batch.calls.length; index++) {
             const call = batch.calls[index]!;
             const outcome = outcomes[index]!;
+            if (!outcome.cancelled && outcome.instructionTargets !== undefined && ["read_file", "list_dir", "search_files", "glob"].includes(call.name)) {
+              try {
+                const args = parseToolArguments(call.arguments);
+                const target = typeof args.path === "string" ? args.path : ".";
+                const guidance = collectInstructions([target, ...outcome.instructionTargets]);
+                if (guidance.paths.length > 0) {
+                  const budget = Math.max(0, MAX_MODEL_OUTPUT_CHARS - guidance.text.length - 2);
+                  outcome.output = `${truncateMiddle(outcome.output, budget)}\n\n${guidance.text}`;
+                  outcome.loadedInstructionPaths = guidance.paths;
+                }
+              } catch (error) {
+                host.debug?.(`Could not discover nested instructions: ${errorMessage(error)}`);
+              }
+            }
             session.messages.push({
               role: "tool",
               tool_call_id: call.id,
               content: outcome.output,
+              ...(outcome.loadedInstructionPaths === undefined ? {} : { loadedInstructionPaths: outcome.loadedInstructionPaths }),
             });
             if (outcome.images.length > 0) {
               returnedImages.push({ toolName: call.name, images: outcome.images });
@@ -2253,7 +2319,8 @@ export class HarnessCore {
       const saving = tokens - estimateTokens(placeholder);
       if (saving < minSavings) continue;
       this.appendArchivedMessages(session, [message]);
-      session.messages[candidate.index] = { ...message, content: placeholder };
+      const { loadedInstructionPaths: _loadedInstructionPaths, ...prunedMessage } = message;
+      session.messages[candidate.index] = { ...prunedMessage, content: placeholder };
       this.clearProviderMeasurement(session);
       localEstimate = Math.max(0, localEstimate - saving);
       estimate = usingProviderEstimate
@@ -2338,7 +2405,7 @@ export class HarnessCore {
     session: AgentSession,
     request: unknown,
     signal: AbortSignal,
-    onUsage?: (result: LlmResult) => Promise<void>,
+    onUsage?: (result: LlmResult, meta: { background: boolean }) => Promise<void>,
     callerSessionId?: string,
   ): Promise<Record<string, unknown>> {
     const record = isPlainRecord(request) ? request : {};
@@ -2367,13 +2434,19 @@ export class HarnessCore {
       ...(requestedMaxTokens === undefined ? {} : { maxTokens: requestedMaxTokens }),
     };
     const targetSession = this.resolveMcpSamplingSession(session, callerSessionId);
+    const background =
+      callerSessionId === undefined
+        ? true
+        : callerSessionId === session.id
+          ? false
+          : targetSession === session || targetSession.isBackgroundSubagent === true;
     const result = await streamChatCompletion(config, messages, [], signal, () => {});
     const usage = toTokenUsage(result.usage);
     this.recordTokenUsage(targetSession, usage, { persist: true });
     if (targetSession !== session) {
       this.recordTokenUsage(session, usage, { persist: true });
     }
-    await onUsage?.(result);
+    await onUsage?.(result, { background });
     return {
       role: "assistant",
       content: { type: "text", text: result.content },
@@ -4032,6 +4105,7 @@ export class HarnessCore {
     entry.controller = runController;
     entry.runPromise = runDone;
     this.runningSubagentIds.set(child.id, runDone);
+    child.isBackgroundSubagent = options.background === true;
     (session.activeSubagents ??= new Set()).add(child);
     this.persistSubagentState(session, entry);
 
@@ -4080,7 +4154,11 @@ export class HarnessCore {
             emit: async (event) => {
               if (session.deleted === true || session.backgroundWorkCancelled === true || child.deleted === true) return;
               try {
-                await exposedChild!.host.emit(event);
+                await exposedChild!.host.emit(
+                  options.background && event.type === "token_usage"
+                    ? { ...event, background: true }
+                    : event,
+                );
               } catch {
                 if (!options.background) throw new Error("Failed to emit subagent event.");
               }
@@ -4734,6 +4812,7 @@ export class HarnessCore {
     pendingImages: WireImage[],
     reservedImages: WireImage[],
     stepBindings?: readonly McpToolBinding[],
+    toolMetadata?: { success?: boolean; instructionTargets?: string[]; loadedInstructionPaths?: string[]; beforeEdit?: (descriptor: ToolDescriptor) => { text: string; paths: string[] } },
   ): Promise<string> {
     const isBuiltinTool = TOOL_DEFINITIONS.some((tool) => tool.function.name === call.name);
     const mcpBinding = isBuiltinTool
@@ -4847,6 +4926,15 @@ export class HarnessCore {
       rawInput: descriptor.rawInput,
       ...(locations === undefined ? {} : { locations }),
     });
+
+    if (["write_file", "edit_file", "edit_batch", "apply_patch"].includes(descriptor.name) && toolMetadata?.beforeEdit !== undefined) {
+      const guidance = toolMetadata.beforeEdit(descriptor);
+      if (guidance.paths.length > 0) {
+        toolMetadata.loadedInstructionPaths = guidance.paths;
+        await host.emit({ type: "tool_call_update", toolCallId: call.id, status: "failed", content: textUpdate("Instructions loaded. Review them before retrying this edit.") });
+        return `Instructions must be considered before this edit. Review them and retry the tool call.\n\n${guidance.text}`;
+      }
+    }
 
     if (
       descriptor.name === "ask_user" ||
@@ -4996,6 +5084,10 @@ export class HarnessCore {
         };
       }
       const status = result.isError ? "failed" : "completed";
+      if (toolMetadata !== undefined && !result.isError) {
+        toolMetadata.success = true;
+        toolMetadata.instructionTargets = result.instructionTargets;
+      }
       if (descriptor.name === "skill" && !result.isError) {
         const raw = result.rawOutput as { id?: unknown; path?: unknown } | undefined;
         if (typeof raw?.id === "string" && typeof raw?.path === "string") {
