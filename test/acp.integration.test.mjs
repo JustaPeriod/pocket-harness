@@ -2065,7 +2065,7 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
     assert.ok(compactUsage.params.update.used < 65536);
     const summarizerCall = model.calls.at(-1);
     assert.equal(summarizerCall.tools, undefined);
-    assert.match(summarizerCall.messages[0].content, /working summary of a coding-agent conversation/);
+    assert.match(summarizerCall.messages[0].content, /working summary of an agent conversation/);
     const compactInput = summarizerCall.messages.at(-1).content;
     assert.match(compactInput, /Create hello\.txt/);
     assert.match(compactInput, /thread-123/);

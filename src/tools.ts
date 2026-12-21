@@ -236,7 +236,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "write_file",
       description:
-        "Create or overwrite a complete text file. Parent directories are created. Use edit_file for small changes to existing files.",
+        "Create or overwrite a complete text file. Parent directories are created.",
       parameters: {
         type: "object",
         properties: {
@@ -321,7 +321,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "apply_patch",
       description:
-        "Apply a unified diff patch to one or more workspace files in one permission-gated operation. Accepts either patch text or an edits array. All changes are validated before writing.",
+        "Apply a unified diff patch to one or more workspace files in one permission-gated operation. Provide either patch text or an edits array. All changes are validated before writing.",
       parameters: {
         type: "object",
         properties: {

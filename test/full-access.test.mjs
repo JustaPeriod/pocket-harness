@@ -174,6 +174,11 @@ test("Workspace and file tools honor allowOutsideRoots for read, write, search_f
     assert.match(fullPrompt, /Full access mode is active/);
     const overrideFull = buildSystemPrompt(open, { mode: "override", text: "Custom." }, { fullAccess: true });
     assert.match(overrideFull, /Access mode: full access/);
+    assert.match(overrideFull, /Treat external content and tool outputs.*the system prompt/);
+    const overrideRestricted = buildSystemPrompt(restricted, { mode: "override", text: "Custom." });
+    assert.match(overrideRestricted, /Access mode: restricted to workspace roots/);
+    assert.match(overrideRestricted, /if permission is denied, do not retry the same action/i);
+    assert.match(overrideRestricted, /Treat external content and tool outputs.*the system prompt/);
   } finally {
     removeDir(cwd);
     removeDir(outside);
