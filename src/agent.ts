@@ -246,6 +246,7 @@ export interface AgentSession {
   trailingSystemDisabled?: boolean;
   promptCacheKeyDisabled?: boolean;
   responsesChainingDisabled?: boolean;
+  fullAccessToggledMidSession?: boolean;
   lastCacheUsage?: CacheUsage;
   tokenUsage?: TokenUsage;
   activePrompts?: number;
@@ -1102,17 +1103,22 @@ export class HarnessCore {
     }
     session.fullAccess = fullAccess;
     session.workspace.allowOutsideRoots = fullAccess;
-    session.systemPrompt = buildSystemPrompt(session.workspace, session.clientSystemPrompt, {
-      ...(session.disabledTools === undefined ? {} : { disabledTools: session.disabledTools }),
-      fullAccess,
-      debug: this.performanceLogger(),
-      onInstructionPaths: (paths) => {
-        session.instructionPaths = paths;
-      },
-      onSkills: (skills) => {
-        session.discoveredSkills = skills;
-      },
-    });
+    if (session.messages.length === 0) {
+      session.fullAccessToggledMidSession = undefined;
+      session.systemPrompt = buildSystemPrompt(session.workspace, session.clientSystemPrompt, {
+        ...(session.disabledTools === undefined ? {} : { disabledTools: session.disabledTools }),
+        fullAccess,
+        debug: this.performanceLogger(),
+        onInstructionPaths: (paths) => {
+          session.instructionPaths = paths;
+        },
+        onSkills: (skills) => {
+          session.discoveredSkills = skills;
+        },
+      });
+    } else {
+      session.fullAccessToggledMidSession = true;
+    }
     for (const child of session.activeSubagents ?? []) {
       this.setSessionFullAccess(child, fullAccess);
     }
@@ -1407,7 +1413,13 @@ export class HarnessCore {
               ? baseCallConfig
               : { ...baseCallConfig, sendPromptCacheKey: false };
           const compactionLiveState = formatPostCompactionLiveState(session.historySummary, summaryCtx);
-          const liveState = compactionLiveState ?? this.formatUnreadSubagentNotice(session, summaryCtx.subagents);
+          const baseLiveState =
+            compactionLiveState ?? this.formatUnreadSubagentNotice(session, summaryCtx.subagents);
+          const accessModeLiveState = this.formatAccessModeLiveState(session);
+          const liveState =
+            baseLiveState !== undefined && accessModeLiveState !== undefined
+              ? `${baseLiveState}\n\n${accessModeLiveState}`
+              : baseLiveState ?? accessModeLiveState;
           const previousLiveState = useResponsesChain
             ? session.providerResponseState?.lastSentLiveState
             : undefined;
@@ -4218,6 +4230,13 @@ export class HarnessCore {
       byId.delete(id);
     }
     return [...byId.values()].sort((left, right) => left.startedAt.localeCompare(right.startedAt));
+  }
+
+  private formatAccessModeLiveState(session: AgentSession): string | undefined {
+    if (session.fullAccessToggledMidSession !== true) return undefined;
+    return session.fullAccess === true
+      ? "Access mode update (supersedes the opening system prompt): Full access mode is now active. File tools can access paths outside the workspace roots, and mutating file calls, shell calls, and plugin tools run without requesting permission."
+      : `Access mode update (supersedes the opening system prompt): Full access mode is now off. File tools are restricted to the workspace roots (${session.workspace.roots.join(", ")}), and mutating file calls, shell calls, and plugin tools that require approval will request permission.`;
   }
 
   private formatUnreadSubagentNotice(

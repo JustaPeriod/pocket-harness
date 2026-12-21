@@ -523,3 +523,59 @@ test("POCKET_HARNESS_FULL_ACCESS env var and CLI --full-access work end to end",
     removeDir(dataDir);
   }
 });
+
+test("toggling full access mid-conversation preserves opening system prompt and appends an access mode update", async () => {
+  const cwd = tempDir("full-access-mid-cwd");
+  const dataDir = tempDir("full-access-mid-data");
+  const seenRequests = [];
+  const model = await startScriptedModel((body) => {
+    seenRequests.push(body);
+    return { content: "ok" };
+  });
+  try {
+    const config = makeConfig(model.baseUrl, dataDir, { fullAccess: false });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(cwd);
+    const host = {
+      emit: async () => {},
+      requestPermission: async () => "allow",
+    };
+
+    assert.equal(await core.prompt(session, { text: "Turn 1" }, host, new AbortController().signal), "end_turn");
+    const initialSystem = seenRequests.at(-1).messages[0].content;
+    assert.doesNotMatch(initialSystem, /Full access mode is active/);
+
+    // Toggle full access ON mid-conversation: opening system prompt stays identical; trailing note carries the update.
+    core.setSessionFullAccess(session, true);
+    assert.equal(session.workspace.allowOutsideRoots, true);
+    assert.equal(session.systemPrompt, initialSystem);
+    assert.equal(await core.prompt(session, { text: "Turn 2" }, host, new AbortController().signal), "end_turn");
+    const afterEnable = seenRequests.at(-1);
+    assert.equal(afterEnable.messages[0].content, initialSystem);
+    assert.equal(afterEnable.messages.at(-1).role, "system");
+    assert.match(afterEnable.messages.at(-1).content, /Full access mode is now active/);
+
+    // Toggle full access back OFF mid-conversation: opening system prompt still stays identical.
+    core.setSessionFullAccess(session, false);
+    assert.equal(session.workspace.allowOutsideRoots, false);
+    assert.equal(await core.prompt(session, { text: "Turn 3" }, host, new AbortController().signal), "end_turn");
+    const afterDisable = seenRequests.at(-1);
+    assert.equal(afterDisable.messages[0].content, initialSystem);
+    assert.equal(afterDisable.messages.at(-1).role, "system");
+    assert.match(afterDisable.messages.at(-1).content, /Full access mode is now off/);
+
+    // Even when trailing system messages are disabled, opening system prompt stays identical and the note goes at the tail.
+    session.trailingSystemDisabled = true;
+    core.setSessionFullAccess(session, true);
+    assert.equal(await core.prompt(session, { text: "Turn 4" }, host, new AbortController().signal), "end_turn");
+    const afterTailFallback = seenRequests.at(-1);
+    assert.equal(afterTailFallback.messages[0].content, initialSystem);
+    assert.equal(afterTailFallback.messages.slice(1).some((m) => m.role === "system"), false);
+    assert.equal(afterTailFallback.messages.at(-1).role, "user");
+    assert.match(afterTailFallback.messages.at(-1).content, /Full access mode is now active/);
+  } finally {
+    await model.close();
+    removeDir(cwd);
+    removeDir(dataDir);
+  }
+});
