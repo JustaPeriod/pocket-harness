@@ -19,7 +19,7 @@ import { writeDebugLog } from "./debugLog.js";
 import { discoverCommands, discoverSkills } from "./extensibility.js";
 import { LlmError, addTokenUsage, normalizeAudioMime, normalizeMimeType, streamChatCompletion, toTokenUsage } from "./llm.js";
 import { McpManager, type McpRoot, type McpServerSpec } from "./mcp.js";
-import { isValidAttachmentData, SessionAttachmentLimitError, SessionNotFoundError, SessionStore, type StoredCursor } from "./sessionStore.js";
+import { isPersistedTranscriptEntry, isValidAttachmentData, SessionAttachmentLimitError, SessionNotFoundError, SessionStore, type StoredCursor, type TranscriptEntry } from "./sessionStore.js";
 import type {
   AgentEvent,
   AgentHost,
@@ -278,6 +278,51 @@ function toPromptResponseUsage(usage: TokenUsage | undefined): acp.Usage | undef
   };
 }
 
+function mergeAdjacentDeltaEvents(previous: AgentEvent, next: AgentEvent): AgentEvent | undefined {
+  if (
+    (previous.type === "message_delta" && next.type === "message_delta") ||
+    (previous.type === "thought_delta" && next.type === "thought_delta")
+  ) {
+    if (previous.messageId !== next.messageId) return undefined;
+    return { ...previous, text: previous.text + next.text };
+  }
+  if (
+    previous.type === "compaction_summary_delta" &&
+    next.type === "compaction_summary_delta" &&
+    previous.compactionId === next.compactionId
+  ) {
+    return { ...previous, text: previous.text + next.text };
+  }
+  if (
+    previous.type === "subagent_event" &&
+    next.type === "subagent_event" &&
+    previous.sessionId === next.sessionId
+  ) {
+    const mergedInner = mergeAdjacentDeltaEvents(previous.event, next.event);
+    if (mergedInner !== undefined) {
+      return { ...previous, event: mergedInner };
+    }
+  }
+  return undefined;
+}
+
+function recordTranscriptEvent(transcript: TranscriptEntry[], event: AgentEvent): void {
+  const last = transcript.at(-1);
+  if (
+    last !== undefined &&
+    last.role === "event" &&
+    last.event !== undefined &&
+    !isPersistedTranscriptEntry(last)
+  ) {
+    const merged = mergeAdjacentDeltaEvents(last.event, event);
+    if (merged !== undefined) {
+      transcript[transcript.length - 1] = { ...last, event: merged };
+      return;
+    }
+  }
+  transcript.push({ id: NodeCrypto.randomUUID(), role: "event", text: "", event: structuredClone(event) });
+}
+
 export function makeAcpHost(
   client: acp.AgentContext,
   sessionId: string,
@@ -315,7 +360,7 @@ export function makeAcpHost(
       const ephemeralUsage = event.type === "token_usage" ||
         (event.type === "subagent_event" && event.event.type === "token_usage");
       if (session !== undefined && !options.replay && event.type !== "usage_update" && !ephemeralUsage) {
-        session.transcript.push({ id: NodeCrypto.randomUUID(), role: "event", text: "", event: structuredClone(event) });
+        recordTranscriptEvent(session.transcript, event);
       }
       switch (event.type) {
         case "token_usage":
@@ -1214,6 +1259,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     mcpActiveSessions.delete(sessionId);
     cursorDeliveries.delete(sessionId);
     mcpManager.closeSession(sessionId);
+    store.releaseSessionSnapshots(sessionId);
     return wasVisible;
   };
 

@@ -110,6 +110,7 @@ const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
 const DEFAULT_LOCK_STALE_MS = 30_000;
 const DEFAULT_JOURNAL_MAX_BYTES = 256 * 1024;
 const DEFAULT_JOURNAL_MAX_RECORDS = 200;
+const MAX_SNAPSHOT_CACHE_SESSIONS = 4;
 const LOCK_POLL_MS = 25;
 const MAX_SESSION_IMAGE_BYTES = 20 * 1024 * 1024;
 export const DEFAULT_MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
@@ -130,6 +131,60 @@ function decodeAttachmentData(data: string): Buffer {
     throw new Error("Attachment data must be nonempty base64.");
   }
   return Buffer.from(data, "base64");
+}
+
+const persistedTranscriptEntries = new WeakSet<object>();
+
+export function isPersistedTranscriptEntry(entry: TranscriptEntry): boolean {
+  return persistedTranscriptEntries.has(entry);
+}
+
+function markLastTranscriptEntryPersisted(transcript: readonly TranscriptEntry[]): void {
+  const last = transcript.at(-1);
+  if (last !== undefined) persistedTranscriptEntries.add(last);
+}
+
+function isMediaPart(part: unknown): boolean {
+  if (part === null || typeof part !== "object" || Array.isArray(part)) return false;
+  const item = part as Record<string, unknown>;
+  return (item.type === "audio" || item.type === "file" || item.type === "image") && typeof item.data === "string";
+}
+
+function eventHasMedia(event: unknown, depth = 0): boolean {
+  if (depth > 20 || event === null || typeof event !== "object" || Array.isArray(event)) return false;
+  const record = event as Record<string, unknown>;
+  if (record.type === "subagent_event") return eventHasMedia(record.event, depth + 1);
+  if (record.type !== "tool_call_update" || !Array.isArray(record.content)) return false;
+  for (const block of record.content) {
+    if (block !== null && typeof block === "object" && !Array.isArray(block)) {
+      const toolContent = block as Record<string, unknown>;
+      if (toolContent.type === "content" && isMediaPart(toolContent.content)) return true;
+    }
+  }
+  return false;
+}
+
+function hasSessionAttachments(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  for (const field of ["messages", "archivedMessages"] as const) {
+    const items = record[field];
+    if (!Array.isArray(items)) continue;
+    for (const message of items) {
+      if (message === null || typeof message !== "object" || Array.isArray(message)) continue;
+      const content = (message as Record<string, unknown>).content;
+      if (Array.isArray(content) && content.some(isMediaPart)) return true;
+    }
+  }
+  if (Array.isArray(record.transcript)) {
+    for (const entry of record.transcript) {
+      if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const item = entry as Record<string, unknown>;
+      if (Array.isArray(item.parts) && item.parts.some(isMediaPart)) return true;
+      if (eventHasMedia(item.event)) return true;
+    }
+  }
+  return false;
 }
 
 /** Transform prompt media, leaving arbitrary tool payloads alone. */
@@ -177,10 +232,28 @@ function mapSessionAttachments<T>(value: T, transform: (data: string) => string)
   return result as T;
 }
 
+interface PrimitiveItemSnapshot {
+  kind: "message" | "transcript" | "delta_event";
+  keyCount: number;
+  a: unknown;
+  b: unknown;
+  c: unknown;
+  d: unknown;
+  e: unknown;
+  fingerprint: string;
+}
+
+interface ArrayFingerprintSnapshots {
+  messages: Array<PrimitiveItemSnapshot | undefined>;
+  archivedMessages: Array<PrimitiveItemSnapshot | undefined>;
+  transcript: Array<PrimitiveItemSnapshot | undefined>;
+}
+
 interface ArrayFingerprints {
   messages: string[];
   archivedMessages: string[];
   transcript: string[];
+  snapshots?: ArrayFingerprintSnapshots;
 }
 
 interface JournalArrayPatch {
@@ -698,31 +771,226 @@ class LargeStringFingerprintCache {
   }
 }
 
+function likelyHasLargeString(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return typeof value === "string" && value.length >= 65_536;
+  }
+  const record = value as Record<string, unknown>;
+  if (typeof record.content === "string" && record.content.length >= 65_536) return true;
+  if (Array.isArray(record.content)) {
+    for (const part of record.content) {
+      if (part !== null && typeof part === "object") {
+        const p = part as Record<string, unknown>;
+        if ((typeof p.data === "string" && p.data.length >= 65_536) || (typeof p.text === "string" && p.text.length >= 65_536)) {
+          return true;
+        }
+      }
+    }
+  }
+  if (typeof record.text === "string" && record.text.length >= 65_536) return true;
+  if (Array.isArray(record.parts)) {
+    for (const part of record.parts) {
+      if (part !== null && typeof part === "object") {
+        const p = part as Record<string, unknown>;
+        if ((typeof p.data === "string" && p.data.length >= 65_536) || (typeof p.text === "string" && p.text.length >= 65_536)) {
+          return true;
+        }
+      }
+    }
+  }
+  if (record.event !== undefined) return eventHasMedia(record.event);
+  return false;
+}
+
 function itemFingerprint(value: unknown, largeStrings: LargeStringFingerprintCache): string {
   let serialized: string;
   try {
-    serialized = JSON.stringify(value, (_key, item: unknown) => {
+    if (!likelyHasLargeString(value)) {
+      const fast = JSON.stringify(value);
+      if (fast !== undefined && fast.length < 65_536) {
+        return NodeCrypto.createHash("sha256").update("f:").update(fast).digest("hex");
+      }
+    }
+    serialized = "l:" + (JSON.stringify(value, (_key, item: unknown) => {
       if (typeof item !== "string") return item;
       // Tag every string so a literal value cannot impersonate a long-string digest.
       return item.length < 65_536
         ? `s:${item}`
         : `h:${item.length}:${largeStrings.fingerprint(item)}`;
-    }) ?? String(value);
+    }) ?? String(value));
   } catch {
-    serialized = String(value);
+    serialized = `e:${String(value)}`;
   }
   return NodeCrypto.createHash("sha256").update(serialized).digest("hex");
 }
 
-function fingerprintsFor(items: readonly unknown[], largeStrings: LargeStringFingerprintCache): string[] {
-  return items.map((item) => itemFingerprint(item, largeStrings));
+function makePrimitiveSnapshot(value: unknown, fingerprint: string): PrimitiveItemSnapshot | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.role === "string" &&
+    (record.content === null || typeof record.content === "string") &&
+    record.tool_calls === undefined &&
+    record.reasoning_items === undefined &&
+    record.loadedInstructionPaths === undefined &&
+    (record.tool_call_id === undefined || typeof record.tool_call_id === "string") &&
+    (record.origin === undefined || typeof record.origin === "string")
+  ) {
+    const keys = Object.keys(record);
+    let expected = 2;
+    if (record.tool_call_id !== undefined) expected += 1;
+    if (record.origin !== undefined) expected += 1;
+    if (keys.length === expected) {
+      return {
+        kind: "message",
+        keyCount: keys.length,
+        a: record.role,
+        b: record.content,
+        c: record.tool_call_id,
+        d: record.origin,
+        e: undefined,
+        fingerprint,
+      };
+    }
+  }
+  if (
+    typeof record.id === "string" &&
+    typeof record.role === "string" &&
+    typeof record.text === "string" &&
+    record.parts === undefined
+  ) {
+    const keys = Object.keys(record);
+    if (record.event === undefined && keys.length === 3) {
+      return {
+        kind: "transcript",
+        keyCount: 3,
+        a: record.id,
+        b: record.role,
+        c: record.text,
+        d: undefined,
+        e: undefined,
+        fingerprint,
+      };
+    }
+    if (
+      keys.length === 4 &&
+      record.role === "event" &&
+      record.event !== null &&
+      typeof record.event === "object" &&
+      !Array.isArray(record.event)
+    ) {
+      const ev = record.event as Record<string, unknown>;
+      if (
+        (ev.type === "message_delta" || ev.type === "thought_delta") &&
+        typeof ev.messageId === "string" &&
+        typeof ev.text === "string" &&
+        Object.keys(ev).length === 3
+      ) {
+        return {
+          kind: "delta_event",
+          keyCount: 4,
+          a: record.id,
+          b: record.text,
+          c: ev.type,
+          d: ev.messageId,
+          e: ev.text,
+          fingerprint,
+        };
+      }
+    }
+  }
+  return undefined;
 }
 
-function computeFingerprints(session: StoredSession, largeStrings: LargeStringFingerprintCache): ArrayFingerprints {
+function matchesPrimitiveSnapshot(value: unknown, snapshot: PrimitiveItemSnapshot | undefined): boolean {
+  if (snapshot === undefined || value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  if (Object.keys(record).length !== snapshot.keyCount) return false;
+  if (snapshot.kind === "message") {
+    return (
+      record.role === snapshot.a &&
+      record.content === snapshot.b &&
+      record.tool_call_id === snapshot.c &&
+      record.origin === snapshot.d &&
+      record.tool_calls === undefined &&
+      record.reasoning_items === undefined &&
+      record.loadedInstructionPaths === undefined
+    );
+  }
+  if (snapshot.kind === "transcript") {
+    return (
+      record.id === snapshot.a &&
+      record.role === snapshot.b &&
+      record.text === snapshot.c &&
+      record.parts === undefined &&
+      record.event === undefined
+    );
+  }
+  if (
+    record.id !== snapshot.a ||
+    record.role !== "event" ||
+    record.text !== snapshot.b ||
+    record.parts !== undefined ||
+    record.event === null ||
+    typeof record.event !== "object" ||
+    Array.isArray(record.event)
+  ) {
+    return false;
+  }
+  const ev = record.event as Record<string, unknown>;
+  return (
+    Object.keys(ev).length === 3 &&
+    ev.type === snapshot.c &&
+    ev.messageId === snapshot.d &&
+    ev.text === snapshot.e
+  );
+}
+
+function fingerprintsFor(
+  items: readonly unknown[],
+  largeStrings: LargeStringFingerprintCache,
+  previousSnapshots?: readonly (PrimitiveItemSnapshot | undefined)[],
+): { fingerprints: string[]; snapshots: Array<PrimitiveItemSnapshot | undefined> } {
+  const fingerprints = new Array<string>(items.length);
+  const snapshots = new Array<PrimitiveItemSnapshot | undefined>(items.length);
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index];
+    const previous = previousSnapshots?.[index];
+    if (matchesPrimitiveSnapshot(item, previous)) {
+      fingerprints[index] = previous!.fingerprint;
+      snapshots[index] = previous;
+    } else {
+      const fingerprint = itemFingerprint(item, largeStrings);
+      fingerprints[index] = fingerprint;
+      snapshots[index] = makePrimitiveSnapshot(item, fingerprint);
+    }
+  }
+  return { fingerprints, snapshots };
+}
+
+function computeFingerprints(
+  session: StoredSession,
+  largeStrings: LargeStringFingerprintCache,
+  previousSnapshots?: ArrayFingerprintSnapshots,
+): ArrayFingerprints {
+  const messages = fingerprintsFor(session.messages, largeStrings, previousSnapshots?.messages);
+  const archivedMessages = fingerprintsFor(
+    session.archivedMessages ?? [],
+    largeStrings,
+    previousSnapshots?.archivedMessages,
+  );
+  const transcript = fingerprintsFor(session.transcript, largeStrings, previousSnapshots?.transcript);
   return {
-    messages: fingerprintsFor(session.messages, largeStrings),
-    archivedMessages: fingerprintsFor(session.archivedMessages ?? [], largeStrings),
-    transcript: fingerprintsFor(session.transcript, largeStrings),
+    messages: messages.fingerprints,
+    archivedMessages: archivedMessages.fingerprints,
+    transcript: transcript.fingerprints,
+    snapshots: {
+      messages: messages.snapshots,
+      archivedMessages: archivedMessages.snapshots,
+      transcript: transcript.snapshots,
+    },
   };
 }
 
@@ -1473,6 +1741,7 @@ export class SessionStore {
     journalRecords: number,
     generation: number,
   ): void {
+    this.cache.delete(id);
     this.cache.set(id, {
       meta: structuredClone(metaFromSession(state)),
       fingerprints,
@@ -1480,6 +1749,26 @@ export class SessionStore {
       journalRecords,
       generation,
     });
+    let withSnapshots = 0;
+    for (const cached of this.cache.values()) {
+      if (cached.fingerprints.snapshots !== undefined) withSnapshots += 1;
+    }
+    if (withSnapshots > MAX_SNAPSHOT_CACHE_SESSIONS) {
+      for (const cached of this.cache.values()) {
+        if (withSnapshots <= MAX_SNAPSHOT_CACHE_SESSIONS) break;
+        if (cached.fingerprints.snapshots !== undefined) {
+          cached.fingerprints.snapshots = undefined;
+          withSnapshots -= 1;
+        }
+      }
+    }
+  }
+
+  releaseSessionSnapshots(id: string): void {
+    const cached = this.cache.get(id);
+    if (cached !== undefined) {
+      cached.fingerprints.snapshots = undefined;
+    }
   }
 
   private rememberCommittedSave(
@@ -1489,6 +1778,7 @@ export class SessionStore {
     journalRecords: number,
     generation: number,
   ): void {
+    markLastTranscriptEntryPersisted(session.transcript);
     try {
       const signature = this.fileSignature(id);
       this.writeSummary(id, session, signature);
@@ -1607,6 +1897,7 @@ export class SessionStore {
     }
     return this.withLock(id, () => {
       const result = this.readCompositeLocked(id);
+      markLastTranscriptEntryPersisted(result.state.transcript);
       this.writeSummary(id, result.state, result.signature);
       this.remember(
         id,
@@ -1707,8 +1998,9 @@ export class SessionStore {
         const snapshotExists = fs.existsSync(snapshotPath);
         if (!snapshotExists) {
           const generation = 1;
-          attachmentsStaged = true;
-          const stored = this.prepareAttachments(id, session, true);
+          const hasMedia = hasSessionAttachments(session);
+          if (hasMedia) attachmentsStaged = true;
+          const stored = hasMedia ? this.prepareAttachments(id, session, true) : session;
           const fingerprints = computeFingerprints(session, this.largeStrings);
           // An orphaned journal cannot be used without its original snapshot.
           // Discard it before committing a new snapshot, not afterwards.
@@ -1724,14 +2016,15 @@ export class SessionStore {
         let entry = this.cache.get(id);
         if (entry === undefined) {
           const loaded = this.readCompositeLocked(id);
-          entry = {
-            meta: structuredClone(metaFromSession(loaded.state)),
-            fingerprints: loaded.fingerprints,
-            signature: loaded.signature,
-            journalRecords: loaded.journalRecords,
-            generation: loaded.generation,
-          };
-          this.cache.set(id, entry);
+          this.remember(
+            id,
+            loaded.state,
+            loaded.signature,
+            loaded.fingerprints,
+            loaded.journalRecords,
+            loaded.generation,
+          );
+          entry = this.cache.get(id)!;
         }
         const currentSignature = this.fileSignature(id);
         if (entry.signature !== currentSignature) {
@@ -1739,7 +2032,11 @@ export class SessionStore {
             `Session ${id} changed on disk since it was loaded. Reload it before saving again.`,
           );
         }
-        const nextFingerprints = computeFingerprints(session, this.largeStrings);
+        const nextFingerprints = computeFingerprints(
+          session,
+          this.largeStrings,
+          entry.fingerprints.snapshots,
+        );
         const diff = buildJournalRecord(
           entry.meta,
           entry.fingerprints,
@@ -1747,12 +2044,14 @@ export class SessionStore {
           nextFingerprints,
         );
         if (diff === undefined) {
+          markLastTranscriptEntryPersisted(session.transcript);
           this.writeSummary(id, session, currentSignature);
           return;
         }
         const arraysChanged = diff.arrays !== undefined && Object.keys(diff.arrays).length > 0;
+        const hasMedia = arraysChanged && hasSessionAttachments(session);
         let stored: StoredSession | undefined;
-        if (arraysChanged) {
+        if (hasMedia) {
           attachmentsStaged = true;
           stored = this.prepareAttachments(id, session, true);
         }
@@ -1760,11 +2059,13 @@ export class SessionStore {
           ? diff
           : buildJournalRecord(entry.meta, entry.fingerprints, stored, nextFingerprints)!;
         const record: JournalRecord = { v: 1, g: entry.generation, ...storedDiff };
-        const compactForAttachments = arraysChanged && this.attachmentInventory(id).size > 0 &&
+        const hasDropOrReplace = arraysChanged &&
           ARRAY_FIELDS.some((field) => {
             const patch = diff.arrays?.[field];
             return patch?.replace !== undefined || patch?.dropFront !== undefined;
           });
+        const compactForAttachments = hasDropOrReplace && this.attachmentInventory(id).size > 0;
+        if (compactForAttachments) attachmentsStaged = true;
         const appendFailure = appendJournalRecord(journalPath, `${JSON.stringify(record)}\n`);
         if (appendFailure !== undefined) {
           if (appendFailure.restored) {
@@ -1774,7 +2075,7 @@ export class SessionStore {
           throw appendFailure.error;
         }
         // An append-only record now owns every newly staged attachment.
-        if (arraysChanged && !compactForAttachments) attachmentsStaged = false;
+        if (hasMedia && !compactForAttachments) attachmentsStaged = false;
         const records = entry.journalRecords + 1;
         let journalStat: fs.Stats | undefined;
         try {
@@ -1792,8 +2093,13 @@ export class SessionStore {
           const nextGeneration = entry.generation + 1;
           try {
             if (stored === undefined) {
-              attachmentsStaged = true;
-              stored = this.prepareAttachments(id, session, true);
+              const snapshotHasMedia = hasSessionAttachments(session);
+              if (snapshotHasMedia) {
+                attachmentsStaged = true;
+                stored = this.prepareAttachments(id, session, true);
+              } else {
+                stored = session;
+              }
             }
             writeSnapshotAtomic(snapshotPath, stored, this.snapshotFsync, nextGeneration);
             generation = nextGeneration;

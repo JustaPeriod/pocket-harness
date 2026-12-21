@@ -6,6 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import { makeAcpHost } from "../dist/acp.js";
 import { acquireBakeryLockSync } from "../dist/fileLock.js";
 import { isValidAttachmentData, SessionAttachmentLimitError, SessionConflictError, SessionNotFoundError, SessionStore } from "../dist/sessionStore.js";
 import { HarnessCore } from "../dist/agent.js";
@@ -883,6 +884,174 @@ test("metadata-only saves skip attachment staging and message replacement compac
   } finally {
     fsBuiltin.readdirSync = originalReaddir;
     syncBuiltinESMExports();
+    removeDir(dataDir);
+  }
+});
+
+test("primitive fingerprint reuse detects in-place mutations and text-only appends skip attachment dir scans", () => {
+  const dataDir = tempDir("store-fp-reuse");
+  const originalReaddir = fsBuiltin.readdirSync;
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false, journalMaxRecords: 100 });
+    const id = "ph_fp_reuse";
+    const attachmentDir = path.join(dataDir, "sessions", `${id}.attachments`);
+    const msg = { role: "user", content: "hello" };
+    const deltaEntry = {
+      id: "e1",
+      role: "event",
+      text: "",
+      event: { type: "message_delta", messageId: "m1", text: "alpha" },
+    };
+    const session = makeSession(id, {
+      messages: [msg],
+      transcript: [{ id: "u1", role: "user", text: "hello" }, deltaEntry],
+    });
+    store.save(session);
+
+    let attachmentDirReads = 0;
+    fsBuiltin.readdirSync = (target, ...args) => {
+      if (path.resolve(String(target)) === path.resolve(attachmentDir)) attachmentDirReads += 1;
+      return originalReaddir(target, ...args);
+    };
+    syncBuiltinESMExports();
+    session.messages.push({ role: "assistant", content: "world" });
+    session.transcript.push({ id: "a1", role: "assistant", text: "world" });
+    store.save(session);
+    fsBuiltin.readdirSync = originalReaddir;
+    syncBuiltinESMExports();
+    assert.equal(attachmentDirReads, 0, "text-only append should not scan attachment storage");
+
+    // In-place mutations to previously fingerprinted primitive entries must still be detected.
+    msg.content = "hello-mutated";
+    deltaEntry.event.text = "alpha-mutated";
+    store.save(session);
+    const reloaded = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+    assert.equal(reloaded.messages[0].content, "hello-mutated");
+    assert.equal(reloaded.transcript[1].event.text, "alpha-mutated");
+  } finally {
+    fsBuiltin.readdirSync = originalReaddir;
+    syncBuiltinESMExports();
+    removeDir(dataDir);
+  }
+});
+
+test("ACP host coalesces adjacent delta chunks without mutating persisted transcript entries", async () => {
+  const dataDir = tempDir("store-coalesce");
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false, journalMaxRecords: 100 });
+    const id = "ph_coalesce";
+    const session = makeSession(id, {
+      messages: [{ role: "user", content: "hi" }],
+      transcript: [{ id: "u1", role: "user", text: "hi" }],
+    });
+    store.save(session);
+
+    const sent = [];
+    const client = {
+      notify: async (_method, params) => {
+        sent.push(params);
+      },
+      request: async () => ({}),
+    };
+    const host = makeAcpHost(
+      client,
+      id,
+      { dataDir, debug: false },
+      {
+        supportsCompaction: true,
+        supportsElicitationForm: false,
+        supportsElicitationUrl: false,
+        supportsSubagents: true,
+        supportsCursors: false,
+        supportsPrivateRewind: false,
+        supportsMcpAttribution: false,
+        supportsTokenUsage: false,
+      },
+      session,
+    );
+
+    await host.emit({ type: "thought_delta", messageId: "t1", text: "Think " });
+    await host.emit({ type: "thought_delta", messageId: "t1", text: "hard." });
+    await host.emit({ type: "message_delta", messageId: "m1", text: "Hel" });
+    await host.emit({ type: "message_delta", messageId: "m1", text: "lo " });
+    await host.emit({ type: "message_delta", messageId: "m1", text: "world" });
+    await host.emit({ type: "tool_call", toolCallId: "c1", name: "read_file", title: "Read", kind: "read", rawInput: {} });
+    await host.emit({ type: "message_delta", messageId: "m1", text: " after tool" });
+    await host.emit({ type: "subagent_event", sessionId: "sub1", event: { type: "message_delta", messageId: "sm1", text: "part1" } });
+    await host.emit({ type: "subagent_event", sessionId: "sub1", event: { type: "message_delta", messageId: "sm1", text: "part2" } });
+
+    // Live notifications were still streamed one by one.
+    assert.equal(sent.length, 9);
+    // Transcript coalesced adjacent deltas while preserving order across tool_call.
+    assert.equal(session.transcript.length, 6);
+    assert.equal(session.transcript[1].event.type, "thought_delta");
+    assert.equal(session.transcript[1].event.text, "Think hard.");
+    assert.equal(session.transcript[2].event.type, "message_delta");
+    assert.equal(session.transcript[2].event.text, "Hello world");
+    assert.equal(session.transcript[3].event.type, "tool_call");
+    assert.equal(session.transcript[4].event.type, "message_delta");
+    assert.equal(session.transcript[4].event.text, " after tool");
+    assert.equal(session.transcript[5].event.type, "subagent_event");
+    assert.equal(session.transcript[5].event.event.text, "part1part2");
+
+    // Persist once, then emit another chunk with the same subagent messageId:
+    // it must append a new entry rather than rewriting the already-persisted entry.
+    store.save(session);
+    await host.emit({ type: "subagent_event", sessionId: "sub1", event: { type: "message_delta", messageId: "sm1", text: "part3" } });
+    assert.equal(session.transcript.length, 7);
+    store.save(session);
+
+    const journalLines = fs
+      .readFileSync(path.join(dataDir, "sessions", `${id}.jsonl`), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const lastRecord = journalLines.at(-1);
+    assert.ok(Array.isArray(lastRecord.arrays?.transcript?.append));
+    assert.equal(lastRecord.arrays?.transcript?.replace, undefined);
+    assert.equal(lastRecord.arrays.transcript.append.length, 1);
+    assert.equal(lastRecord.arrays.transcript.append[0].event.event.text, "part3");
+
+    // A no-op save on a cloned session must also mark the last transcript entry as persisted
+    // so subsequent matching deltas append rather than rewriting the transcript.
+    const cloned = structuredClone(session);
+    store.save(cloned);
+    const clonedHost = makeAcpHost(
+      client,
+      id,
+      { dataDir, debug: false },
+      {
+        supportsCompaction: true,
+        supportsElicitationForm: false,
+        supportsElicitationUrl: false,
+        supportsSubagents: true,
+        supportsCursors: false,
+        supportsPrivateRewind: false,
+        supportsMcpAttribution: false,
+        supportsTokenUsage: false,
+      },
+      cloned,
+    );
+    await clonedHost.emit({ type: "subagent_event", sessionId: "sub1", event: { type: "message_delta", messageId: "sm1", text: "part4" } });
+    assert.equal(cloned.transcript.length, 8);
+    store.save(cloned);
+    const afterCloneLines = fs
+      .readFileSync(path.join(dataDir, "sessions", `${id}.jsonl`), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const afterCloneRecord = afterCloneLines.at(-1);
+    assert.ok(Array.isArray(afterCloneRecord.arrays?.transcript?.append));
+    assert.equal(afterCloneRecord.arrays?.transcript?.replace, undefined);
+    assert.equal(afterCloneRecord.arrays.transcript.append[0].event.event.text, "part4");
+
+    // Releasing snapshots drops retained text without losing conflict/diff tracking.
+    store.releaseSessionSnapshots(id);
+    cloned.messages.push({ role: "assistant", content: "after-release" });
+    store.save(cloned);
+    const reloaded = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+    assert.equal(reloaded.messages.at(-1).content, "after-release");
+  } finally {
     removeDir(dataDir);
   }
 });
