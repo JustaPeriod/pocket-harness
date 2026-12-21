@@ -254,7 +254,8 @@ interface AcpHostOptions {
   supportsElicitationUrl: boolean;
   supportsSubagents: boolean;
   supportsCursors: boolean;
-  supportsPrivateRewind: boolean;
+  supportsRewind: boolean;
+  supportsEndCursorRewind: boolean;
   supportsMcpAttribution: boolean;
   supportsTokenUsage: boolean;
   cursorDelivery?: AcpCursorDelivery;
@@ -738,7 +739,15 @@ export function makeAcpHost(
       await host.cursorsInvalidated?.(invalidated);
       const anchor = cursor.endAnchorMessageId ?? cursor.liveAnchorMessageId;
       if (anchor !== undefined && options.cursorDelivery?.visibleAgentMessages.has(anchor)) {
-        await publishCursor(client, sessionId, cursor, options.supportsPrivateRewind, false, options.cursorDelivery);
+        await publishCursor(
+          client,
+          sessionId,
+          cursor,
+          options.supportsRewind,
+          options.supportsEndCursorRewind,
+          false,
+          options.cursorDelivery,
+        );
       }
     };
   }
@@ -746,17 +755,24 @@ export function makeAcpHost(
 }
 
 async function publishCursor(
-  client: acp.AgentContext, sessionId: string, cursor: StoredCursor, rewind: boolean, replay: boolean, delivery: AcpCursorDelivery,
+  client: acp.AgentContext,
+  sessionId: string,
+  cursor: StoredCursor,
+  rewind: boolean,
+  allowEndCursorRewind: boolean,
+  replay: boolean,
+  delivery: AcpCursorDelivery,
 ): Promise<void> {
   const anchor = cursor.endAnchorMessageId !== undefined
     ? { type: "agent_message", messageId: cursor.endAnchorMessageId, position: "after" }
     : replay
       ? { type: "user_message", messageId: cursor.messageId, position: "before" }
       : { type: "agent_message", messageId: cursor.liveAnchorMessageId, position: "after" };
+  const canRewind = rewind && (allowEndCursorRewind || cursor.endAnchorMessageId === undefined);
   await client.notify("session/update", {
     sessionId,
     ...(replay ? { _meta: { isReplay: true } } : {}),
-    update: { sessionUpdate: "cursor_update", cursorId: cursor.id, anchor, capabilities: { fork: {}, ...(rewind && cursor.endAnchorMessageId === undefined ? { rewind: {} } : {}) } },
+    update: { sessionUpdate: "cursor_update", cursorId: cursor.id, anchor, capabilities: { fork: {}, ...(canRewind ? { rewind: {} } : {}) } },
   } as never);
   delivery.announced.add(cursor.id);
 }
@@ -1056,6 +1072,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   let clientSupportsElicitationUrl = false;
   let clientSupportsSubagents = false;
   let clientSupportsCursors = false;
+  let clientSupportsStandardRewind = false;
   let clientSupportsPrivateRewind = false;
   let clientSupportsTokenUsage = false;
   let clientSupportsPromptSuggestions = false;
@@ -1470,6 +1487,10 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       clientSupportsSubagents = context.params.clientCapabilities?.subagents != null;
       clientSupportsCursors = context.params.clientCapabilities?.session?.cursors != null;
       const sessionCapabilities = context.params.clientCapabilities?.session;
+      clientSupportsStandardRewind =
+        clientSupportsCursors &&
+        (sessionCapabilities?._meta?.["pocket-harness:rewind"] === true ||
+          isRecord((sessionCapabilities as unknown as Record<string, unknown> | undefined)?.rewind));
       clientSupportsTokenUsage = sessionCapabilities?._meta?.["pocket-harness:tokenUsage"] === true ||
         isRecord((sessionCapabilities as unknown as Record<string, unknown> | undefined)?.tokenUsage);
       clientSupportsPromptSuggestions = sessionCapabilities?.promptSuggestions != null;
@@ -1600,7 +1621,8 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         supportsElicitationUrl: clientSupportsElicitationUrl,
         supportsSubagents: clientSupportsSubagents,
         supportsCursors: clientSupportsCursors,
-        supportsPrivateRewind: clientSupportsPrivateRewind,
+        supportsRewind: clientSupportsStandardRewind || clientSupportsPrivateRewind,
+        supportsEndCursorRewind: clientSupportsStandardRewind,
         supportsMcpAttribution: false,
         supportsTokenUsage: clientSupportsTokenUsage,
         cursorDelivery,
@@ -1655,7 +1677,15 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         if (entry.role === "assistant" && streamedMessageIds.has(entry.id)) {
           if (clientSupportsCursors) {
             for (const cursor of endCursorsByAnchorId.get(entry.id) ?? []) {
-              await publishCursor(context.client, session.id, cursor, false, true, cursorDelivery);
+              await publishCursor(
+                context.client,
+                session.id,
+                cursor,
+                clientSupportsStandardRewind,
+                clientSupportsStandardRewind,
+                true,
+                cursorDelivery,
+              );
             }
           }
           continue;
@@ -1686,12 +1716,28 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         if (entry.role === "assistant") cursorDelivery.visibleAgentMessages.add(entry.id);
         if (entry.role === "user" && clientSupportsCursors) {
           for (const cursor of userCursorsByMessageId.get(entry.id) ?? []) {
-            await publishCursor(context.client, session.id, cursor, clientSupportsPrivateRewind, true, cursorDelivery);
+            await publishCursor(
+              context.client,
+              session.id,
+              cursor,
+              clientSupportsStandardRewind || clientSupportsPrivateRewind,
+              clientSupportsStandardRewind,
+              true,
+              cursorDelivery,
+            );
           }
         }
         if (entry.role === "assistant" && clientSupportsCursors) {
           for (const cursor of endCursorsByAnchorId.get(entry.id) ?? []) {
-            await publishCursor(context.client, session.id, cursor, false, true, cursorDelivery);
+            await publishCursor(
+              context.client,
+              session.id,
+              cursor,
+              clientSupportsStandardRewind,
+              clientSupportsStandardRewind,
+              true,
+              cursorDelivery,
+            );
           }
         }
       }
@@ -1945,7 +1991,8 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
             supportsElicitationUrl: clientSupportsElicitationUrl,
             supportsSubagents: clientSupportsSubagents,
             supportsCursors: clientSupportsCursors,
-            supportsPrivateRewind: clientSupportsPrivateRewind,
+            supportsRewind: clientSupportsStandardRewind || clientSupportsPrivateRewind,
+            supportsEndCursorRewind: clientSupportsStandardRewind,
             supportsMcpAttribution: mcpActiveSessions.has(sessionId),
             supportsTokenUsage: clientSupportsTokenUsage,
             cursorDelivery: cursorDeliveryFor(sessionId),
@@ -2153,6 +2200,104 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       if (session !== undefined) core.cancelPrecompute(session);
       await sendSuggestionsCleared(sessionId, context.client, cancelSuggestions(sessionId));
     })
+    .onRequest("session/rewind", (params: unknown) => params, async (context) => {
+      if (!clientSupportsStandardRewind) throw new acp.RequestError(-32601, "Method not found.");
+      const raw = context.params;
+      if (!isRecord(raw) || typeof raw.sessionId !== "string" || typeof raw.cursorId !== "string") {
+        throw acp.RequestError.invalidParams(raw, "session/rewind requires sessionId and cursorId.");
+      }
+      await ensureNotSubagentAsync(raw.sessionId);
+      const session = sessions.get(raw.sessionId);
+      if (session === undefined) throw acp.RequestError.sessionNotFound(raw.sessionId);
+      if (sessionTransitions.has(raw.sessionId) || isPromptActive(raw.sessionId)) {
+        throw new acp.RequestError(-32603, "A prompt or session operation is already in progress.", {
+          sessionId: raw.sessionId,
+        });
+      }
+      sessionTransitions.add(raw.sessionId);
+      try {
+        try {
+          core.cursorCheckpoint(session, raw.cursorId);
+        } catch (error) {
+          if (error instanceof HarnessError) {
+            throw acp.RequestError.invalidParams({ cursorId: raw.cursorId }, error.message);
+          }
+          throw toInternalError(error);
+        }
+        session.shellJobs?.closeAll();
+        const cancelledSubagents: Array<{
+          entry: NonNullable<AgentSession["subagents"]> extends Map<string, infer T> ? T : never;
+          runPromise?: Promise<unknown>;
+        }> = [];
+        for (const entry of session.subagents?.values() ?? []) {
+          if (entry.status === "running" || entry.runPromise !== undefined) {
+            entry.cancelRequested = true;
+            entry.controller?.abort();
+            entry.controller = undefined;
+            cancelledSubagents.push({
+              entry,
+              ...(entry.runPromise === undefined ? {} : { runPromise: entry.runPromise }),
+            });
+          }
+        }
+        const cancelledSubagentRuns = cancelledSubagents.flatMap((item) =>
+          item.runPromise === undefined ? [] : [item.runPromise],
+        );
+        if (cancelledSubagentRuns.length > 0) {
+          let timer: NodeJS.Timeout | undefined;
+          let settled = false;
+          const allSettled = Promise.allSettled(cancelledSubagentRuns).then(() => {
+            settled = true;
+          });
+          const boundedWait = new Promise<void>((resolve) => {
+            const finish = () => {
+              if (timer !== undefined) clearTimeout(timer);
+              context.signal.removeEventListener("abort", finish);
+              resolve();
+            };
+            if (context.signal.aborted) {
+              finish();
+              return;
+            }
+            context.signal.addEventListener("abort", finish, { once: true });
+            timer = setTimeout(finish, 5_000);
+          });
+          await Promise.race([allSettled, boundedWait]);
+          if (!settled) {
+            throw new acp.RequestError(-32603, "Timed out waiting for background subagents to stop.", {
+              sessionId: raw.sessionId,
+            });
+          }
+        }
+        for (const { entry } of cancelledSubagents) {
+          entry.status = "cancelled";
+          entry.stopReason = "cancelled";
+          entry.finishedAt ??= new Date().toISOString();
+          session.activeSubagents?.delete(entry.session);
+        }
+        const previousCursors = session.cursors?.map((cursor) => cursor.id) ?? [];
+        try {
+          core.rewindToCursor(session, raw.cursorId, { allowEndCursor: true });
+        } catch (error) {
+          if (error instanceof HarnessError) {
+            throw acp.RequestError.invalidParams({ cursorId: raw.cursorId }, error.message);
+          }
+          throw toInternalError(error);
+        }
+        await sendSuggestionsCleared(raw.sessionId, context.client, cancelSuggestions(raw.sessionId));
+        const delivery = cursorDeliveries.get(raw.sessionId);
+        for (const cursorId of previousCursors) {
+          if (!session.cursors?.some((cursor) => cursor.id === cursorId)) delivery?.announced.delete(cursorId);
+        }
+        await context.client.notify("session/update", {
+          sessionId: raw.sessionId,
+          update: { sessionUpdate: "session_rewound", cursorId: raw.cursorId },
+        } as never);
+        return {};
+      } finally {
+        sessionTransitions.delete(raw.sessionId);
+      }
+    })
     .onRequest("_session/rewind", (params: unknown) => params, async (context) => {
       if (!clientSupportsPrivateRewind) throw new acp.RequestError(-32601, "Method not found.");
       const raw = context.params;
@@ -2303,7 +2448,7 @@ function elimitUrl(elicitation: unknown): boolean {
   return url !== undefined && url !== null;
 }
 
-/** Preserve the token-usage draft capability until the SDK schema includes it. */
+/** Preserve draft session capabilities until the SDK schema includes them. */
 export function preserveDraftCapabilities(stream: ReturnType<typeof acp.ndJsonStream>): ReturnType<typeof acp.ndJsonStream> {
   type Message = ReturnType<typeof acp.ndJsonStream>["readable"] extends ReadableStream<infer T> ? T : never;
   return {
@@ -2312,21 +2457,31 @@ export function preserveDraftCapabilities(stream: ReturnType<typeof acp.ndJsonSt
       transform(message, controller) {
         const raw: unknown = message;
         if (isRecord(raw) && raw.method === "initialize" && isRecord(raw.params) &&
-            isRecord(raw.params.clientCapabilities) && isRecord(raw.params.clientCapabilities.session) &&
-            isRecord(raw.params.clientCapabilities.session.tokenUsage)) {
+            isRecord(raw.params.clientCapabilities) && isRecord(raw.params.clientCapabilities.session)) {
           const session = raw.params.clientCapabilities.session;
-          const metadata = isRecord(session._meta) ? session._meta : {};
-          controller.enqueue({
-            ...raw,
-            params: {
-              ...raw.params,
-              clientCapabilities: {
-                ...raw.params.clientCapabilities,
-                session: { ...session, _meta: { ...metadata, "pocket-harness:tokenUsage": true } },
+          const hasTokenUsage = isRecord(session.tokenUsage);
+          const hasRewind = isRecord(session.rewind);
+          if (hasTokenUsage || hasRewind) {
+            const metadata = isRecord(session._meta) ? session._meta : {};
+            controller.enqueue({
+              ...raw,
+              params: {
+                ...raw.params,
+                clientCapabilities: {
+                  ...raw.params.clientCapabilities,
+                  session: {
+                    ...session,
+                    _meta: {
+                      ...metadata,
+                      ...(hasTokenUsage ? { "pocket-harness:tokenUsage": true } : {}),
+                      ...(hasRewind ? { "pocket-harness:rewind": true } : {}),
+                    },
+                  },
+                },
               },
-            },
-          } as Message);
-          return;
+            } as Message);
+            return;
+          }
         }
         controller.enqueue(message);
       },

@@ -1673,6 +1673,42 @@ test("ACP v1 advertises fork-only cursors without the private rewind opt-in", as
   }
 });
 
+test("ACP standard session/rewind rewinds at end and pre-turn cursors and emits session_rewound", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-std-rewind-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-std-rewind-data-"));
+  const model = await startFakeModel();
+  const client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
+  try {
+    const params = t3InitializeParams();
+    params.clientCapabilities.session.cursors = {};
+    params.clientCapabilities.session.rewind = {};
+    const initialized = await client.request("initialize", params);
+    assert.equal(initialized._meta, undefined);
+    const parent = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "First" }] });
+    const firstEnd = client.notifications.find((entry) => entry.params?.update?.sessionUpdate === "cursor_update").params.update;
+    assert.deepEqual(firstEnd.capabilities, { fork: {}, rewind: {} });
+    await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "Second" }] });
+    await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "Third" }] });
+    const beforeRewindCount = client.notifications.length;
+    assert.deepEqual(await client.request("session/rewind", { sessionId: parent.sessionId, cursorId: firstEnd.cursorId }), {});
+    const rewoundNotice = client.notifications.slice(beforeRewindCount).find((entry) => entry.params?.update?.sessionUpdate === "session_rewound");
+    assert.deepEqual(rewoundNotice?.params?.update, { sessionUpdate: "session_rewound", cursorId: firstEnd.cursorId });
+    // Reusing the invalidated cursor or calling private _session/rewind fails.
+    await assert.rejects(client.request("session/rewind", { sessionId: parent.sessionId, cursorId: firstEnd.cursorId }), (error) => error.code === -32602);
+    await assert.rejects(client.request("_session/rewind", { sessionId: parent.sessionId, cursorId: firstEnd.cursorId }), (error) => error.code === -32601);
+    const afterRewind = await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "After rewind" }] });
+    assert.equal(afterRewind.stopReason, "end_turn");
+    assert.deepEqual(
+      new SessionStore(dataDir).load(parent.sessionId).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text),
+      ["First", "After rewind"],
+    );
+  } finally {
+    await client.close();
+    await model.close();
+  }
+});
+
 test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels turns", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-acp-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-data-"));

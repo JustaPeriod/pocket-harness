@@ -3153,8 +3153,13 @@ export class HarnessCore {
     session.redoStack = [];
   }
 
-  rewindToCursor(session: AgentSession, cursorId: string): void {
-    if (session.cursors?.find((cursor) => cursor.id === cursorId)?.endAnchorMessageId !== undefined) {
+  rewindToCursor(
+    session: AgentSession,
+    cursorId: string,
+    options?: { allowEndCursor?: boolean },
+  ): void {
+    const targetCursor = session.cursors?.find((cursor) => cursor.id === cursorId);
+    if (options?.allowEndCursor !== true && targetCursor?.endAnchorMessageId !== undefined) {
       throw new HarnessError("This cursor does not support rewind.");
     }
     const checkpoint = this.cursorCheckpoint(session, cursorId);
