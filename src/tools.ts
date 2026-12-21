@@ -13,7 +13,7 @@ import * as zlib from "node:zlib";
 import { abortError, throwIfAborted } from "./abort.js";
 import { buildChildEnv } from "./config.js";
 import { loadSkill } from "./extensibility.js";
-import { compilePathGlob, walkGitIgnoredFiles } from "./gitignore.js";
+import { compilePathGlob, extractGlobDirectoryPrefix, walkGitIgnoredFiles } from "./gitignore.js";
 import { detectShell } from "./shell.js";
 export { detectShell };
 import type {
@@ -1792,7 +1792,44 @@ function formatBudgetedBlocks(
   };
 }
 
-const SEARCH_READ_CONCURRENCY = 16;
+const SEARCH_READ_CONCURRENCY = 24;
+
+async function narrowWalkStartPath(
+  baseDir: string,
+  globPattern: string | undefined,
+): Promise<{ walkPath: string; missing: boolean }> {
+  if (globPattern === undefined) return { walkPath: baseDir, missing: false };
+  const prefix = extractGlobDirectoryPrefix(globPattern);
+  if (prefix === undefined) return { walkPath: baseDir, missing: false };
+  const isCaseInsensitiveFs = process.platform === "win32" || process.platform === "darwin";
+  let current = baseDir;
+  for (const segment of prefix.split("/")) {
+    if (segment === ".git") {
+      return { walkPath: baseDir, missing: true };
+    }
+    current = path.join(current, segment);
+    try {
+      const segmentStat = await fs.promises.lstat(current);
+      if (!segmentStat.isDirectory()) {
+        // Symlinks and non-directories are skipped by walkGitIgnoredFiles.
+        return { walkPath: baseDir, missing: true };
+      }
+      if (isCaseInsensitiveFs) {
+        const actualName = path.basename(await fs.promises.realpath(current));
+        if (actualName === ".git" || actualName !== segment) {
+          return { walkPath: baseDir, missing: true };
+        }
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return { walkPath: baseDir, missing: true };
+      }
+      return { walkPath: baseDir, missing: false };
+    }
+  }
+  return { walkPath: current, missing: false };
+}
 
 function isGuaranteedLinearRegex(pattern: string): boolean {
   if (pattern.length === 0 || pattern.length > 256) return false;
@@ -1854,6 +1891,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   }
 
   const literalNeedle = literal ? (caseSensitive ? pattern : pattern.toLowerCase()) : "";
+  const literalSingleLine = literal && !pattern.includes("\n") && !pattern.includes("\r");
   const literalNeedleBuffer =
     literal && caseSensitive && !pattern.includes("\uFFFD") ? Buffer.from(pattern, "utf8") : undefined;
   const flags = caseSensitive ? "" : "i";
@@ -1931,13 +1969,23 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     const meta = { visitedFilesAtEntry, unreadableDirsAtEntry };
     if (context.signal.aborted) return { kind: "skip", ...meta };
     let buffer: Buffer;
+    let handle: fs.promises.FileHandle | undefined;
     try {
-      const fileStat = await fs.promises.stat(filePath);
+      handle = await fs.promises.open(filePath, "r");
+      const fileStat = await handle.stat();
       if (!fileStat.isFile()) return { kind: "skip", ...meta };
       if (fileStat.size > MAX_SEARCH_FILE_BYTES) return { kind: "oversized", ...meta };
-      buffer = await fs.promises.readFile(filePath);
+      buffer = await handle.readFile();
     } catch {
       return { kind: "unreadable", ...meta };
+    } finally {
+      if (handle !== undefined) {
+        try {
+          await handle.close();
+        } catch {
+          // Ignore close errors.
+        }
+      }
     }
     if (isBinary(buffer)) return { kind: "binary", ...meta };
     return { kind: "ok", filePath, buffer, ...meta };
@@ -1968,19 +2016,39 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     if (literalNeedleBuffer !== undefined && buffer.indexOf(literalNeedleBuffer) < 0) return;
     const text = buffer.toString("utf8");
     if (text.length === 0) return;
+    let lowerText: string | undefined;
     if (literal) {
       if (caseSensitive) {
         if (literalNeedleBuffer === undefined && !text.includes(literalNeedle)) return;
-      } else if (!text.toLowerCase().includes(literalNeedle)) {
-        return;
+      } else {
+        lowerText = text.toLowerCase();
+        if (!lowerText.includes(literalNeedle)) return;
       }
     } else if (safeWholeFileRegex !== undefined && !safeWholeFileRegex.test(text)) {
       return;
     }
-    const lines = splitSearchLines(text);
-    if (lines.length === 0) return;
 
     const relative = context.workspace.display(filePath);
+    if (literalSingleLine) {
+      if (selectedCount >= maxResults) {
+        resultLimitHit = true;
+        return;
+      }
+      if (outputMode === "files") {
+        matchedFiles.push(relative);
+        blocks.push({ lines: [relative], matchCount: 1 });
+        blockPaths.push(relative);
+        selectedCount += 1;
+        return;
+      }
+    }
+
+    const lines = splitSearchLines(text);
+    if (lines.length === 0) return;
+    const lowerLines =
+      lowerText !== undefined && lowerText.length === text.length
+        ? splitSearchLines(lowerText)
+        : undefined;
     let remainingBudgetMs = SEARCH_FILE_TIMEOUT_MS;
     let probeTimedOut = false;
 
@@ -1996,8 +2064,11 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       if (literal) {
         let addedInChunk = 0;
         for (let i = start; i < end; i++) {
-          const line = lines[i]!;
-          const haystack = caseSensitive ? line : line.toLowerCase();
+          const haystack = caseSensitive
+            ? lines[i]!
+            : lowerLines !== undefined
+              ? lowerLines[i]!
+              : lines[i]!.toLowerCase();
           if (haystack.includes(literalNeedle)) {
             outHits.push(i);
             addedInChunk += 1;
@@ -2155,12 +2226,17 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     }
   };
 
-  const iterator = walkGitIgnoredFiles(searchPath, {
-    root: workspaceRoot,
-    maxFiles: MAX_SEARCH_VISITED_FILES,
-    signal: context.signal,
-    state: walkState,
-  })[Symbol.asyncIterator]();
+  const narrowedSearch = stat.isDirectory()
+    ? await narrowWalkStartPath(searchPath, include)
+    : { walkPath: searchPath, missing: false };
+  const iterator = narrowedSearch.missing
+    ? (async function* (): AsyncGenerator<import("./gitignore.js").WorkspaceFileEntry> {})()[Symbol.asyncIterator]()
+    : walkGitIgnoredFiles(narrowedSearch.walkPath, {
+        root: workspaceRoot,
+        maxFiles: MAX_SEARCH_VISITED_FILES,
+        signal: context.signal,
+        state: walkState,
+      })[Symbol.asyncIterator]();
   let iteratorDone = false;
   let deferredWalkError: unknown;
   let hasDeferredWalkError = false;
@@ -2348,21 +2424,26 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
   const matches: string[] = [];
   let resultLimitHit = false;
   const walkState = { truncated: false, visitedFiles: 0, unreadableDirs: 0 };
-  for await (const entry of walkGitIgnoredFiles(startPath, {
-    root: workspaceRoot,
-    maxFiles: MAX_SEARCH_VISITED_FILES,
-    signal: context.signal,
-    state: walkState,
-  })) {
-    const relative = stat.isFile()
-      ? path.basename(startPath)
-      : path.relative(startPath, entry.absolutePath).split(path.sep).join("/");
-    if (!regex.test(relative)) continue;
-    if (matches.length >= limit) {
-      resultLimitHit = true;
-      break;
+  const narrowedGlob = stat.isDirectory()
+    ? await narrowWalkStartPath(startPath, pattern)
+    : { walkPath: startPath, missing: false };
+  if (!narrowedGlob.missing) {
+    for await (const entry of walkGitIgnoredFiles(narrowedGlob.walkPath, {
+      root: workspaceRoot,
+      maxFiles: MAX_SEARCH_VISITED_FILES,
+      signal: context.signal,
+      state: walkState,
+    })) {
+      const relative = stat.isFile()
+        ? path.basename(startPath)
+        : path.relative(startPath, entry.absolutePath).split(path.sep).join("/");
+      if (!regex.test(relative)) continue;
+      if (matches.length >= limit) {
+        resultLimitHit = true;
+        break;
+      }
+      matches.push(context.workspace.display(entry.absolutePath));
     }
-    matches.push(context.workspace.display(entry.absolutePath));
   }
   const visitedFiles = walkState.visitedFiles ?? 0;
   const skippedUnreadable = walkState.unreadableDirs ?? 0;

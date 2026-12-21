@@ -35,7 +35,32 @@ type GlobToken = { kind: "literal"; value: string } | { kind: "class"; regex: Re
   { kind: "star" } | { kind: "globstar" } | { kind: "globstarSlash" } | { kind: "any" };
 const MAX_GLOB_PATTERN_CHARS = 4096;
 const MAX_GLOB_MATCH_WORK = 2_000_000;
+const DIR_PREFETCH_WINDOW = 12;
+const NAME_COLLATOR = new Intl.Collator();
+const GLOB_META_CHARS = /[*?[\]{}\\]/u;
 class GlobLimitError extends Error {}
+
+export function extractGlobDirectoryPrefix(pattern: string): string | undefined {
+  if (pattern.length === 0 || pattern.length > MAX_GLOB_PATTERN_CHARS) return undefined;
+  const normalized = pattern.replace(/\\/gu, "/").replace(/^\.\//u, "");
+  if (normalized.startsWith("/")) return undefined;
+  const segments = normalized.split("/");
+  if (segments.length <= 1) return undefined;
+  const prefix: string[] = [];
+  for (let i = 0; i < segments.length - 1; i++) {
+    const segment = segments[i]!;
+    if (
+      segment.length === 0 ||
+      segment === "." ||
+      segment === ".." ||
+      GLOB_META_CHARS.test(segment)
+    ) {
+      break;
+    }
+    prefix.push(segment);
+  }
+  return prefix.length > 0 ? prefix.join("/") : undefined;
+}
 
 function tokenizeGlob(pattern: string): GlobToken[] {
   if (pattern.length > MAX_GLOB_PATTERN_CHARS) throw new GlobLimitError("Glob pattern is too long.");
@@ -416,8 +441,10 @@ export async function* walkGitIgnoredFiles(
     }
   };
 
-  const gitExclude = await readIgnoreFile(path.join(root, ".git", "info", "exclude"), "");
-  const rootIgnore = await readRulesForDirectory(root, "");
+  const [gitExclude, rootIgnore] = await Promise.all([
+    readIgnoreFile(path.join(root, ".git", "info", "exclude"), ""),
+    readRulesForDirectory(root, ""),
+  ]);
   if (gitExclude.unreadable || rootIgnore.unreadable) {
     recordUnreadable();
     return;
@@ -444,54 +471,121 @@ export async function* walkGitIgnoredFiles(
   const maxFiles = options.maxFiles ?? Number.POSITIVE_INFINITY;
   let yielded = 0;
   const signal = options.signal;
+  const isCaseInsensitiveFs = process.platform === "win32" || process.platform === "darwin";
+
+  type DirSnapshot =
+    | { kind: "aborted" }
+    | { kind: "unreadable" }
+    | { kind: "error"; error: unknown }
+    | { kind: "ok"; entries: fs.Dirent[]; addedRules: IgnoreRule[] };
+
+  const readDirectorySnapshot = async (
+    directory: string,
+    relativeDirectory: string,
+    loadDirIgnore: boolean,
+  ): Promise<DirSnapshot> => {
+    if (signal?.aborted) return { kind: "aborted" };
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(directory, { withFileTypes: true });
+    } catch {
+      return { kind: "unreadable" };
+    }
+    if (signal?.aborted) return { kind: "aborted" };
+    let addedRules: IgnoreRule[] = [];
+    const hasDirIgnore = loadDirIgnore && entries.some((entry) =>
+      isCaseInsensitiveFs ? entry.name.toLowerCase() === ".gitignore" : entry.name === ".gitignore",
+    );
+    if (hasDirIgnore) {
+      try {
+        const dirIgnore = await readRulesForDirectory(directory, relativeDirectory);
+        if (dirIgnore.unreadable) return { kind: "unreadable" };
+        addedRules = dirIgnore.rules;
+      } catch (error) {
+        return { kind: "error", error };
+      }
+    }
+    entries.sort((left, right) => NAME_COLLATOR.compare(left.name, right.name));
+    return { kind: "ok", entries, addedRules };
+  };
 
   async function* visit(
     directory: string,
     relativeDirectory: string,
     activeRules: readonly IgnoreRule[],
     loadDirIgnore: boolean,
+    prefetched?: Promise<DirSnapshot>,
   ): AsyncGenerator<WorkspaceFileEntry> {
     if (signal?.aborted) return;
-    let entries: fs.Dirent[];
-    try {
-      entries = await fs.promises.readdir(directory, { withFileTypes: true });
-    } catch {
+    const snapshot = prefetched !== undefined
+      ? await prefetched
+      : await readDirectorySnapshot(directory, relativeDirectory, loadDirIgnore);
+    if (snapshot.kind === "aborted" || signal?.aborted) return;
+    if (snapshot.kind === "error") throw snapshot.error;
+    if (snapshot.kind === "unreadable") {
       recordUnreadable();
       return;
     }
-    let dirRules = activeRules;
-    const isCaseInsensitiveFs = process.platform === "win32" || process.platform === "darwin";
-    const hasDirIgnore = loadDirIgnore && entries.some((entry) =>
-      isCaseInsensitiveFs ? entry.name.toLowerCase() === ".gitignore" : entry.name === ".gitignore",
-    );
-    if (hasDirIgnore) {
-      const dirIgnore = await readRulesForDirectory(directory, relativeDirectory);
-      if (dirIgnore.unreadable) {
-        recordUnreadable();
-        return;
-      }
-      if (dirIgnore.rules.length > 0) {
-        dirRules = [...activeRules, ...dirIgnore.rules];
-      }
+    const dirRules = snapshot.addedRules.length > 0
+      ? [...activeRules, ...snapshot.addedRules]
+      : activeRules;
+
+    // Pre-identify non-ignored child directories so we can prefetch a bounded window
+    // of sibling readdir + .gitignore reads while still yielding in exact sorted order.
+    const pendingChildDirs: Array<{ entryIndex: number; fullPath: string; relativePath: string }> = [];
+    const childDirPosByEntryIndex = new Map<number, number>();
+    for (let i = 0; i < snapshot.entries.length; i++) {
+      const entry = snapshot.entries[i]!;
+      if (!entry.isDirectory() || entry.name === ".git") continue;
+      const relativePath = relativeDirectory.length === 0 ? entry.name : `${relativeDirectory}/${entry.name}`;
+      if (isIgnored(dirRules, relativePath, true)) continue;
+      childDirPosByEntryIndex.set(i, pendingChildDirs.length);
+      pendingChildDirs.push({
+        entryIndex: i,
+        fullPath: path.join(directory, entry.name),
+        relativePath,
+      });
     }
-    entries.sort((left, right) => left.name.localeCompare(right.name));
-    for (const entry of entries) {
+
+    const prefetchedDirs = new Map<number, Promise<DirSnapshot>>();
+    let nextPrefetchPos = 0;
+    const refillDirPrefetch = (): void => {
+      if (signal?.aborted || yielded >= maxFiles) return;
+      while (
+        nextPrefetchPos < pendingChildDirs.length &&
+        prefetchedDirs.size < DIR_PREFETCH_WINDOW
+      ) {
+        const pos = nextPrefetchPos++;
+        const child = pendingChildDirs[pos]!;
+        prefetchedDirs.set(
+          pos,
+          readDirectorySnapshot(child.fullPath, child.relativePath, true),
+        );
+      }
+    };
+    refillDirPrefetch();
+
+    for (let i = 0; i < snapshot.entries.length; i++) {
       if (signal?.aborted) return;
       if (yielded >= maxFiles) {
         if (options.state !== undefined) options.state.truncated = true;
         return;
       }
-      const fullPath = path.join(directory, entry.name);
-      const relativePath = relativeDirectory.length === 0 ? entry.name : `${relativeDirectory}/${entry.name}`;
+      const entry = snapshot.entries[i]!;
       if (entry.isDirectory()) {
-        if (entry.name === ".git") continue;
-        if (isIgnored(dirRules, relativePath, true)) continue;
-        yield* visit(fullPath, relativePath, dirRules, true);
+        const childPos = childDirPosByEntryIndex.get(i);
+        if (childPos === undefined) continue;
+        const child = pendingChildDirs[childPos]!;
+        const childPrefetch = prefetchedDirs.get(childPos);
+        prefetchedDirs.delete(childPos);
+        refillDirPrefetch();
+        yield* visit(child.fullPath, child.relativePath, dirRules, true, childPrefetch);
       } else if (entry.isFile()) {
+        const relativePath = relativeDirectory.length === 0 ? entry.name : `${relativeDirectory}/${entry.name}`;
         if (isIgnored(dirRules, relativePath, false)) continue;
         yielded += 1;
         if (options.state !== undefined) options.state.visitedFiles = yielded;
-        yield { absolutePath: fullPath, relativePath };
+        yield { absolutePath: path.join(directory, entry.name), relativePath };
       }
     }
   }

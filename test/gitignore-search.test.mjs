@@ -6,7 +6,7 @@ import * as path from "node:path";
 
 import { describeToolCall, executeTool } from "../dist/tools.js";
 import { Workspace } from "../dist/workspace.js";
-import { compilePathGlob, walkGitIgnoredFiles } from "../dist/gitignore.js";
+import { compilePathGlob, extractGlobDirectoryPrefix, walkGitIgnoredFiles } from "../dist/gitignore.js";
 
 function tempDir(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `pocket-harness-${name}-`));
@@ -162,4 +162,94 @@ test("compilePathGlob fast paths match standard patterns and reject line breaks 
   assert.equal(basePref.test("test_one.ts"), true);
   assert.equal(basePref.test("a/b/test_two.ts"), true);
   assert.equal(basePref.test("a/test_dir/other.ts"), false);
+
+  assert.equal(extractGlobDirectoryPrefix("src/components/**/*.tsx"), "src/components");
+  assert.equal(extractGlobDirectoryPrefix("./src/foo*.ts"), "src");
+  assert.equal(extractGlobDirectoryPrefix("src/{a,b}/*.ts"), "src");
+  assert.equal(extractGlobDirectoryPrefix("**/*.ts"), undefined);
+  assert.equal(extractGlobDirectoryPrefix("{src,lib}/**/*.ts"), undefined);
+  assert.equal(extractGlobDirectoryPrefix("../src/*.ts"), undefined);
+  assert.equal(extractGlobDirectoryPrefix("*.ts"), undefined);
+});
+
+test("glob and search_files narrow traversal to literal directory prefixes and preserve order across parallel directory prefetch", async () => {
+  const root = tempDir("narrow-and-prefetch");
+  try {
+    writeFile(root, ".gitignore", "target/ignored.txt\n");
+    for (let i = 0; i < 20; i++) {
+      writeFile(root, `other/dir_${String(i).padStart(2, "0")}/file.txt`, `needle ${i}\n`);
+    }
+    writeFile(root, "target/a/one.txt", "needle one\n");
+    writeFile(root, "target/b/two.txt", "needle two\n");
+    writeFile(root, "target/ignored.txt", "needle ignored\n");
+
+    const workspace = new Workspace(root);
+    const context = { workspace, signal: new AbortController().signal };
+
+    const globRes = await executeTool("glob", { pattern: "target/**/*.txt" }, context);
+    assert.equal(globRes.isError, false);
+    assert.deepEqual(globRes.rawOutput.files, [
+      path.join("target", "a", "one.txt"),
+      path.join("target", "b", "two.txt"),
+    ]);
+    // Narrowed walk only visits files under target/, not the 20 files under other/.
+    assert.equal(globRes.rawOutput.visitedFiles, 2);
+
+    const searchRes = await executeTool(
+      "search_files",
+      { pattern: "needle", literal: true, include: "target/**/*.txt", output_mode: "files" },
+      context,
+    );
+    assert.equal(searchRes.isError, false);
+    assert.deepEqual(searchRes.rawOutput.files, [
+      path.join("target", "a", "one.txt"),
+      path.join("target", "b", "two.txt"),
+    ]);
+    assert.equal(searchRes.rawOutput.visitedFiles, 2);
+
+    const missingRes = await executeTool("glob", { pattern: "nonexistent/**/*.txt" }, context);
+    assert.equal(missingRes.isError, false);
+    assert.deepEqual(missingRes.rawOutput.files, []);
+    assert.equal(missingRes.rawOutput.visitedFiles, 0);
+
+    // Parallel sibling directory prefetch must still yield exact sorted order across 20 sibling dirs.
+    const allOther = await executeTool("glob", { pattern: "other/**/*.txt" }, context);
+    assert.equal(allOther.isError, false);
+    assert.deepEqual(
+      allOther.rawOutput.files,
+      Array.from({ length: 20 }, (_, i) => path.join("other", `dir_${String(i).padStart(2, "0")}`, "file.txt")),
+    );
+
+    // Literal prefixes must never expose .git contents or bypass ignore rules via different casing.
+    writeFile(root, ".git/config", "secret-git-config\n");
+    writeFile(root, "nested/.git/config", "nested-git-config\n");
+    writeFile(root, ".gitignore", "target/ignored.txt\nSECRET/\n");
+    writeFile(root, "SECRET/a.txt", "classified\n");
+
+    const gitGlob = await executeTool("glob", { pattern: ".git/**/*" }, context);
+    assert.equal(gitGlob.isError, false);
+    assert.deepEqual(gitGlob.rawOutput.files, []);
+
+    const nestedGitSearch = await executeTool(
+      "search_files",
+      { pattern: "nested-git-config", literal: true, include: "nested/.git/**/*", output_mode: "files" },
+      context,
+    );
+    assert.equal(nestedGitSearch.isError, false);
+    assert.deepEqual(nestedGitSearch.rawOutput.files, []);
+
+    const caseMismatchGlob = await executeTool("glob", { pattern: "secret/*.txt" }, context);
+    assert.equal(caseMismatchGlob.isError, false);
+    assert.deepEqual(caseMismatchGlob.rawOutput.files, []);
+
+    const caseMismatchSearch = await executeTool(
+      "search_files",
+      { pattern: "classified", literal: true, include: "secret/*.txt", output_mode: "files" },
+      context,
+    );
+    assert.equal(caseMismatchSearch.isError, false);
+    assert.deepEqual(caseMismatchSearch.rawOutput.files, []);
+  } finally {
+    removeDir(root);
+  }
 });
