@@ -1119,3 +1119,162 @@ test("first bakery lock does not block synchronously on process identity lookup"
     removeDir(dataDir);
   }
 });
+
+test("saveAsync, saveCursorAsync, deleteCursorAsync, and listAsync work without blocking the event loop", async () => {
+  const dataDir = tempDir("async-store");
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const sessionA = makeSession("async-a", { updatedAt: "2026-01-01T00:00:01.000Z", title: "Alpha" });
+    const sessionB = makeSession("async-b", { updatedAt: "2026-01-01T00:00:02.000Z", title: "Beta" });
+
+    // Concurrent saveAsync calls on the same session must serialize cleanly without SessionConflictError.
+    await store.saveAsync(sessionA);
+    const updated1 = {
+      ...sessionA,
+      updatedAt: "2026-01-01T00:00:03.000Z",
+      messages: [...sessionA.messages, { role: "user", content: "msg-1" }],
+    };
+    const updated2 = {
+      ...updated1,
+      updatedAt: "2026-01-01T00:00:04.000Z",
+      messages: [...updated1.messages, { role: "assistant", content: "msg-2" }],
+    };
+    await Promise.all([store.saveAsync(updated1), store.saveAsync(updated2)]);
+    const reloaded = store.load("async-a");
+    assert.equal(reloaded.messages.length, 3);
+    assert.equal(reloaded.messages[2].content, "msg-2");
+
+    // While a lock is held externally, saveAsync yields to the event loop instead of blocking it.
+    await store.saveAsync(sessionB);
+    const lockPath = path.join(dataDir, "sessions", "async-b.json.lock");
+    const release = acquireBakeryLockSync(lockPath, { lockTimeoutMs: 2_000, lockStaleMs: 5_000 });
+    let timerTicks = 0;
+    const ticker = setInterval(() => { timerTicks += 1; }, 10);
+    setTimeout(() => { release(); }, 60);
+    try {
+      await store.saveAsync({
+        ...sessionB,
+        updatedAt: "2026-01-01T00:00:05.000Z",
+        title: "Beta updated",
+      });
+    } finally {
+      clearInterval(ticker);
+    }
+    assert.ok(timerTicks >= 1, `expected event loop timer to fire while saveAsync waited for lock, got ${timerTicks} ticks`);
+    assert.equal(store.load("async-b").title, "Beta updated");
+
+    // saveCursorAsync and deleteCursorAsync round-trip cleanly and reject invalid checkpoints.
+    await store.saveCursorAsync("async-a", "cur_1", {
+      messages: reloaded.messages,
+      transcript: reloaded.transcript,
+      archivedMessages: [],
+      title: "Alpha",
+    });
+    const loadedCursor = store.loadCursor("async-a", "cur_1");
+    assert.equal(loadedCursor.messages.length, 3);
+    await assert.rejects(
+      () => store.saveCursorAsync("async-a", "cur_bad", "not-an-object"),
+      /Cursor checkpoint must be an object/,
+    );
+    await store.deleteCursorAsync("async-a", "cur_1");
+    assert.throws(() => store.loadCursor("async-a", "cur_1"));
+
+    // listAsync skips corrupt session files, rebuilds missing summaries, and matches sync list() order.
+    fs.writeFileSync(path.join(dataDir, "sessions", "corrupt.json"), "{bad json", "utf8");
+    fs.unlinkSync(path.join(dataDir, "sessions", "async-b.json.meta"));
+    const asyncList = await store.listAsync();
+    const syncList = store.list();
+    assert.deepEqual(asyncList, syncList);
+    assert.deepEqual(asyncList.map((entry) => entry.id), ["async-b", "async-a"]);
+  } finally {
+    removeDir(dataDir);
+  }
+});
+
+test("deleteAsync prevents queued saveAsync from recreating a deleted session and mutations during saveAsync are not lost", async () => {
+  const dataDir = tempDir("async-races");
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+
+    // 1. A pending saveAsync must not recreate a session deleted concurrently via deleteAsync,
+    // and requireExisting: true prevents a separate post-delete save from recreating it either.
+    const doomed = makeSession("doomed-1", { title: "Initial" });
+    await store.saveAsync(doomed);
+    const lockPath = path.join(dataDir, "sessions", "doomed-1.json.lock");
+    const release = acquireBakeryLockSync(lockPath, { lockTimeoutMs: 2_000, lockStaleMs: 5_000 });
+    const pendingSave = store.saveAsync({ ...doomed, title: "Stale update", updatedAt: "2026-01-01T00:00:10.000Z" });
+    const pendingDelete = store.deleteAsync("doomed-1");
+    // While an async operation is waiting to acquire the lock, a same-process sync save fails fast
+    // instead of blocking the event loop until timeout.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.throws(
+      () => store.save({ ...doomed, title: "Sync collide" }),
+      /Cannot acquire synchronous lock/,
+    );
+    setTimeout(() => { release(); }, 30);
+    await Promise.all([pendingSave, pendingDelete]);
+    assert.equal(store.exists("doomed-1"), false);
+    assert.deepEqual((await store.listAsync()).map((entry) => entry.id), []);
+    await assert.rejects(
+      () => store.saveAsync({ ...doomed, title: "Late rename" }, { requireExisting: true }),
+      /Unknown session/,
+    );
+    assert.equal(store.exists("doomed-1"), false);
+
+    // 2. Mutating a live session object while saveAsync is in flight must not cause the cache
+    // to treat the unpersisted mutation as already saved.
+    const live = makeSession("mutating-1", { title: "Title A", updatedAt: "2026-01-01T00:00:01.000Z" });
+    await store.saveAsync(live);
+    live.title = "Title B";
+    live.updatedAt = "2026-01-01T00:00:02.000Z";
+    const saveB = store.saveAsync(live);
+    // Mutate the live object immediately before saveB finishes awaiting I/O.
+    live.title = "Title C";
+    live.updatedAt = "2026-01-01T00:00:03.000Z";
+    await saveB;
+    assert.equal((await store.loadAsync("mutating-1")).title, "Title B");
+    // A subsequent saveAsync must still see Title C as changed and persist it.
+    await store.saveAsync(live);
+    assert.equal((await store.loadAsync("mutating-1")).title, "Title C");
+
+    // 3. Async attachments round-trip via assertAttachmentCapacityAsync, saveAsync, and loadAsync.
+    const mediaSession = makeSession("media-async-1", {
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "see image" },
+            { type: "image", data: Buffer.from("fake-png-bytes").toString("base64"), mimeType: "image/png" },
+          ],
+        },
+      ],
+    });
+    await store.assertAttachmentCapacityAsync("media-async-1", {
+      messages: [],
+      archivedMessages: [],
+      transcript: [],
+    }, mediaSession.messages[0].content);
+    await store.saveAsync(mediaSession);
+    const loadedMedia = await store.loadAsync("media-async-1");
+    assert.equal(loadedMedia.messages[0].content[1].data, Buffer.from("fake-png-bytes").toString("base64"));
+
+    // 4. Concurrent updateAsync metadata changes serialize atomically and preserve both updates.
+    const metaSession = makeSession("meta-atomic-1", { title: "Before", archived: false });
+    await store.saveAsync(metaSession);
+    await Promise.all([
+      store.updateAsync("meta-atomic-1", (stored) => {
+        stored.title = "Renamed";
+        return true;
+      }),
+      store.updateAsync("meta-atomic-1", (stored) => {
+        stored.archived = true;
+        return true;
+      }),
+    ]);
+    const finalMeta = await store.loadAsync("meta-atomic-1");
+    assert.equal(finalMeta.title, "Renamed");
+    assert.equal(finalMeta.archived, true);
+  } finally {
+    removeDir(dataDir);
+  }
+});

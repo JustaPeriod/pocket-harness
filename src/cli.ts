@@ -396,7 +396,7 @@ async function runSessions(loaded: LoadedConfig, archived: CliOptions["archived"
     import("./format.js"),
   ]);
   const store = new SessionStore(loaded.config.dataDir);
-  const sessions = filterSessions(store.list(), archived);
+  const sessions = filterSessions(await store.listAsync(), archived);
   if (sessions.length === 0) {
     process.stdout.write("No saved sessions.\n");
     return;
@@ -529,8 +529,8 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
   };
   attachReadline();
 
-  const printSessions = (archived: CliOptions["archived"] = "exclude") => {
-    const sessions = filterSessions(core.store.list(), archived);
+  const printSessions = async (archived: CliOptions["archived"] = "exclude") => {
+    const sessions = filterSessions(await core.store.listAsync(), archived);
     if (sessions.length === 0) {
       process.stderr.write("No saved sessions.\n");
       return;
@@ -613,9 +613,9 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       }
       if (trimmed === "/sessions" || trimmed.startsWith("/sessions ")) {
         const arg = trimmed.slice("/sessions".length).trim().toLowerCase();
-        if (arg === "all" || arg === "include") printSessions("include");
-        else if (arg === "archived" || arg === "only") printSessions("only");
-        else printSessions("exclude");
+        if (arg === "all" || arg === "include") await printSessions("include");
+        else if (arg === "archived" || arg === "only") await printSessions("only");
+        else await printSessions("exclude");
         continue;
       }
       if (trimmed === "/images") {

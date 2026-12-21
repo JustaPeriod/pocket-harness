@@ -1,4 +1,5 @@
 import * as NodeCrypto from "node:crypto";
+import * as NodePath from "node:path";
 
 import { abortError, isAbortError, throwIfAborted } from "./abort.js";
 import { STARTUP_CATALOG_GRACE_MS, type CatalogLookup, type CatalogModel } from "./catalog.js";
@@ -78,7 +79,7 @@ import {
 import { limitToolName, sanitizeToolName, uniqueModelToolName } from "./mcp.js";
 import { writeDebugLog } from "./debugLog.js";
 import { buildSystemPrompt, discoverNestedInstructions, instructionPathKey } from "./prompt.js";
-import { SessionAttachmentLimitError, SessionStore, type CacheUsage, type PersistedSubagentState, type SessionSummary, type StoredCursor, type StoredSession, type TranscriptEntry } from "./sessionStore.js";
+import { SessionAttachmentLimitError, SessionNotFoundError, SessionStore, type CacheUsage, type PersistedSubagentState, type SessionSummary, type StoredCursor, type StoredSession, type TranscriptEntry } from "./sessionStore.js";
 import {
   MAX_ACP_TEXT_CHARS,
   MAX_MODEL_OUTPUT_CHARS,
@@ -384,11 +385,17 @@ const PARALLEL_READ_BUILTIN_TOOLS = new Set([
   "subagent_status",
   "skill",
 ]);
+const PARALLEL_EDIT_BUILTIN_TOOLS = new Set([
+  "write_file",
+  "edit_file",
+  "edit_batch",
+  "apply_patch",
+]);
 const MAX_PARALLEL_TOOL_CALLS = 8;
 const MAX_UNREAD_NOTICE_SUBAGENTS = 20;
 const TOOL_IMAGE_QUOTA_OMISSION = "[Some tool images were omitted because the session attachment limit was reached.]";
 
-type ToolBatchKind = "read" | "subagent" | "sequential";
+type ToolBatchKind = "read" | "edit" | "subagent" | "sequential";
 
 function hasMatchingToolHooks(session: AgentSession, toolName: string): boolean {
   return (session.hooks ?? []).some(
@@ -398,13 +405,41 @@ function hasMatchingToolHooks(session: AgentSession, toolName: string): boolean 
   );
 }
 
-function toolBatchKind(
+function normalizeEditTargetKey(filePath: string): string {
+  return process.platform === "win32" || process.platform === "darwin"
+    ? filePath.toLowerCase()
+    : filePath;
+}
+
+function isInstructionTargetPath(filePath: string): boolean {
+  const base = NodePath.basename(filePath).toLowerCase();
+  return base === "agents.md" || base === "agents.override.md";
+}
+
+function editPathsOverlap(existing: ReadonlySet<string>, next: readonly string[]): boolean {
+  for (const candidate of next) {
+    if (existing.has(candidate)) return true;
+    const candidatePrefix = candidate.endsWith(NodePath.sep)
+      ? candidate
+      : `${candidate}${NodePath.sep}`;
+    for (const prev of existing) {
+      const prevPrefix = prev.endsWith(NodePath.sep) ? prev : `${prev}${NodePath.sep}`;
+      if (candidate.startsWith(prevPrefix) || prev.startsWith(candidatePrefix)) return true;
+    }
+  }
+  return false;
+}
+
+function toolBatchInfo(
   session: AgentSession,
   call: LlmToolCall,
   bindings?: readonly McpToolBinding[],
-): ToolBatchKind {
+): { kind: ToolBatchKind; editPaths?: string[] } {
   if (hasMatchingToolHooks(session, call.name)) {
-    return "sequential";
+    return { kind: "sequential" };
+  }
+  if ((session.disabledTools ?? []).includes(call.name)) {
+    return { kind: "sequential" };
   }
   if (
     call.name === "subagent" ||
@@ -412,7 +447,26 @@ function toolBatchKind(
     call.name === "subagent_wait" ||
     call.name === "subagent_cancel"
   ) {
-    return "subagent";
+    return { kind: "subagent" };
+  }
+  if (PARALLEL_EDIT_BUILTIN_TOOLS.has(call.name)) {
+    try {
+      const args = parseToolArguments(call.arguments);
+      const descriptor = describeToolCall(call.name, args, session.workspace);
+      const locations = descriptor.locations ?? [];
+      if (
+        locations.length === 0 ||
+        locations.some((location) => isInstructionTargetPath(location.path))
+      ) {
+        return { kind: "sequential" };
+      }
+      return {
+        kind: "edit",
+        editPaths: [...new Set(locations.map((location) => normalizeEditTargetKey(location.path)))],
+      };
+    } catch {
+      return { kind: "sequential" };
+    }
   }
   const isBuiltinTool = TOOL_DEFINITIONS.some((tool) => tool.function.name === call.name);
   const binding = isBuiltinTool
@@ -421,9 +475,11 @@ function toolBatchKind(
         (entry) => entry.modelName === call.name,
       );
   if (binding !== undefined) {
-    return binding.readOnly === true && binding.requiresPermission !== true ? "read" : "sequential";
+    return {
+      kind: binding.readOnly === true && binding.requiresPermission !== true ? "read" : "sequential",
+    };
   }
-  return PARALLEL_READ_BUILTIN_TOOLS.has(call.name) ? "read" : "sequential";
+  return { kind: PARALLEL_READ_BUILTIN_TOOLS.has(call.name) ? "read" : "sequential" };
 }
 
 function fitRawOutputString(text: string): { output: string; truncated: true } {
@@ -712,14 +768,12 @@ export class HarnessCore {
     return session;
   }
 
-  loadSession(
-    id: string,
+  private hydrateLoadedSession(
+    stored: StoredSession,
     cwd?: string,
     additionalDirectories?: readonly string[],
     clientSystemPrompt?: ClientSystemPrompt,
-    options?: { persist?: boolean },
   ): AgentSession {
-    const stored = this.store.load(id);
     const effectiveCwd = cwd ?? stored.cwd;
     const effectiveAdditional =
       additionalDirectories !== undefined
@@ -734,7 +788,7 @@ export class HarnessCore {
     trimArchivedMessages(archivedMessages, this.archivedMessageLimit());
     let instructionPaths: string[] = [];
     let discoveredSkills: SkillInfo[] = [];
-    const session: AgentSession = {
+    return {
       ...stored,
       cwd: workspace.cwd,
       additionalDirectories: [...workspace.roots.slice(1)],
@@ -786,7 +840,40 @@ export class HarnessCore {
           : undefined,
       deleted: false,
     };
+  }
+
+  loadSession(
+    id: string,
+    cwd?: string,
+    additionalDirectories?: readonly string[],
+    clientSystemPrompt?: ClientSystemPrompt,
+    options?: { persist?: boolean },
+  ): AgentSession {
+    const stored = this.store.load(id);
+    const session = this.hydrateLoadedSession(stored, cwd, additionalDirectories, clientSystemPrompt);
     if (options?.persist !== false) this.persistSession(session);
+    return session;
+  }
+
+  async loadSessionAsync(
+    id: string,
+    cwd?: string,
+    additionalDirectories?: readonly string[],
+    clientSystemPrompt?: ClientSystemPrompt,
+    options?: { persist?: boolean },
+  ): Promise<AgentSession> {
+    if (options?.persist === false) {
+      const stored = await this.store.loadAsync(id);
+      return this.hydrateLoadedSession(stored, cwd, additionalDirectories, clientSystemPrompt);
+    }
+    let session!: AgentSession;
+    await this.store.updateAsync(id, (stored) => {
+      session = this.hydrateLoadedSession(stored, cwd, additionalDirectories, clientSystemPrompt);
+      session.updatedAt = new Date().toISOString();
+      Object.assign(stored, toStoredSession(session));
+      session.pendingTokenUsagePersist = false;
+      return true;
+    });
     return session;
   }
 
@@ -897,6 +984,20 @@ export class HarnessCore {
     }
   }
 
+  async linkForkAsync(source: AgentSession, forked: AgentSession): Promise<void> {
+    if (source.deleted === true) {
+      throw new SessionNotFoundError(`Unknown session: ${source.id}`);
+    }
+    const previous = source.childSessionIds;
+    source.childSessionIds = [...(previous ?? []), forked.id];
+    try {
+      await this.persistSessionAsync(source, undefined, { requireExisting: true });
+    } catch (error) {
+      source.childSessionIds = previous;
+      throw error;
+    }
+  }
+
   branchSession(source: AgentSession, title?: string): AgentSession {
     const branch = this.forkSession(source);
     const requested = title?.trim();
@@ -907,11 +1008,46 @@ export class HarnessCore {
     return branch;
   }
 
+  async branchSessionAsync(source: AgentSession, title?: string): Promise<AgentSession> {
+    const branch = this.forkSession(source, undefined, undefined, undefined, {
+      linkParent: false,
+      persist: false,
+    });
+    const requested = title?.trim();
+    if (requested !== undefined && requested.length > 0) {
+      branch.title = requested.length <= 100 ? requested : `${requested.slice(0, 97)}...`;
+    }
+    await this.persistSessionAsync(branch);
+    try {
+      await this.linkForkAsync(source, branch);
+    } catch (error) {
+      await this.store.deleteAsync(branch.id).catch(() => {});
+      throw error;
+    }
+    return branch;
+  }
+
   persistSession(session: AgentSession, host?: AgentHost): void {
     if (session.deleted === true) return;
     try {
       session.updatedAt = new Date().toISOString();
       this.store.save(toStoredSession(session));
+      session.pendingTokenUsagePersist = false;
+    } catch (error) {
+      host?.debug?.(`Could not save session ${session.id}: ${errorMessage(error)}`);
+      throw error;
+    }
+  }
+
+  async persistSessionAsync(
+    session: AgentSession,
+    host?: AgentHost,
+    options?: { requireExisting?: boolean },
+  ): Promise<void> {
+    if (session.deleted === true) return;
+    try {
+      session.updatedAt = new Date().toISOString();
+      await this.store.saveAsync(toStoredSession(session), options);
       session.pendingTokenUsagePersist = false;
     } catch (error) {
       host?.debug?.(`Could not save session ${session.id}: ${errorMessage(error)}`);
@@ -978,7 +1114,7 @@ export class HarnessCore {
         session.deleted !== true
       ) {
         try {
-          this.persistSession(session, host);
+          await this.persistSessionAsync(session, host);
         } catch {
           // Best-effort flush of deferred background usage.
         }
@@ -1012,7 +1148,7 @@ export class HarnessCore {
     if (promptCancelled()) {
       return "cancelled";
     }
-    this.store.assertAttachmentCapacity(session.id, session, [
+    await this.store.assertAttachmentCapacityAsync(session.id, session, [
       ...(prompt.parts ?? []),
       ...promptImages.map((image) => ({ type: "image" as const, ...image })),
     ]);
@@ -1020,26 +1156,34 @@ export class HarnessCore {
       const commandText = userText.trim();
       if (commandText === "/undo") {
         const previousCursors = (session.cursors ?? []).map((cursor) => cursor.id);
-        const notice = this.undoSession(session);
-        await host.cursorsInvalidated?.(previousCursors.filter((id) => !session.cursors?.some((cursor) => cursor.id === id)));
+        const notice = this.undoSession(session, { persist: false });
+        const removedCursors = previousCursors.filter((id) => !session.cursors?.some((cursor) => cursor.id === id));
+        await host.cursorsInvalidated?.(removedCursors);
         await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
-        this.persistSession(session, host);
+        await this.persistSessionAsync(session, host);
+        for (const cursorId of removedCursors) {
+          try { await this.store.deleteCursorAsync(session.id, cursorId); } catch { /* The persisted cursor list is authoritative. */ }
+        }
         return "end_turn";
       }
       if (commandText === "/redo") {
         const previousCursors = (session.cursors ?? []).map((cursor) => cursor.id);
-        const notice = this.redoSession(session);
-        await host.cursorsInvalidated?.(previousCursors.filter((id) => !session.cursors?.some((cursor) => cursor.id === id)));
+        const notice = this.redoSession(session, { persist: false });
+        const removedCursors = previousCursors.filter((id) => !session.cursors?.some((cursor) => cursor.id === id));
+        await host.cursorsInvalidated?.(removedCursors);
         await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
-        this.persistSession(session, host);
+        await this.persistSessionAsync(session, host);
+        for (const cursorId of removedCursors) {
+          try { await this.store.deleteCursorAsync(session.id, cursorId); } catch { /* The persisted cursor list is authoritative. */ }
+        }
         return "end_turn";
       }
       const branchMatch = /^\/branch(?:\s+([\s\S]*))?$/u.exec(commandText);
       if (branchMatch !== null) {
-        const branch = this.branchSession(session, branchMatch[1]?.trim());
+        const branch = await this.branchSessionAsync(session, branchMatch[1]?.trim());
         const notice = `Created branch session ${branch.id}${branch.title === undefined ? "" : ` (${branch.title})`}.`;
         await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
-        this.persistSession(session, host);
+        await this.persistSessionAsync(session, host);
         return "end_turn";
       }
     }
@@ -1098,7 +1242,7 @@ export class HarnessCore {
     if (promptHook.denied) {
       const notice = `Prompt blocked by hook: ${promptHook.reason ?? "no reason given"}`;
       await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
-      this.persistSession(session, host);
+      await this.persistSessionAsync(session, host);
       return "end_turn";
     }
     if (promptHook.output.length > 0) {
@@ -1156,13 +1300,13 @@ export class HarnessCore {
         id: newId("cur"), messageId: userEntry.id,
         ...(liveAnchorMessageId === undefined ? {} : { liveAnchorMessageId }),
       };
-      this.store.saveCursor(session.id, cursor.id, checkpoint);
+      await this.store.saveCursorAsync(session.id, cursor.id, checkpoint);
       const cursors = session.cursors ?? (session.cursors = []);
       cursors.push(cursor);
       const invalidated = cursors.length > 20 ? cursors.splice(0, cursors.length - 20) : [];
-      this.persistSession(session, host);
+      await this.persistSessionAsync(session, host);
       for (const old of invalidated) {
-        try { this.store.deleteCursor(session.id, old.id); }
+        try { await this.store.deleteCursorAsync(session.id, old.id); }
         catch (error) { host.debug?.(`Could not remove expired cursor ${old.id}: ${errorMessage(error)}`); }
       }
       await host.cursorCreated(cursor, invalidated.map((old) => old.id));
@@ -1287,7 +1431,7 @@ export class HarnessCore {
               );
               session.providerResponseState = undefined;
               if (explicitRejection) session.responsesChainingDisabled = true;
-              this.persistSession(session, host);
+              await this.persistSessionAsync(session, host);
               continue;
             }
             if (
@@ -1487,14 +1631,31 @@ export class HarnessCore {
         // Reserve images as parallel calls finish, before any of them can emit
         // or persist their results, so their combined size obeys the quota.
         const reservedToolImages: WireImage[] = [];
-        const batches: Array<{ kind: ToolBatchKind; calls: LlmToolCall[] }> = [];
+        const batches: Array<{ kind: ToolBatchKind; calls: LlmToolCall[]; editPaths?: Set<string> }> = [];
         for (const call of toolCalls) {
-          const kind = toolBatchKind(session, call, stepBindings);
+          const info = toolBatchInfo(session, call, stepBindings);
           const previous = batches.at(-1);
-          if (kind !== "sequential" && previous?.kind === kind) {
+          if (
+            info.kind === "edit" &&
+            previous?.kind === "edit" &&
+            previous.editPaths !== undefined &&
+            info.editPaths !== undefined &&
+            !editPathsOverlap(previous.editPaths, info.editPaths)
+          ) {
+            previous.calls.push(call);
+            for (const target of info.editPaths) previous.editPaths.add(target);
+          } else if (
+            info.kind !== "sequential" &&
+            info.kind !== "edit" &&
+            previous?.kind === info.kind
+          ) {
             previous.calls.push(call);
           } else {
-            batches.push({ kind, calls: [call] });
+            batches.push({
+              kind: info.kind,
+              calls: [call],
+              ...(info.editPaths === undefined ? {} : { editPaths: new Set(info.editPaths) }),
+            });
           }
         }
         const executeOneToolCall = async (
@@ -1668,7 +1829,7 @@ export class HarnessCore {
           ];
           session.messages.push({ role: "user", content: parts, origin: "tool" });
         }
-        this.persistSession(session, host);
+        await this.persistSessionAsync(session, host);
         if (cancelledDuringTools || signal.aborted) {
           stopReason = "cancelled";
           break;
@@ -1689,7 +1850,7 @@ export class HarnessCore {
         throw error;
       }
     } finally {
-      this.persistSession(session, host);
+      await this.persistSessionAsync(session, host);
     }
     return stopReason;
   }
@@ -1739,10 +1900,16 @@ export class HarnessCore {
     session.tokenUsage = next;
     if (options?.persist === true && session.deleted !== true) {
       if ((session.activePrompts ?? 0) === 0) {
-        try {
-          this.persistSession(session, options.host);
-        } catch {
-          // Best-effort persistence for background usage updates.
+        if (this.store.hasActiveAsyncOp(session.id)) {
+          void this.persistSessionAsync(session, options.host).catch(() => {
+            // Best-effort persistence for background usage updates.
+          });
+        } else {
+          try {
+            this.persistSession(session, options.host);
+          } catch {
+            // Best-effort persistence for background usage updates.
+          }
         }
       } else {
         session.pendingTokenUsagePersist = true;
@@ -2094,11 +2261,9 @@ export class HarnessCore {
                           session.pendingTokenUsagePersist = true;
                           return;
                         }
-                        try {
-                          this.persistSession(session, host);
-                        } catch {
+                        void this.persistSessionAsync(session, host).catch(() => {
                           // Best-effort persistence for background compaction usage.
-                        }
+                        });
                       },
                     }
                   : {}),
@@ -2239,7 +2404,7 @@ export class HarnessCore {
           this.summaryContext(session),
         ),
       );
-      this.persistSession(session, host);
+      await this.persistSessionAsync(session, host);
       return "end_turn";
     }
     const transaction = beginMediaCompactionTransaction(session, host, { publishStarts: true, publishDeltas: true, always: true })!;
@@ -2266,7 +2431,7 @@ export class HarnessCore {
       const usedAfterCompact = Math.max(0, Math.round(this.localContextTokens(session, tools)));
       session.contextUsedTokens = usedAfterCompact;
       try {
-        this.persistSession(session, host);
+        await this.persistSessionAsync(session, host);
       } catch (error) {
         commitPersistFailed = true;
         throw error;
@@ -2276,10 +2441,10 @@ export class HarnessCore {
       // The ACP host records published events in the transcript. Save those
       // after the state commit so a reload can replay the completed compaction.
       try {
-        this.persistSession(session, host);
+        await this.persistSessionAsync(session, host);
       } catch (error) {
         host.debug?.(`Retrying compaction event save after failure: ${errorMessage(error)}`);
-        this.persistSession(session, host);
+        await this.persistSessionAsync(session, host);
       }
       await this.emitUsage(
         host,
@@ -2289,7 +2454,7 @@ export class HarnessCore {
       return signal.aborted ? "cancelled" : "end_turn";
     } catch (error) {
       if (!committed) await transaction.rollback(signal.aborted ? abortError() : error);
-      if (!commitPersistFailed && !committed) this.persistSession(session, host);
+      if (!commitPersistFailed && !committed) await this.persistSessionAsync(session, host);
       if (signal.aborted) return "cancelled";
       throw new HarnessError(`Could not compact context: ${errorMessage(error)}`);
     }
@@ -2821,13 +2986,13 @@ export class HarnessCore {
     }
     if (anchorId === undefined || userId === undefined) return;
     const cursor: StoredCursor = { id: newId("cur"), messageId: userId, endAnchorMessageId: anchorId };
-    this.store.saveCursor(session.id, cursor.id, this.makeCheckpoint(session));
+    await this.store.saveCursorAsync(session.id, cursor.id, this.makeCheckpoint(session));
     const cursors = session.cursors ?? (session.cursors = []);
     cursors.push(cursor);
     const invalidated = cursors.length > 20 ? cursors.splice(0, cursors.length - 20) : [];
-    this.persistSession(session, host);
+    await this.persistSessionAsync(session, host);
     for (const old of invalidated) {
-      try { this.store.deleteCursor(session.id, old.id); }
+      try { await this.store.deleteCursorAsync(session.id, old.id); }
       catch (error) { host.debug?.(`Could not remove expired cursor ${old.id}: ${errorMessage(error)}`); }
     }
     await host.cursorCreated(cursor, invalidated.map((old) => old.id));
@@ -3004,7 +3169,7 @@ export class HarnessCore {
     }
   }
 
-  public undoSession(session: AgentSession): string {
+  public undoSession(session: AgentSession, options?: { persist?: boolean }): string {
     if (session.shellJobs.hasRunningJobs() || (session.activeSubagents?.size ?? 0) > 0) {
       return "Cannot undo while background jobs or subagents are running.";
     }
@@ -3023,14 +3188,16 @@ export class HarnessCore {
       }
     }
     const removed = this.pruneCursors(session);
-    this.persistSession(session);
-    for (const cursor of removed) {
-      try { this.store.deleteCursor(session.id, cursor.id); } catch { /* The persisted cursor list is authoritative. */ }
+    if (options?.persist !== false) {
+      this.persistSession(session);
+      for (const cursor of removed) {
+        try { this.store.deleteCursor(session.id, cursor.id); } catch { /* The persisted cursor list is authoritative. */ }
+      }
     }
     return "Undid the previous turn.";
   }
 
-  public redoSession(session: AgentSession): string {
+  public redoSession(session: AgentSession, options?: { persist?: boolean }): string {
     if (session.shellJobs.hasRunningJobs() || (session.activeSubagents?.size ?? 0) > 0) {
       return "Cannot redo while background jobs or subagents are running.";
     }
@@ -3050,9 +3217,11 @@ export class HarnessCore {
       if (session.undoneSubagentIds.size === 0) session.undoneSubagentIds = undefined;
     }
     const removed = this.pruneCursors(session);
-    this.persistSession(session);
-    for (const cursor of removed) {
-      try { this.store.deleteCursor(session.id, cursor.id); } catch { /* The persisted cursor list is authoritative. */ }
+    if (options?.persist !== false) {
+      this.persistSession(session);
+      for (const cursor of removed) {
+        try { this.store.deleteCursor(session.id, cursor.id); } catch { /* The persisted cursor list is authoritative. */ }
+      }
     }
     return "Redid the undone turn.";
   }
@@ -3309,7 +3478,7 @@ export class HarnessCore {
       usedAfterAutoCompact = Math.max(0, Math.round(this.localContextTokens(session, tools)));
       session.contextUsedTokens = usedAfterAutoCompact;
       try {
-        this.persistSession(session, host);
+        await this.persistSessionAsync(session, host);
       } catch (error) {
         await transaction?.rollback(error);
         throw error;
@@ -3431,7 +3600,7 @@ export class HarnessCore {
       usedAfterRecovery = Math.max(0, Math.round(this.localContextTokens(session, tools)));
       session.contextUsedTokens = usedAfterRecovery;
       try {
-        this.persistSession(session, host);
+        await this.persistSessionAsync(session, host);
       } catch (error) {
         await transaction?.rollback(error);
         throw error;
@@ -3646,7 +3815,7 @@ export class HarnessCore {
     });
     await host.emit({ type: "plan_update", todos });
     const output = `Updated todo list with ${todos.length} item(s).`;
-    this.persistSession(session, host);
+    await this.persistSessionAsync(session, host);
     return { output, status: "completed", rawOutput: { todos } };
   }
 
@@ -3751,10 +3920,16 @@ export class HarnessCore {
       ...(isUndone ? { undone: true } : {}),
       ...(preview === undefined ? {} : { resultPreview: preview }),
     };
-    try {
-      this.persistSession(entry.session);
-    } catch {
-      // Best-effort metadata persistence; active run continues.
+    if (this.store.hasActiveAsyncOp(entry.session.id)) {
+      void this.persistSessionAsync(entry.session).catch(() => {
+        // Best-effort metadata persistence; active run continues.
+      });
+    } else {
+      try {
+        this.persistSession(entry.session);
+      } catch {
+        // Best-effort metadata persistence; active run continues.
+      }
     }
   }
 
@@ -4307,7 +4482,7 @@ export class HarnessCore {
           session.backgroundWorkCancelled !== true
         ) {
           try {
-            this.persistSession(session);
+            await this.persistSessionAsync(session);
           } catch {
             // Best-effort parent persistence for background ACP transcript updates.
           }
@@ -4348,7 +4523,7 @@ export class HarnessCore {
           session.backgroundWorkCancelled !== true
         ) {
           try {
-            this.persistSession(session);
+            await this.persistSessionAsync(session);
           } catch {
             // Best-effort parent persistence for background ACP transcript updates.
           }

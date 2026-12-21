@@ -455,6 +455,142 @@ export function acquireBakeryLockSync(
   }
 }
 
+async function readLockSnapshotAsync(filePath: string): Promise<LockSnapshot | undefined> {
+  let handle: fs.promises.FileHandle | undefined;
+  try {
+    handle = await fs.promises.open(filePath, "r");
+    const [stat, raw] = await Promise.all([handle.stat(), handle.readFile("utf8")]);
+    return { mtimeMs: stat.mtimeMs, meta: parseLockMetadata(raw) };
+  } catch {
+    return undefined;
+  } finally {
+    if (handle !== undefined) {
+      try {
+        await handle.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+async function safeUnlinkAsync(filePath: string): Promise<boolean> {
+  try {
+    await fs.promises.unlink(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function writeUniqueLockFileAsync(filePath: string, payload: LockMetadata): Promise<void> {
+  const handle = await fs.promises.open(filePath, "wx", 0o600);
+  try {
+    await handle.writeFile(JSON.stringify(payload), "utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
+async function checkWaitStatusAsync(
+  lockDir: string,
+  myToken: string,
+  myTicket: number,
+  staleMs: number,
+): Promise<"ready" | "wait" | "evicted"> {
+  let entries: string[];
+  try {
+    entries = await fs.promises.readdir(lockDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "evicted";
+    return "wait";
+  }
+
+  const myTicketName = `ticket-${myTicket}-${myToken}`;
+  if (!entries.includes(myTicketName)) return "evicted";
+
+  let mustWait = false;
+  for (const name of entries) {
+    if (name === myTicketName) continue;
+    const entryPath = path.join(lockDir, name);
+    if (name.startsWith(CHOOSING_PREFIX)) {
+      const otherToken = name.slice(CHOOSING_PREFIX.length);
+      if (otherToken === myToken) continue;
+      const snap = await readLockSnapshotAsync(entryPath);
+      if (snap === undefined) {
+        return "wait";
+      }
+      if (isLockSnapshotStale(snap, staleMs)) {
+        await safeUnlinkAsync(entryPath);
+        return "wait";
+      }
+      mustWait = true;
+      continue;
+    }
+    const match = TICKET_PATTERN.exec(name);
+    if (match === null) continue;
+    const otherTicket = Number.parseInt(match[1]!, 10);
+    const otherToken = match[2]!;
+    if (otherToken === myToken) continue;
+    if (!Number.isSafeInteger(otherTicket) || otherTicket <= 0) continue;
+
+    const snap = await readLockSnapshotAsync(entryPath);
+    if (snap === undefined) continue;
+    if (isLockSnapshotStale(snap, staleMs)) {
+      await safeUnlinkAsync(entryPath);
+      continue;
+    }
+    if (otherTicket < myTicket || (otherTicket === myTicket && otherToken < myToken)) {
+      mustWait = true;
+    }
+  }
+  return mustWait ? "wait" : "ready";
+}
+
+async function registerTicketAsync(
+  lockDir: string,
+  token: string,
+): Promise<{ choosingPath: string; choosingRemoved: boolean; ticketPath: string; ticket: number }> {
+  await fs.promises.mkdir(lockDir, { recursive: true });
+  const choosingPath = path.join(lockDir, `${CHOOSING_PREFIX}${token}`);
+  const pidIdentity = currentProcessIdentity();
+  await writeUniqueLockFileAsync(choosingPath, {
+    pid: process.pid,
+    ...(pidIdentity === undefined ? {} : { pidIdentity }),
+    createdAt: Date.now(),
+    token,
+  });
+  let maxTicket = 0;
+  try {
+    for (const name of await fs.promises.readdir(lockDir)) {
+      const match = TICKET_PATTERN.exec(name);
+      if (match === null) continue;
+      const parsed = Number.parseInt(match[1]!, 10);
+      if (Number.isSafeInteger(parsed) && parsed > maxTicket) maxTicket = parsed;
+    }
+  } catch (error) {
+    await safeUnlinkAsync(choosingPath);
+    throw error;
+  }
+  const ticket = maxTicket + 1;
+  const ticketPath = path.join(lockDir, `ticket-${ticket}-${token}`);
+  try {
+    await writeUniqueLockFileAsync(ticketPath, {
+      pid: process.pid,
+      ...(pidIdentity === undefined ? {} : { pidIdentity }),
+      createdAt: Date.now(),
+      token,
+      ticket,
+      heartbeat: true,
+    });
+  } catch (error) {
+    await safeUnlinkAsync(choosingPath);
+    throw error;
+  }
+  const choosingRemoved = await safeUnlinkAsync(choosingPath);
+  return { choosingPath, choosingRemoved, ticketPath, ticket };
+}
+
 export async function acquireBakeryLock(
   lockPath: string,
   options: AcquireLockOptions,
@@ -470,7 +606,7 @@ export async function acquireBakeryLock(
   try {
     while (ticketInfo === undefined) {
       try {
-        ticketInfo = registerTicketSync(lockDir, token);
+        ticketInfo = await registerTicketAsync(lockDir, token);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") {
           if (Date.now() >= deadline) throw new Error(timeoutMessage);
@@ -482,7 +618,7 @@ export async function acquireBakeryLock(
     }
 
     while (true) {
-      const status = checkWaitStatus(
+      const status = await checkWaitStatusAsync(
         lockDir,
         token,
         ticketInfo.ticket,
@@ -507,8 +643,8 @@ export async function acquireBakeryLock(
     };
   } catch (error) {
     if (ticketInfo !== undefined) {
-      safeUnlink(ticketInfo.choosingPath);
-      safeUnlink(ticketInfo.ticketPath);
+      await safeUnlinkAsync(ticketInfo.choosingPath);
+      await safeUnlinkAsync(ticketInfo.ticketPath);
       cleanupEmptyDir(lockDir);
     }
     throw error;

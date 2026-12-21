@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import type { CompactionMetadata, LoadedSkillRef } from "./context.js";
-import { acquireBakeryLockSync } from "./fileLock.js";
+import { acquireBakeryLock, acquireBakeryLockSync } from "./fileLock.js";
 import type { AgentEvent, ClientSystemPrompt, PlanItem, TokenUsage, WireContentPart, WireImage, WireMessage } from "./types.js";
 
 export interface TranscriptEntry {
@@ -1159,6 +1159,164 @@ function acquireLockSync(
   });
 }
 
+async function acquireLockAsync(
+  lockPath: string,
+  options: { lockTimeoutMs: number; lockStaleMs: number },
+): Promise<() => void> {
+  return await acquireBakeryLock(lockPath, {
+    lockTimeoutMs: options.lockTimeoutMs,
+    lockStaleMs: options.lockStaleMs,
+    pollMs: LOCK_POLL_MS,
+    timeoutMessage: `Timed out waiting for session lock ${lockPath}.`,
+  });
+}
+
+async function writeSnapshotAtomicAsync(
+  filePath: string,
+  text: string,
+  fsync: boolean,
+  ensureDir = true,
+): Promise<void> {
+  if (ensureDir) await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+  const tempPath = `${filePath}.${process.pid}.${Date.now().toString(36)}.${NodeCrypto.randomUUID().slice(0, 8)}.tmp`;
+  let renamed = false;
+  try {
+    if (fsync) {
+      const handle = await fs.promises.open(tempPath, "w");
+      try {
+        await handle.writeFile(text, "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+    } else {
+      await fs.promises.writeFile(tempPath, text, "utf8");
+    }
+    await fs.promises.rename(tempPath, filePath);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try {
+        await fs.promises.unlink(tempPath);
+      } catch {
+        // The temp file may already have been renamed or never created.
+      }
+    }
+  }
+}
+
+async function rewriteJournalAtomicAsync(journalPath: string, text: string): Promise<void> {
+  const tempPath = `${journalPath}.${NodeCrypto.randomUUID()}.tmp`;
+  let renamed = false;
+  try {
+    await fs.promises.writeFile(tempPath, text, "utf8");
+    await fs.promises.rename(tempPath, journalPath);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try { await fs.promises.unlink(tempPath); }
+      catch { /* The temp file may already have been renamed or never created. */ }
+    }
+  }
+}
+
+function snapshotSessionForSave(session: StoredSession): StoredSession {
+  return {
+    ...session,
+    additionalDirectories: [...session.additionalDirectories],
+    ...(session.clientSystemPrompt === undefined
+      ? {}
+      : { clientSystemPrompt: structuredClone(session.clientSystemPrompt) }),
+    ...(session.lastCompaction === undefined
+      ? {}
+      : { lastCompaction: structuredClone(session.lastCompaction) }),
+    ...(session.lastCacheUsage === undefined
+      ? {}
+      : { lastCacheUsage: { ...session.lastCacheUsage } }),
+    ...(session.tokenUsage === undefined
+      ? {}
+      : { tokenUsage: { ...session.tokenUsage } }),
+    ...(session.todos === undefined
+      ? {}
+      : { todos: structuredClone(session.todos) }),
+    ...(session.loadedSkills === undefined
+      ? {}
+      : { loadedSkills: structuredClone(session.loadedSkills) }),
+    ...(session.childSessionIds === undefined
+      ? {}
+      : { childSessionIds: [...session.childSessionIds] }),
+    ...(session.cursors === undefined
+      ? {}
+      : { cursors: structuredClone(session.cursors) }),
+    messages: [...session.messages],
+    ...(session.archivedMessages === undefined
+      ? {}
+      : { archivedMessages: [...session.archivedMessages] }),
+    transcript: [...session.transcript],
+  };
+}
+
+async function appendJournalRecordAsync(
+  journalPath: string,
+  line: string,
+): Promise<{ error: unknown; restored: boolean } | undefined> {
+  let originalSize = 0;
+  let existed = false;
+  try {
+    const stat = await fs.promises.stat(journalPath);
+    existed = true;
+    originalSize = stat.size;
+    if (stat.size > 0) {
+      const handle = await fs.promises.open(journalPath, "r");
+      try {
+        const lastByte = Buffer.alloc(1);
+        await handle.read(lastByte, 0, 1, stat.size - 1);
+        if (lastByte[0] !== 0x0a) {
+          throw new Error("Session journal has an incomplete record; reload the session before saving.");
+        }
+      } finally {
+        await handle.close();
+      }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  try {
+    await fs.promises.appendFile(journalPath, line, "utf8");
+    return undefined;
+  } catch (error) {
+    try {
+      const bytes = Buffer.from(line, "utf8");
+      const size = (await fs.promises.stat(journalPath)).size;
+      const appended = size - originalSize;
+      if (appended >= 0 && appended <= bytes.length) {
+        const handle = await fs.promises.open(journalPath, "r");
+        const actual = Buffer.alloc(appended);
+        let offset = 0;
+        try {
+          while (offset < appended) {
+            const { bytesRead } = await handle.read(actual, offset, appended - offset, originalSize + offset);
+            if (bytesRead === 0) break;
+            offset += bytesRead;
+          }
+        } finally {
+          await handle.close();
+        }
+        if (offset === appended && actual.equals(bytes.subarray(0, appended))) {
+          if (appended === bytes.length) return undefined;
+          await fs.promises.truncate(journalPath, originalSize);
+          return { error, restored: true };
+        }
+      }
+    } catch (inspectionError) {
+      if (!existed && (inspectionError as NodeJS.ErrnoException).code === "ENOENT") {
+        return { error, restored: true };
+      }
+    }
+    return { error, restored: false };
+  }
+}
+
 function writeSnapshotAtomic(
   filePath: string,
   session: StoredSession,
@@ -1284,6 +1442,9 @@ export class SessionStore {
   private readonly cache = new Map<string, SessionCacheEntry>();
   private readonly largeStrings = new LargeStringFingerprintCache();
   private readonly cursorReferences = new Map<string, { signature: string; references: string[]; chunks: string[] }>();
+  private readonly sessionOpQueues = new Map<string, Promise<void>>();
+  private readonly activeAsyncLockCounts = new Map<string, number>();
+  private readonly deleteEpochs = new Map<string, number>();
   private sessionsDirReady = false;
 
   constructor(dataDir: string, options: SessionStoreOptions = {}) {
@@ -1301,6 +1462,39 @@ export class SessionStore {
     if (this.sessionsDirReady) return;
     fs.mkdirSync(this.sessionsDir, { recursive: true });
     this.sessionsDirReady = true;
+  }
+
+  private async ensureSessionsDirAsync(): Promise<void> {
+    if (this.sessionsDirReady) return;
+    await fs.promises.mkdir(this.sessionsDir, { recursive: true });
+    this.sessionsDirReady = true;
+  }
+
+  hasActiveAsyncOp(id: string): boolean {
+    return this.sessionOpQueues.has(id) || (this.activeAsyncLockCounts.get(id) ?? 0) > 0;
+  }
+
+  private bumpDeleteEpoch(id: string): number {
+    const next = (this.deleteEpochs.get(id) ?? 0) + 1;
+    this.deleteEpochs.set(id, next);
+    if (this.deleteEpochs.size > 1024) {
+      const oldest = this.deleteEpochs.keys().next().value;
+      if (oldest !== undefined && oldest !== id) this.deleteEpochs.delete(oldest);
+    }
+    return next;
+  }
+
+  private enqueueSessionOp<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.sessionOpQueues.get(id) ?? Promise.resolve();
+    const run = previous.then(fn, fn);
+    const settled = run.then(() => undefined, () => undefined);
+    this.sessionOpQueues.set(id, settled);
+    void settled.finally(() => {
+      if (this.sessionOpQueues.get(id) === settled) {
+        this.sessionOpQueues.delete(id);
+      }
+    });
+    return run;
   }
 
   private snapshotPath(id: string): string {
@@ -1596,6 +1790,262 @@ export class SessionStore {
     }
   }
 
+  private async attachmentInventoryAsync(id: string): Promise<Map<string, number>> {
+    const dir = this.attachmentDir(id);
+    let names: string[];
+    try { names = await fs.promises.readdir(dir); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Map();
+      throw error;
+    }
+    const result = new Map<string, number>();
+    for (const name of names) {
+      if (!/^[a-f0-9]{64}$/u.test(name)) continue;
+      const stat = await fs.promises.lstat(path.join(dir, name));
+      if (!stat.isFile()) throw new Error(`Invalid attachment storage entry: ${name}`);
+      result.set(name, stat.size);
+    }
+    return result;
+  }
+
+  private async prepareAttachmentsAsync<T>(id: string, value: T, write: boolean): Promise<T> {
+    const inventory = await this.attachmentInventoryAsync(id);
+    const pending = new Map<string, Buffer>();
+    const refsByData = new Map<string, string>();
+    const mapped = mapSessionAttachments(value, (data) => {
+      const ref = ATTACHMENT_REF_PATTERN.exec(data);
+      if (ref !== null) {
+        if (!inventory.has(ref[1]!)) throw new Error("A saved attachment is missing.");
+        return data;
+      }
+      const cached = refsByData.get(data);
+      if (cached !== undefined) return cached;
+      const known = this.largeStrings.attachment(data);
+      let hash = known?.hash;
+      let bytes: Buffer | undefined;
+      if (hash === undefined || !inventory.has(hash)) {
+        bytes = decodeAttachmentData(data);
+        hash ??= NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+        this.largeStrings.rememberAttachment(data, hash, bytes.length);
+      }
+      if (!inventory.has(hash)) pending.set(hash, bytes!);
+      const marker = `${ATTACHMENT_REF_PREFIX}${hash}`;
+      refsByData.set(data, marker);
+      return marker;
+    });
+    if (!write || pending.size === 0) return mapped;
+    const dir = this.attachmentDir(id);
+    await fs.promises.mkdir(dir, { recursive: true });
+    for (const [hash, bytes] of pending) {
+      const target = path.join(dir, hash);
+      const temp = path.join(dir, `.${hash}.${NodeCrypto.randomUUID()}.tmp`);
+      let renamed = false;
+      try {
+        const handle = await fs.promises.open(temp, "wx", 0o600);
+        try {
+          await handle.writeFile(bytes);
+          if (this.snapshotFsync) await handle.sync();
+        } finally { await handle.close(); }
+        await fs.promises.rename(temp, target);
+        renamed = true;
+      } finally {
+        if (!renamed) {
+          try { await fs.promises.unlink(temp); } catch { /* Renamed or never created. */ }
+        }
+      }
+    }
+    return mapped;
+  }
+
+  async assertAttachmentCapacityAsync(
+    id: string,
+    value: { messages: WireMessage[]; archivedMessages: WireMessage[]; transcript: TranscriptEntry[] },
+    parts: readonly WireContentPart[] = [],
+  ): Promise<void> {
+    if (!SESSION_ID_PATTERN.test(id)) throw new Error("Invalid session id.");
+    const incoming = parts.filter((part): part is Extract<WireContentPart, { type: "audio" | "file" | "image" }> => part.type === "audio" || part.type === "file" || part.type === "image");
+    if (incoming.length === 0) return;
+    await this.enqueueSessionOp(id, () => this.withLockAsync(id, async () => {
+      await this.pruneAttachmentsAsync(id);
+      const retained = await this.attachmentInventoryAsync(id);
+      mapSessionAttachments(value, (data) => {
+        const ref = ATTACHMENT_REF_PATTERN.exec(data);
+        if (ref !== null) {
+          if (!retained.has(ref[1]!)) throw new Error("A saved attachment is missing.");
+        } else {
+          let known = this.largeStrings.attachment(data);
+          if (known === undefined) {
+            const bytes = decodeAttachmentData(data);
+            known = { hash: NodeCrypto.createHash("sha256").update(bytes).digest("hex"), bytes: bytes.length };
+            this.largeStrings.rememberAttachment(data, known.hash, known.bytes);
+          }
+          retained.set(known.hash, known.bytes);
+        }
+        return data;
+      });
+      let total = [...retained.values()].reduce((sum, size) => sum + size, 0);
+      for (const part of incoming) {
+        let known = this.largeStrings.attachment(part.data);
+        if (known === undefined) {
+          const bytes = decodeAttachmentData(part.data);
+          known = { hash: NodeCrypto.createHash("sha256").update(bytes).digest("hex"), bytes: bytes.length };
+          this.largeStrings.rememberAttachment(part.data, known.hash, known.bytes);
+        }
+        const limit = part.type === "image" ? Math.min(this.maxAttachmentBytes, MAX_SESSION_IMAGE_BYTES) : this.maxAttachmentBytes;
+        if (known.bytes > limit) throw new SessionAttachmentLimitError(`An attachment exceeds the ${limit} byte limit.`);
+        if (retained.has(known.hash)) continue;
+        total += known.bytes;
+        if (total > this.maxSessionAttachmentBytes) {
+          throw new SessionAttachmentLimitError(`Attachments exceed the ${this.maxSessionAttachmentBytes} byte session limit.`);
+        }
+        retained.set(known.hash, known.bytes);
+      }
+    }));
+  }
+
+  private async hydrateAttachmentsAsync<T>(id: string, value: T): Promise<T> {
+    const hashes = new Set<string>();
+    mapSessionAttachments(value, (data) => {
+      const match = ATTACHMENT_REF_PATTERN.exec(data);
+      if (match === null) throw new Error("Invalid saved attachment reference.");
+      hashes.add(match[1]!);
+      return data;
+    });
+    if (hashes.size === 0) return value;
+    const cache = new Map<string, string>();
+    for (const hash of hashes) {
+      const target = path.join(this.attachmentDir(id), hash);
+      if (!(await fs.promises.lstat(target)).isFile()) throw new Error("Invalid saved attachment.");
+      const bytes = await fs.promises.readFile(target);
+      if (NodeCrypto.createHash("sha256").update(bytes).digest("hex") !== hash) throw new Error("Saved attachment is corrupt.");
+      cache.set(hash, bytes.toString("base64"));
+    }
+    return mapSessionAttachments(value, (data) => {
+      const match = ATTACHMENT_REF_PATTERN.exec(data);
+      if (match === null) throw new Error("Invalid saved attachment reference.");
+      return cache.get(match[1]!)!;
+    });
+  }
+
+  private async pruneAttachmentsAsync(id: string): Promise<void> {
+    const dir = this.attachmentDir(id);
+    let names: string[];
+    try { names = await fs.promises.readdir(dir); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      names = [];
+    }
+    const referenced = new Set<string>();
+    const readText = async (filename: string): Promise<string | undefined> => {
+      try { return await fs.promises.readFile(filename, "utf8"); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+      }
+    };
+    const collect = (text: string): void => {
+      for (const match of text.matchAll(ATTACHMENT_REF_SCAN)) referenced.add(match[1]!);
+    };
+    const snapshot = await readText(this.snapshotPath(id));
+    let snapshotGeneration: number | undefined;
+    if (snapshot !== undefined) {
+      collect(snapshot);
+      try {
+        const parsed: unknown = JSON.parse(snapshot);
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && (parsed as { id?: unknown }).id === id) {
+          const raw = (parsed as Record<string, unknown>)[SNAPSHOT_GENERATION_KEY];
+          if (typeof raw === "number" && Number.isInteger(raw) && raw >= 1) {
+            snapshotGeneration = raw;
+          }
+        }
+      } catch {
+        // If the snapshot cannot be interpreted, retain all journal references.
+      }
+    }
+    const journal = await readText(this.journalPath(id));
+    if (journal !== undefined) {
+      for (const line of journal.split(/\r?\n/u)) {
+        let stale = false;
+        if (snapshotGeneration !== undefined) {
+          try {
+            const parsed: unknown = JSON.parse(line);
+            if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && (parsed as { v?: unknown }).v === 1) {
+              const raw = (parsed as { g?: unknown }).g;
+              if (typeof raw === "number" && Number.isInteger(raw) && raw >= 1) {
+                stale = raw < snapshotGeneration;
+              }
+            }
+          } catch {
+            // A malformed record is conservatively kept for this cleanup.
+          }
+        }
+        if (!stale) collect(line);
+      }
+    }
+    const cursors = path.join(this.sessionsDir, `${id}.cursors`);
+    let cursorNames: string[] = [];
+    try { cursorNames = await fs.promises.readdir(cursors); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    const scanCursorFile = async (file: string, isChunk: boolean): Promise<{ references: string[]; chunks: string[] } | undefined> => {
+      let stat: fs.BigIntStats;
+      try { stat = await fs.promises.stat(file, { bigint: true }); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+      }
+      const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+      let cached = this.cursorReferences.get(file);
+      if (cached?.signature !== signature) {
+        const cursor = await readText(file);
+        if (cursor === undefined) return undefined;
+        const parsed: unknown = JSON.parse(cursor);
+        const manifest = isChunk ? undefined : parseCursorManifest(parsed);
+        if (isChunk) {
+          const hash = path.basename(file, ".json");
+          if (!Array.isArray(parsed) || NodeCrypto.createHash("sha256").update(cursor).digest("hex") !== hash) {
+            throw new Error("Cursor checkpoint chunk is corrupt.");
+          }
+        }
+        const references = [...cursor.matchAll(ATTACHMENT_REF_SCAN)].map((match) => match[1]!);
+        const chunks = manifest === undefined ? [] : ARRAY_FIELDS.flatMap((field) => manifest.arrays[field] ?? []);
+        cached = { signature, references, chunks };
+        this.cursorReferences.delete(file);
+        this.cursorReferences.set(file, cached);
+        while (this.cursorReferences.size > 256) this.cursorReferences.delete(this.cursorReferences.keys().next().value!);
+      }
+      return cached;
+    };
+    const referencedChunks = new Set<string>();
+    for (const name of cursorNames) {
+      if (!name.endsWith(".json")) continue;
+      const cursor = await scanCursorFile(path.join(cursors, name), false);
+      if (cursor === undefined) continue;
+      for (const hash of cursor.references) referenced.add(hash);
+      for (const hash of cursor.chunks) referencedChunks.add(hash);
+    }
+    for (const hash of referencedChunks) {
+      const chunk = await scanCursorFile(this.cursorChunkPath(id, hash), true);
+      if (chunk === undefined) throw new Error("Cursor checkpoint chunk is missing.");
+      for (const reference of chunk.references) referenced.add(reference);
+    }
+    for (const name of names) {
+      if ((/^[a-f0-9]{64}$/u.test(name) && !referenced.has(name)) || /^\.[a-f0-9]{64}\.[a-f0-9-]+\.tmp$/u.test(name)) {
+        await fs.promises.unlink(path.join(dir, name));
+      }
+    }
+    let chunkNames: string[] = [];
+    try { chunkNames = await fs.promises.readdir(this.cursorChunkDir(id)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    for (const name of chunkNames) {
+      const match = /^([a-f0-9]{64})\.json$/u.exec(name);
+      if (match !== null && !referencedChunks.has(match[1]!)) {
+        const file = path.join(this.cursorChunkDir(id), name);
+        await fs.promises.unlink(file);
+        this.cursorReferences.delete(file);
+      }
+    }
+  }
+
   saveCursor(id: string, cursorId: string, checkpoint: unknown): void {
     const target = this.cursorPath(id, cursorId);
     this.withLock(id, () => {
@@ -1666,6 +2116,78 @@ export class SessionStore {
     });
   }
 
+  async saveCursorAsync(id: string, cursorId: string, checkpoint: unknown): Promise<void> {
+    const target = this.cursorPath(id, cursorId);
+    const startEpoch = this.deleteEpochs.get(id) ?? 0;
+    const checkpointSnapshot = structuredClone(checkpoint);
+    await this.enqueueSessionOp(id, () => this.withLockAsync(id, async () => {
+      if ((this.deleteEpochs.get(id) ?? 0) !== startEpoch) return;
+      await fs.promises.mkdir(path.dirname(target), { recursive: true });
+      const temp = `${target}.${NodeCrypto.randomUUID()}.tmp`;
+      let replacing = false;
+      try {
+        await fs.promises.access(target);
+        replacing = true;
+      } catch {
+        replacing = false;
+      }
+      let committed = false;
+      try {
+        const stored = await this.prepareAttachmentsAsync(id, checkpointSnapshot, true);
+        if (stored === null || typeof stored !== "object" || Array.isArray(stored)) {
+          throw new Error("Cursor checkpoint must be an object.");
+        }
+        const data = { ...(stored as Record<string, unknown>) };
+        const arrays: CursorManifest["arrays"] = {};
+        for (const field of ARRAY_FIELDS) {
+          const items = data[field];
+          if (!Array.isArray(items)) continue;
+          const hashes: string[] = [];
+          for (let offset = 0; offset < items.length; offset += 128) {
+            const text = JSON.stringify(items.slice(offset, offset + 128));
+            const hash = NodeCrypto.createHash("sha256").update(text).digest("hex");
+            const chunk = this.cursorChunkPath(id, hash);
+            let chunkExists = false;
+            try {
+              await fs.promises.access(chunk);
+              chunkExists = true;
+            } catch {
+              chunkExists = false;
+            }
+            if (!chunkExists) {
+              await fs.promises.mkdir(path.dirname(chunk), { recursive: true });
+              const chunkTemp = `${chunk}.${NodeCrypto.randomUUID()}.tmp`;
+              let chunkRenamed = false;
+              try {
+                await fs.promises.writeFile(chunkTemp, text, { encoding: "utf8", mode: 0o600 });
+                await fs.promises.rename(chunkTemp, chunk);
+                chunkRenamed = true;
+              } finally {
+                if (!chunkRenamed) {
+                  try { await fs.promises.unlink(chunkTemp); } catch { /* Renamed or never created. */ }
+                }
+              }
+            }
+            hashes.push(hash);
+          }
+          arrays[field] = hashes;
+          delete data[field];
+        }
+        const persisted: CursorManifest = { __pocketHarnessCursor: 1, data, arrays };
+        await fs.promises.writeFile(temp, JSON.stringify(persisted), { encoding: "utf8", mode: 0o600 });
+        await fs.promises.rename(temp, target);
+        committed = true;
+      } finally {
+        if (!committed) {
+          try { await fs.promises.unlink(temp); } catch { /* Renamed or never created. */ }
+        }
+        if (!committed || replacing) {
+          try { await this.pruneAttachmentsAsync(id); } catch { /* Keep data if cleanup cannot safely complete. */ }
+        }
+      }
+    }));
+  }
+
   deleteCursor(id: string, cursorId: string): void {
     const target = this.cursorPath(id, cursorId);
     this.withLock(id, () => {
@@ -1674,6 +2196,16 @@ export class SessionStore {
       this.cursorReferences.delete(target);
       this.pruneAttachments(id);
     });
+  }
+
+  async deleteCursorAsync(id: string, cursorId: string): Promise<void> {
+    const target = this.cursorPath(id, cursorId);
+    await this.enqueueSessionOp(id, () => this.withLockAsync(id, async () => {
+      try { await fs.promises.unlink(target); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      this.cursorReferences.delete(target);
+      await this.pruneAttachmentsAsync(id);
+    }));
   }
 
   private writeSummary(id: string, session: StoredSession, sourceSignature: string): boolean {
@@ -1745,7 +2277,78 @@ export class SessionStore {
     });
   }
 
+  private async writeSummaryAsync(id: string, session: StoredSession, sourceSignature: string): Promise<boolean> {
+    try {
+      const target = this.summaryPath(id);
+      const tempPath = `${target}.${process.pid}.${NodeCrypto.randomUUID()}.tmp`;
+      const text = JSON.stringify({ ...summaryFromSession(session), sourceSignature });
+      await this.ensureSessionsDirAsync();
+      await fs.promises.writeFile(tempPath, text, "utf8");
+      try {
+        await fs.promises.rename(tempPath, target);
+      } catch {
+        await fs.promises.writeFile(target, text, "utf8");
+        try {
+          await fs.promises.unlink(tempPath);
+        } catch {
+          // The temp file may already be gone.
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async hasFreshSummaryAsync(id: string, signature: string): Promise<boolean> {
+    try {
+      const raw: unknown = JSON.parse(await fs.promises.readFile(this.summaryPath(id), "utf8"));
+      return parseSummaryFile(raw, id).sourceSignature === signature;
+    } catch {
+      return false;
+    }
+  }
+
+  async getSummaryAsync(id: string): Promise<SessionSummary> {
+    if (!SESSION_ID_PATTERN.test(id)) {
+      throw new SessionNotFoundError(`Unknown session: ${id}`);
+    }
+    try {
+      return await this.readSummaryAsync(id);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new SessionNotFoundError(`Unknown session: ${id}`);
+      }
+      throw error;
+    }
+  }
+
+  private async readSummaryAsync(
+    id: string,
+    knownFiles?: { hasSummary?: boolean },
+  ): Promise<SessionSummary> {
+    const signature = await this.fileSignatureAsync(id);
+    if (knownFiles?.hasSummary !== false) {
+      try {
+        const raw: unknown = JSON.parse(await fs.promises.readFile(this.summaryPath(id), "utf8"));
+        const parsed = parseSummaryFile(raw, id);
+        if (parsed.sourceSignature === signature) return parsed.summary;
+      } catch {
+        // Missing or stale summary; rebuild it from the snapshot and journal below.
+      }
+    }
+    return await this.withLockAsync(id, async () => {
+      const result = await this.readCompositeLockedAsync(id, false, false);
+      const summary = summaryFromSession(result.state);
+      await this.writeSummaryAsync(id, result.state, result.signature);
+      return summary;
+    });
+  }
+
   private withLock<T>(id: string, fn: () => T): T {
+    if ((this.activeAsyncLockCounts.get(id) ?? 0) > 0) {
+      throw new Error(`Cannot acquire synchronous lock for session ${id} while an async operation holds it in this process.`);
+    }
     this.ensureSessionsDir();
     const release = acquireLockSync(this.lockPath(id), {
       lockTimeoutMs: this.lockTimeoutMs,
@@ -1756,6 +2359,45 @@ export class SessionStore {
     } finally {
       release();
     }
+  }
+
+  private async withLockAsync<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    this.activeAsyncLockCounts.set(id, (this.activeAsyncLockCounts.get(id) ?? 0) + 1);
+    let release: (() => void) | undefined;
+    try {
+      await this.ensureSessionsDirAsync();
+      release = await acquireLockAsync(this.lockPath(id), {
+        lockTimeoutMs: this.lockTimeoutMs,
+        lockStaleMs: this.lockStaleMs,
+      });
+      return await fn();
+    } finally {
+      try {
+        release?.();
+      } finally {
+        const remaining = (this.activeAsyncLockCounts.get(id) ?? 1) - 1;
+        if (remaining <= 0) this.activeAsyncLockCounts.delete(id);
+        else this.activeAsyncLockCounts.set(id, remaining);
+      }
+    }
+  }
+
+  private async fileSignatureAsync(id: string, knownJournalStat?: fs.Stats | null): Promise<string> {
+    const snapshotPath = this.snapshotPath(id);
+    const snapshotStatPromise = fs.promises.stat(snapshotPath);
+    if (knownJournalStat !== undefined) {
+      const snapshotStat = await snapshotStatPromise;
+      const journalPart = knownJournalStat !== null
+        ? `${knownJournalStat.size}:${knownJournalStat.mtimeMs}`
+        : "missing";
+      return `${snapshotStat.size}:${snapshotStat.mtimeMs}|${journalPart}`;
+    }
+    const journalStatPromise = fs.promises.stat(this.journalPath(id)).catch(() => null);
+    const [snapshotStat, journalStat] = await Promise.all([snapshotStatPromise, journalStatPromise]);
+    const journalPart = journalStat !== null
+      ? `${journalStat.size}:${journalStat.mtimeMs}`
+      : "missing";
+    return `${snapshotStat.size}:${snapshotStat.mtimeMs}|${journalPart}`;
   }
 
   private fileSignature(id: string, knownJournalStat?: fs.Stats | null): string {
@@ -1842,6 +2484,32 @@ export class SessionStore {
     } catch {
       // The save has already committed. If its signature cannot be read,
       // require a reload before another write instead of masking a conflict.
+      this.remember(id, session, "unavailable-after-commit", fingerprints, journalRecords, generation);
+    }
+  }
+
+  private async rememberCommittedSaveAsync(
+    id: string,
+    session: StoredSession,
+    fingerprints: ArrayFingerprints,
+    journalRecords: number,
+    generation: number,
+    knownJournalStat?: fs.Stats | null,
+  ): Promise<void> {
+    markLastTranscriptEntryPersisted(session.transcript);
+    try {
+      const signature = await this.fileSignatureAsync(id, knownJournalStat);
+      const summaryWritten = await this.writeSummaryAsync(id, session, signature);
+      this.remember(
+        id,
+        session,
+        signature,
+        fingerprints,
+        journalRecords,
+        generation,
+        summaryWritten ? signature : undefined,
+      );
+    } catch {
       this.remember(id, session, "unavailable-after-commit", fingerprints, journalRecords, generation);
     }
   }
@@ -1947,6 +2615,129 @@ export class SessionStore {
     };
   }
 
+  private async readCompositeLockedAsync(
+    id: string,
+    repairJournal = true,
+    hydrate = true,
+  ): Promise<{
+    state: StoredSession;
+    fingerprints: ArrayFingerprints;
+    signature: string;
+    journalRecords: number;
+    generation: number;
+  }> {
+    const snapshotPath = this.snapshotPath(id);
+    let text: string;
+    try {
+      text = await fs.promises.readFile(snapshotPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new SessionNotFoundError(`Unknown session: ${id}`);
+      }
+      throw error;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (error) {
+      throw new Error(
+        `Session ${id} is corrupt: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const rawGeneration =
+      parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)[SNAPSHOT_GENERATION_KEY]
+        : undefined;
+    if (typeof rawGeneration !== "number" || !Number.isInteger(rawGeneration) || rawGeneration < 1) {
+      throw new Error(`Session ${id} is corrupt: missing or invalid snapshot generation.`);
+    }
+    const generation = rawGeneration;
+    let base = parseStoredSession(parsed);
+    if (base.id !== id) {
+      throw new Error(`Session file ${snapshotPath} contains a different session id.`);
+    }
+    let journalRecords = 0;
+    const journalPath = this.journalPath(id);
+    let journalText: string | undefined;
+    try {
+      journalText = await fs.promises.readFile(journalPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (journalText !== undefined && journalText.length > 0) {
+      const lines = journalText.split(/\r?\n/u);
+      const validLines: string[] = [];
+      let rewriteJournal = journalText.includes("\r") || !journalText.endsWith("\n");
+      let truncateTailOnly = !journalText.includes("\r") && !journalText.endsWith("\n");
+      if (!journalText.endsWith("\n")) lines.pop();
+      for (const line of lines) {
+        if (line.trim().length === 0) continue;
+        let record: unknown;
+        try {
+          record = JSON.parse(line);
+        } catch {
+          throw new Error(`Session ${id} journal is corrupt: an invalid complete record was found. The journal was preserved.`);
+        }
+        if (!isValidJournalRecord(record)) {
+          throw new Error(`Session ${id} journal is corrupt: an invalid complete record was found. The journal was preserved.`);
+        }
+        const journalRecord = record;
+        if (journalRecord.g < generation) {
+          rewriteJournal = true;
+          truncateTailOnly = false;
+          continue;
+        }
+        if (journalRecord.g > generation) {
+          throw new Error(`Session ${id} journal is corrupt: a record has a newer generation than the snapshot. The journal was preserved.`);
+        }
+        applyJournalRecord(base, journalRecord);
+        journalRecords += 1;
+        validLines.push(JSON.stringify(journalRecord));
+      }
+      base = parseStoredSession(base);
+      if (rewriteJournal && repairJournal) {
+        if (truncateTailOnly) {
+          const complete = journalText.slice(0, journalText.lastIndexOf("\n") + 1);
+          await fs.promises.truncate(journalPath, Buffer.byteLength(complete, "utf8"));
+        } else {
+          const repaired = validLines.length > 0 ? `${validLines.join("\n")}\n` : "";
+          await rewriteJournalAtomicAsync(journalPath, repaired);
+        }
+      }
+    }
+    const state = hydrate ? await this.hydrateAttachmentsAsync(id, base) : base;
+    return {
+      state,
+      fingerprints: hydrate ? computeFingerprints(state, this.largeStrings) : { messages: [], archivedMessages: [], transcript: [] },
+      signature: await this.fileSignatureAsync(id),
+      journalRecords,
+      generation,
+    };
+  }
+
+  async loadAsync(id: string): Promise<StoredSession> {
+    if (!SESSION_ID_PATTERN.test(id)) {
+      throw new SessionNotFoundError(`Unknown session: ${id}`);
+    }
+    return await this.enqueueSessionOp(id, () => this.withLockAsync(id, async () => {
+      const result = await this.readCompositeLockedAsync(id);
+      markLastTranscriptEntryPersisted(result.state.transcript);
+      const summaryFresh =
+        (await this.hasFreshSummaryAsync(id, result.signature)) ||
+        (await this.writeSummaryAsync(id, result.state, result.signature));
+      this.remember(
+        id,
+        result.state,
+        result.signature,
+        result.fingerprints,
+        result.journalRecords,
+        result.generation,
+        summaryFresh ? result.signature : undefined,
+      );
+      return result.state;
+    }));
+  }
+
   load(id: string): StoredSession {
     if (!SESSION_ID_PATTERN.test(id)) {
       throw new SessionNotFoundError(`Unknown session: ${id}`);
@@ -2006,6 +2797,50 @@ export class SessionStore {
     return sessions;
   }
 
+  async listAsync(): Promise<SessionSummary[]> {
+    let names: string[];
+    try {
+      names = await fs.promises.readdir(this.sessionsDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+    const existingFiles = new Set(names);
+    const ids: string[] = [];
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      const id = name.slice(0, -5);
+      if (!SESSION_ID_PATTERN.test(id)) continue;
+      ids.push(id);
+    }
+    const sessions: SessionSummary[] = [];
+    const concurrency = Math.min(16, Math.max(1, ids.length));
+    let nextIndex = 0;
+    const workers = Array.from({ length: concurrency }, async () => {
+      while (true) {
+        const index = nextIndex++;
+        if (index >= ids.length) return;
+        const id = ids[index]!;
+        try {
+          sessions.push(
+            await this.readSummaryAsync(id, {
+              hasSummary: existingFiles.has(`${id}.json.meta`),
+            }),
+          );
+        } catch {
+          // Skip corrupt or unreadable session files instead of failing the list.
+        }
+      }
+    });
+    await Promise.all(workers);
+    sessions.sort((left, right) => {
+      const updated = right.updatedAt.localeCompare(left.updatedAt);
+      if (updated !== 0) return updated;
+      return left.id.localeCompare(right.id);
+    });
+    return sessions;
+  }
+
   deleteSubagentSessions(parentId: string, retainedIds: ReadonlySet<string> = new Set()): void {
     if (!SESSION_ID_PATTERN.test(parentId)) return;
     for (const child of this.list()) {
@@ -2015,8 +2850,18 @@ export class SessionStore {
     }
   }
 
+  async deleteSubagentSessionsAsync(parentId: string, retainedIds: ReadonlySet<string> = new Set()): Promise<void> {
+    if (!SESSION_ID_PATTERN.test(parentId)) return;
+    for (const child of await this.listAsync()) {
+      if (child.subagentParentSessionId === parentId && !retainedIds.has(child.id)) {
+        await this.deleteAsync(child.id);
+      }
+    }
+  }
+
   delete(id: string): boolean {
     if (!SESSION_ID_PATTERN.test(id)) return false;
+    this.bumpDeleteEpoch(id);
     if (!fs.existsSync(this.sessionsDir)) return false;
     return this.withLock(id, () => {
       let removed = false;
@@ -2046,6 +2891,48 @@ export class SessionStore {
         if (path.dirname(cursor) === path.join(this.sessionsDir, `${id}.cursors`) || path.dirname(cursor) === this.cursorChunkDir(id)) this.cursorReferences.delete(cursor);
       }
       return removed;
+    });
+  }
+
+  async deleteAsync(id: string): Promise<boolean> {
+    if (!SESSION_ID_PATTERN.test(id)) return false;
+    this.bumpDeleteEpoch(id);
+    return await this.enqueueSessionOp(id, async () => {
+      try {
+        await fs.promises.access(this.sessionsDir);
+      } catch {
+        return false;
+      }
+      return await this.withLockAsync(id, async () => {
+        let removed = false;
+        try {
+          await fs.promises.unlink(this.snapshotPath(id));
+          removed = true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        try {
+          await fs.promises.unlink(this.journalPath(id));
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        try {
+          await fs.promises.unlink(this.summaryPath(id));
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        await Promise.all([
+          fs.promises.rm(path.join(this.sessionsDir, `${id}.cursors`), { recursive: true, force: true }),
+          fs.promises.rm(this.cursorChunkDir(id), { recursive: true, force: true }),
+          fs.promises.rm(this.attachmentDir(id), { recursive: true, force: true }),
+        ]);
+        this.cache.delete(id);
+        this.largeStrings.clear();
+        for (const cursor of this.cursorReferences.keys()) {
+          if (path.dirname(cursor) === path.join(this.sessionsDir, `${id}.cursors`) || path.dirname(cursor) === this.cursorChunkDir(id)) this.cursorReferences.delete(cursor);
+        }
+        return removed;
+      });
     });
   }
 
@@ -2193,5 +3080,202 @@ export class SessionStore {
         }
       }
     });
+  }
+
+  private async saveLockedAsync(
+    snapshotSession: StoredSession,
+    options?: { requireExisting?: boolean },
+  ): Promise<void> {
+    const id = snapshotSession.id;
+    let attachmentsStaged = false;
+    try {
+      const snapshotPath = this.snapshotPath(id);
+      const journalPath = this.journalPath(id);
+      let snapshotExists = false;
+      try {
+        await fs.promises.access(snapshotPath);
+        snapshotExists = true;
+      } catch {
+        snapshotExists = false;
+      }
+      if (!snapshotExists) {
+        if (options?.requireExisting === true) {
+          throw new SessionNotFoundError(`Unknown session: ${id}`);
+        }
+        const generation = 1;
+        const hasMedia = hasSessionAttachments(snapshotSession);
+        if (hasMedia) attachmentsStaged = true;
+        const stored = hasMedia ? await this.prepareAttachmentsAsync(id, snapshotSession, true) : snapshotSession;
+        const fingerprints = computeFingerprints(snapshotSession, this.largeStrings);
+        const snapshotText = JSON.stringify({ ...stored, [SNAPSHOT_GENERATION_KEY]: generation }, null, 2);
+        try {
+          await fs.promises.unlink(journalPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        await writeSnapshotAtomicAsync(snapshotPath, snapshotText, this.snapshotFsync, false);
+        await this.rememberCommittedSaveAsync(id, snapshotSession, fingerprints, 0, generation, null);
+        return;
+      }
+      let entry = this.cache.get(id);
+      if (entry === undefined) {
+        const loaded = await this.readCompositeLockedAsync(id);
+        this.remember(
+          id,
+          loaded.state,
+          loaded.signature,
+          loaded.fingerprints,
+          loaded.journalRecords,
+          loaded.generation,
+        );
+        entry = this.cache.get(id)!;
+      }
+      const currentSignature = await this.fileSignatureAsync(id);
+      if (entry.signature !== currentSignature) {
+        throw new SessionConflictError(
+          `Session ${id} changed on disk since it was loaded. Reload it before saving again.`,
+        );
+      }
+      const nextFingerprints = computeFingerprints(
+        snapshotSession,
+        this.largeStrings,
+        entry.fingerprints.snapshots,
+      );
+      const diff = buildJournalRecord(
+        entry.meta,
+        entry.fingerprints,
+        snapshotSession,
+        nextFingerprints,
+      );
+      if (diff === undefined) {
+        markLastTranscriptEntryPersisted(snapshotSession.transcript);
+        if (entry.summarySignature !== currentSignature) {
+          if (await this.writeSummaryAsync(id, snapshotSession, currentSignature)) {
+            entry.summarySignature = currentSignature;
+          }
+        }
+        return;
+      }
+      const arraysChanged = diff.arrays !== undefined && Object.keys(diff.arrays).length > 0;
+      const hasMedia = arraysChanged && hasSessionAttachments(snapshotSession);
+      let stored: StoredSession | undefined;
+      if (hasMedia) {
+        attachmentsStaged = true;
+        stored = await this.prepareAttachmentsAsync(id, snapshotSession, true);
+      }
+      const storedDiff = stored === undefined
+        ? diff
+        : buildJournalRecord(entry.meta, entry.fingerprints, stored, nextFingerprints)!;
+      const record: JournalRecord = { v: 1, g: entry.generation, ...storedDiff };
+      const hasDropOrReplace = arraysChanged &&
+        ARRAY_FIELDS.some((field) => {
+          const patch = diff.arrays?.[field];
+          return patch?.replace !== undefined || patch?.dropFront !== undefined;
+        });
+      const compactForAttachments = hasDropOrReplace && (await this.attachmentInventoryAsync(id)).size > 0;
+      if (compactForAttachments) attachmentsStaged = true;
+      const appendFailure = await appendJournalRecordAsync(journalPath, `${JSON.stringify(record)}\n`);
+      if (appendFailure !== undefined) {
+        if (appendFailure.restored) {
+          try { entry.signature = await this.fileSignatureAsync(id); }
+          catch { entry.signature = "unavailable-after-failed-append"; }
+        }
+        throw appendFailure.error;
+      }
+      if (hasMedia && !compactForAttachments) attachmentsStaged = false;
+      const records = entry.journalRecords + 1;
+      let journalStat: fs.Stats | undefined;
+      try {
+        journalStat = await fs.promises.stat(journalPath);
+      } catch {
+        journalStat = undefined;
+      }
+      const shouldCompact =
+        records >= this.journalMaxRecords ||
+        (journalStat !== undefined && journalStat.size >= this.journalMaxBytes) ||
+        compactForAttachments;
+      let generation = entry.generation;
+      let committedRecords = records;
+      let finalJournalStat: fs.Stats | null | undefined = journalStat;
+      if (shouldCompact) {
+        const nextGeneration = entry.generation + 1;
+        try {
+          if (stored === undefined) {
+            const snapshotHasMedia = hasSessionAttachments(snapshotSession);
+            if (snapshotHasMedia) {
+              attachmentsStaged = true;
+              stored = await this.prepareAttachmentsAsync(id, snapshotSession, true);
+            } else {
+              stored = snapshotSession;
+            }
+          }
+          const snapshotText = JSON.stringify({ ...stored, [SNAPSHOT_GENERATION_KEY]: nextGeneration }, null, 2);
+          await writeSnapshotAtomicAsync(snapshotPath, snapshotText, this.snapshotFsync, false);
+          generation = nextGeneration;
+          committedRecords = 0;
+          try {
+            await fs.promises.unlink(journalPath);
+            finalJournalStat = null;
+          } catch {
+            finalJournalStat = undefined;
+          }
+        } catch {
+          // The journal append already committed this save.
+        }
+      }
+      await this.rememberCommittedSaveAsync(id, snapshotSession, nextFingerprints, committedRecords, generation, finalJournalStat);
+    } finally {
+      if (attachmentsStaged) {
+        try { await this.pruneAttachmentsAsync(id); } catch { /* Keep data if cleanup cannot safely complete. */ }
+      }
+    }
+  }
+
+  async updateAsync(
+    id: string,
+    updater: (stored: StoredSession) => boolean | void,
+  ): Promise<StoredSession> {
+    if (!SESSION_ID_PATTERN.test(id)) {
+      throw new SessionNotFoundError(`Unknown session: ${id}`);
+    }
+    return await this.enqueueSessionOp(id, () => this.withLockAsync(id, async () => {
+      const loaded = await this.readCompositeLockedAsync(id);
+      markLastTranscriptEntryPersisted(loaded.state.transcript);
+      const summaryFresh =
+        (await this.hasFreshSummaryAsync(id, loaded.signature)) ||
+        (await this.writeSummaryAsync(id, loaded.state, loaded.signature));
+      this.remember(
+        id,
+        loaded.state,
+        loaded.signature,
+        loaded.fingerprints,
+        loaded.journalRecords,
+        loaded.generation,
+        summaryFresh ? loaded.signature : undefined,
+      );
+      const shouldSave = updater(loaded.state);
+      if (shouldSave !== false) {
+        await this.saveLockedAsync(snapshotSessionForSave(loaded.state), { requireExisting: true });
+      }
+      return loaded.state;
+    }));
+  }
+
+  async saveAsync(session: StoredSession, options?: { requireExisting?: boolean }): Promise<void> {
+    if (!SESSION_ID_PATTERN.test(session.id)) {
+      throw new Error(`Invalid session id: ${session.id}`);
+    }
+    const id = session.id;
+    const startEpoch = this.deleteEpochs.get(id) ?? 0;
+    const snapshotSession = snapshotSessionForSave(session);
+    await this.enqueueSessionOp(id, () => this.withLockAsync(id, async () => {
+      if ((this.deleteEpochs.get(id) ?? 0) !== startEpoch) {
+        if (options?.requireExisting === true) {
+          throw new SessionNotFoundError(`Unknown session: ${id}`);
+        }
+        return;
+      }
+      await this.saveLockedAsync(snapshotSession, options);
+    }));
   }
 }

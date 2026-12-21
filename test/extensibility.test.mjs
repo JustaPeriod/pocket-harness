@@ -2282,3 +2282,107 @@ test("live MCP refresh mid-step cannot redirect a plugin call, and plugin rawOut
     removeDir(dataDir);
   }
 });
+
+test("edits to separate files run in parallel while same-file, AGENTS.md, and hooked edits stay sequential", async () => {
+  const workspace = tempDir("parallel-edits");
+  const dataDir = tempDir("parallel-edits-data");
+  writeFile(workspace, "a.txt", "one\n");
+  writeFile(workspace, "b.txt", "two\n");
+  writeFile(workspace, "same.txt", "step0\n");
+
+  let step = 0;
+  const model = await startScriptedModel((body) => {
+    const user = lastUserText(body);
+    if (user === "parallel-separate") {
+      step += 1;
+      if (step === 1) {
+        return {
+          toolCalls: [
+            { id: "e1", name: "edit_file", arguments: JSON.stringify({ path: "a.txt", old_string: "one", new_string: "ONE" }) },
+            { id: "e2", name: "edit_file", arguments: JSON.stringify({ path: "b.txt", old_string: "two", new_string: "TWO" }) },
+            { id: "e3", name: "write_file", arguments: JSON.stringify({ path: "c.txt", content: "THREE\n" }) },
+          ],
+        };
+      }
+      return { content: "separate done" };
+    }
+    if (user === "sequential-same-file") {
+      const done = body.messages.some((m) => m.role === "tool" && m.tool_call_id === "s2");
+      if (!done) {
+        return {
+          toolCalls: [
+            { id: "s1", name: "edit_file", arguments: JSON.stringify({ path: "same.txt", old_string: "step0", new_string: "step1" }) },
+            { id: "s2", name: "edit_file", arguments: JSON.stringify({ path: "./same.txt", old_string: "step1", new_string: "step2" }) },
+          ],
+        };
+      }
+      return { content: "same done" };
+    }
+    if (user === "sequential-agents-md") {
+      const done = body.messages.some((m) => m.role === "tool" && m.tool_call_id === "ag2");
+      if (!done) {
+        return {
+          toolCalls: [
+            { id: "ag1", name: "write_file", arguments: JSON.stringify({ path: "AGENTS.md", content: "rule" }) },
+            { id: "ag2", name: "write_file", arguments: JSON.stringify({ path: "d.txt", content: "after-agents" }) },
+          ],
+        };
+      }
+      return { content: "agents done" };
+    }
+    return { content: "ok" };
+  });
+
+  try {
+    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+
+    let activePermissions = 0;
+    let maxConcurrentPermissions = 0;
+    const makeDelayedApprovalHost = () => ({
+      emit: async () => {},
+      requestPermission: async () => {
+        activePermissions += 1;
+        maxConcurrentPermissions = Math.max(maxConcurrentPermissions, activePermissions);
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        activePermissions -= 1;
+        return "allow";
+      },
+    });
+
+    assert.equal(
+      await core.prompt(session, { text: "parallel-separate" }, makeDelayedApprovalHost(), new AbortController().signal),
+      "end_turn",
+    );
+    assert.equal(maxConcurrentPermissions, 3);
+    assert.equal(fs.readFileSync(path.join(workspace, "a.txt"), "utf8"), "ONE\n");
+    assert.equal(fs.readFileSync(path.join(workspace, "b.txt"), "utf8"), "TWO\n");
+    assert.equal(fs.readFileSync(path.join(workspace, "c.txt"), "utf8"), "THREE\n");
+    const separateToolIds = session.messages.filter((m) => m.role === "tool").map((m) => m.tool_call_id);
+    assert.deepEqual(separateToolIds, ["e1", "e2", "e3"]);
+
+    maxConcurrentPermissions = 0;
+    assert.equal(
+      await core.prompt(session, { text: "sequential-same-file" }, makeDelayedApprovalHost(), new AbortController().signal),
+      "end_turn",
+    );
+    assert.equal(maxConcurrentPermissions, 1);
+    assert.equal(fs.readFileSync(path.join(workspace, "same.txt"), "utf8"), "step2\n");
+
+    maxConcurrentPermissions = 0;
+    assert.equal(
+      await core.prompt(session, { text: "sequential-agents-md" }, makeDelayedApprovalHost(), new AbortController().signal),
+      "end_turn",
+    );
+    assert.equal(maxConcurrentPermissions, 1);
+    assert.equal(fs.readFileSync(path.join(workspace, "AGENTS.md"), "utf8"), "rule");
+    const ag2Result = session.messages.find((m) => m.role === "tool" && m.tool_call_id === "ag2");
+    assert.ok(ag2Result);
+    assert.match(ag2Result.content, /Instructions must be considered before this edit/);
+    assert.equal(fs.existsSync(path.join(workspace, "d.txt")), false);
+  } finally {
+    await model.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});

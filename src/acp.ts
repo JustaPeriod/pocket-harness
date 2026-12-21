@@ -1018,6 +1018,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   void catalog.ensureLoaded();
   void warmCurrentProcessIdentity();
   const sessions = new Map<string, AgentSession>();
+  const loadingSessions = new Map<string, Promise<AgentSession>>();
   const pendingConfigChanges = new Map<string, PendingConfigChanges>();
   const pendingCatalogModels = new Map<string, CatalogModel[]>();
   let activeClient: acp.AgentContext | undefined;
@@ -1046,6 +1047,9 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   // Keep the session as well as its controller until the prompt has actually
   // settled, even when the client closes it while cancellation is in flight.
   const activePrompts = new Map<string, { controller: AbortController; session: AgentSession; recordTurnUsage: (usage: TokenUsage) => void }>();
+  const startingPrompts = new Map<string, AbortController>();
+  const isPromptActive = (sessionId: string): boolean =>
+    activePrompts.has(sessionId) || startingPrompts.has(sessionId);
   const sessionTransitions = new Set<string>();
   let clientSupportsCompaction = false;
   let clientSupportsElicitationForm = false;
@@ -1125,7 +1129,16 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           if (controller.signal.aborted || suggestionJobs.get(session.id) !== controller || sessions.get(session.id) !== session) return;
           const usage = toTokenUsage(result.usage);
           if (usage !== undefined) {
-            core.recordTokenUsage(session, usage, { persist: true });
+            core.recordTokenUsage(session, usage);
+            if ((session.activePrompts ?? 0) === 0 && session.deleted !== true) {
+              try {
+                await core.persistSessionAsync(session);
+              } catch {
+                // Best-effort persistence for background suggestion usage.
+              }
+            } else {
+              session.pendingTokenUsagePersist = true;
+            }
           }
           if (clientSupportsTokenUsage && usage !== undefined) {
             await client.notify("session/update", {
@@ -1264,11 +1277,11 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     return false;
   };
 
-  const ensureNotSubagent = (sessionId: string): void => {
+  const ensureNotSubagentAsync = async (sessionId: string): Promise<void> => {
     let child = sessions.get(sessionId)?.subagentParentSessionId !== undefined || isLiveSubagent(sessionId);
     if (!child) {
       try {
-        child = store.getSummary(sessionId).subagentParentSessionId !== undefined;
+        child = (await store.getSummaryAsync(sessionId)).subagentParentSessionId !== undefined;
       } catch (error) {
         if (!(error instanceof SessionNotFoundError)) throw error;
       }
@@ -1277,9 +1290,9 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   };
 
   const withSessionTransition = async <T>(sessionId: string, action: () => Promise<T>): Promise<T> => {
-    ensureNotSubagent(sessionId);
+    await ensureNotSubagentAsync(sessionId);
     ensureNoSessionTransition(sessionId);
-    if (activePrompts.has(sessionId)) {
+    if (isPromptActive(sessionId)) {
       throw new acp.RequestError(-32603, "A prompt is already running for this session.", { sessionId });
     }
     sessionTransitions.add(sessionId);
@@ -1297,6 +1310,8 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     const active = sessions.get(sessionId);
     if (active !== undefined) core.cancelBackgroundWork(active);
     activePrompts.get(sessionId)?.controller.abort();
+    startingPrompts.get(sessionId)?.abort();
+    loadingSessions.delete(sessionId);
     sessions.delete(sessionId);
     mcpActiveSessions.delete(sessionId);
     cursorDeliveries.delete(sessionId);
@@ -1305,34 +1320,47 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     return wasVisible;
   };
 
-  const setArchived = (sessionId: string, archived: boolean): boolean => {
-    ensureNotSubagent(sessionId);
+  const setArchived = async (sessionId: string, archived: boolean): Promise<boolean> => {
+    await ensureNotSubagentAsync(sessionId);
     ensureNoSessionTransition(sessionId);
+    sessionTransitions.add(sessionId);
     try {
-      const summary = store.getSummary(sessionId);
-      if ((summary.archived === true) !== archived) {
-        const stored = store.load(sessionId);
-        if ((stored.archived === true) !== archived) {
-          stored.archived = archived;
-          store.save(stored);
-        }
+      const pendingLoad = loadingSessions.get(sessionId);
+      if (pendingLoad !== undefined) {
+        await pendingLoad.catch(() => undefined);
       }
-    } catch (error) {
-      if (error instanceof SessionNotFoundError) throw acp.RequestError.sessionNotFound(sessionId);
-      throw toInternalError(error);
+      // Update the in-memory session before awaiting disk I/O so any concurrent
+      // active-session save snapshots the new archived state instead of undoing it.
+      const active = sessions.get(sessionId) ?? activePrompts.get(sessionId)?.session;
+      const previousArchived = active?.archived;
+      if (active !== undefined) active.archived = archived;
+      try {
+        const summary = await store.getSummaryAsync(sessionId);
+        if ((summary.archived === true) !== archived) {
+          await store.updateAsync(sessionId, (stored) => {
+            if ((stored.archived === true) === archived) return false;
+            stored.archived = archived;
+            return true;
+          });
+        }
+        const liveAfter = sessions.get(sessionId) ?? activePrompts.get(sessionId)?.session;
+        if (liveAfter !== undefined) liveAfter.archived = archived;
+      } catch (error) {
+        if (active !== undefined) active.archived = previousArchived;
+        if (error instanceof SessionNotFoundError) throw acp.RequestError.sessionNotFound(sessionId);
+        throw toInternalError(error);
+      }
+      return archived ? closeSession(sessionId) : false;
+    } finally {
+      sessionTransitions.delete(sessionId);
     }
-    // A cancelled prompt can still be settling after close. Keep that same
-    // object in sync so its final save cannot undo the archive transition.
-    const active = sessions.get(sessionId) ?? activePrompts.get(sessionId)?.session;
-    if (active !== undefined) active.archived = archived;
-    return archived ? closeSession(sessionId) : false;
   };
 
   const replaceSession = async (session: AgentSession, servers: readonly acp.McpServer[] | null | undefined, client: acp.AgentContext): Promise<void> => {
     const stagedId = `staged:${NodeCrypto.randomUUID()}`;
     try {
       await connectMcpForSession(session, servers, client, stagedId);
-      core.persistSession(session);
+      await core.persistSessionAsync(session);
       mcpManager.replaceSession(stagedId, session.id);
     } catch (error) {
       mcpManager.closeSession(stagedId);
@@ -1342,38 +1370,58 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     if (existing !== undefined) core.cancelBackgroundWork(existing);
     const wasVisible = cancelSuggestions(session.id);
     mcpActiveSessions.delete(session.id);
+    loadingSessions.delete(session.id);
     sessions.set(session.id, session);
     await sendSuggestionsCleared(session.id, client, wasVisible);
   };
 
-  const getSession = (sessionId: string): AgentSession => {
-    ensureNotSubagent(sessionId);
+  const getSession = async (sessionId: string): Promise<AgentSession> => {
+    await ensureNotSubagentAsync(sessionId);
     ensureNoSessionTransition(sessionId);
     const existing = sessions.get(sessionId);
     if (existing !== undefined) return existing;
     if (activePrompts.has(sessionId)) {
       throw new acp.RequestError(-32603, "A prompt is already running for this session.", { sessionId });
     }
-    try {
-      const loaded = core.loadSession(sessionId);
-      sessions.set(sessionId, loaded);
-      return loaded;
-    } catch (error) {
-      if (error instanceof SessionNotFoundError) {
-        throw acp.RequestError.sessionNotFound(sessionId);
+    const inflight = loadingSessions.get(sessionId);
+    if (inflight !== undefined) return await inflight;
+    let loadPromise!: Promise<AgentSession>;
+    loadPromise = (async () => {
+      try {
+        const loaded = await core.loadSessionAsync(sessionId);
+        if (loadingSessions.get(sessionId) !== loadPromise) {
+          const replacement = sessions.get(sessionId);
+          if (replacement !== undefined) return replacement;
+          if (!store.exists(sessionId)) throw acp.RequestError.sessionNotFound(sessionId);
+          return loaded;
+        }
+        const alreadyLoaded = sessions.get(sessionId);
+        if (alreadyLoaded !== undefined) return alreadyLoaded;
+        sessions.set(sessionId, loaded);
+        return loaded;
+      } catch (error) {
+        if (error instanceof SessionNotFoundError) {
+          throw acp.RequestError.sessionNotFound(sessionId);
+        }
+        throw toInternalError(error);
+      } finally {
+        if (loadingSessions.get(sessionId) === loadPromise) {
+          loadingSessions.delete(sessionId);
+        }
       }
-      throw toInternalError(error);
-    }
+    })();
+    loadingSessions.set(sessionId, loadPromise);
+    return await loadPromise;
   };
 
-  const loadSessionForRequest = (
+  const loadSessionForRequest = async (
     sessionId: string,
     cwd: string | undefined,
     additionalDirectories: string[] | undefined,
     clientPrompt: ClientSystemPrompt | undefined,
-  ): AgentSession => {
+  ): Promise<AgentSession> => {
     try {
-      return core.loadSession(
+      return await core.loadSessionAsync(
         sessionId,
         cwd,
         additionalDirectories ?? [],
@@ -1500,7 +1548,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         const saveStarted = performance.now();
         let saveStatus = "failed";
         try {
-          core.persistSession(session);
+          await core.persistSessionAsync(session);
           saveStatus = "completed";
         } finally {
           debugLog(config, `Performance: initial session save session=${session.id} status=${saveStatus} duration_ms=${Math.round(performance.now() - saveStarted)}`);
@@ -1508,7 +1556,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       } catch (error) {
         void modelsPromise.catch(() => []);
         mcpManager.closeSession(session.id);
-        store.delete(session.id);
+        await store.deleteAsync(session.id);
         throw toInternalError(error);
       }
       sessions.set(session.id, session);
@@ -1530,7 +1578,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       debugLog(config, `session/load ${sessionId}`);
       const clientPrompt = parseClientSystemPrompt(systemPrompt);
       const additional = optionalStringArray(additionalDirectories, "additionalDirectories");
-      const session = loadSessionForRequest(sessionId, cwd, additional, clientPrompt);
+      const session = await loadSessionForRequest(sessionId, cwd, additional, clientPrompt);
       const modelsPromise = catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS });
       let availableCommands: acp.AvailableCommand[];
       try {
@@ -1664,7 +1712,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       debugLog(config, `session/resume ${sessionId}`);
       const clientPrompt = parseClientSystemPrompt(systemPrompt);
       const additional = optionalStringArray(additionalDirectories, "additionalDirectories");
-      const session = loadSessionForRequest(sessionId, cwd, additional, clientPrompt);
+      const session = await loadSessionForRequest(sessionId, cwd, additional, clientPrompt);
       const modelsPromise = catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS });
       let availableCommands: acp.AvailableCommand[];
       try {
@@ -1687,10 +1735,10 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     })))
     .onRequest("session/set_config_option", async (context) => {
       const { sessionId, configId, value } = context.params;
-      ensureNotSubagent(sessionId);
+      await ensureNotSubagentAsync(sessionId);
       ensureNoSessionTransition(sessionId);
       const models = await catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS });
-      const session = getSession(sessionId);
+      const session = await getSession(sessionId);
       const existingPending = pendingConfigChanges.get(sessionId);
       const currentModel = existingPending?.model ?? session.model;
       let nextModel: string | undefined;
@@ -1740,7 +1788,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           `Unknown session config option: ${configId}`,
         );
       }
-      if (activePrompts.has(sessionId)) {
+      if (isPromptActive(sessionId)) {
         const pending: PendingConfigChanges = {
           ...(existingPending ?? { models }),
           models,
@@ -1761,7 +1809,14 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         core.setSessionFullAccess(session, nextFullAccess);
       }
       debugLog(config, `session/set_config_option ${sessionId} ${configId}=${String(value)}`);
-      core.persistSession(session);
+      try {
+        await core.persistSessionAsync(session, undefined, { requireExisting: true });
+      } catch (error) {
+        if (error instanceof SessionNotFoundError) {
+          throw acp.RequestError.sessionNotFound(sessionId);
+        }
+        throw toInternalError(error);
+      }
       if (configId === "model" && session.contextUsedTokens !== undefined) {
         await context.client.notify("session/update", {
           sessionId,
@@ -1780,19 +1835,98 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     .onRequest("session/prompt", async (context) => measureAcp(config, `session/prompt session=${context.params.sessionId}`, async () => {
       const { sessionId, prompt } = context.params;
       debugLog(config, `session/prompt ${sessionId} (${prompt.length} block(s))`);
-      if (activePrompts.has(sessionId)) {
+      ensureNoSessionTransition(sessionId);
+      if (isPromptActive(sessionId)) {
         throw new acp.RequestError(-32603, "A prompt is already running for this session.", {
           sessionId,
         });
       }
-      const session = getSession(sessionId);
-      const content = promptToContent(prompt, config.apiStyle);
       const controller = new AbortController();
       const abortFromRequest = () => controller.abort();
       if (context.signal.aborted) {
         controller.abort();
       } else {
         context.signal.addEventListener("abort", abortFromRequest, { once: true });
+      }
+      const applyPendingSessionChanges = async (target: AgentSession): Promise<void> => {
+        const pending = pendingConfigChanges.get(sessionId);
+        pendingConfigChanges.delete(sessionId);
+        const refreshedModels = pendingCatalogModels.get(sessionId);
+        pendingCatalogModels.delete(sessionId);
+        if (target.deleted !== true && sessions.get(sessionId) === target) {
+          if (pending !== undefined || refreshedModels !== undefined) {
+            const latestModels = refreshedModels ?? pending?.models ?? [];
+            let changed = false;
+            if (pending?.model !== undefined) {
+              core.setSessionModel(target, pending.model);
+              applyModelMetadata(target, config, latestModels);
+              changed = true;
+            } else if (refreshedModels !== undefined) {
+              applyModelMetadata(target, config, latestModels);
+            }
+            if (pending?.reasoningEffort !== undefined) {
+              target.reasoningEffort = pending.reasoningEffort;
+              changed = true;
+            }
+            if (pending?.fullAccess !== undefined) {
+              core.setSessionFullAccess(target, pending.fullAccess);
+              changed = true;
+            }
+            if (changed) {
+              try {
+                await core.persistSessionAsync(target, undefined, { requireExisting: true });
+              } catch (error) {
+                debugLog(config, `Could not save deferred config changes for ${sessionId}: ${errorMessage(error)}`);
+              }
+            }
+            if (pending?.model !== undefined && target.contextUsedTokens !== undefined) {
+              void context.client.notify("session/update", {
+                sessionId,
+                update: {
+                  sessionUpdate: "usage_update",
+                  used: Math.max(0, Math.round(target.contextUsedTokens)),
+                  size: Math.max(
+                    1,
+                    Math.round(effectiveContextWindow(config.contextWindow, target.contextWindow)),
+                  ),
+                },
+              }).catch((error: unknown) => {
+                debugLog(config, `Could not publish deferred usage update: ${errorMessage(error)}`);
+              });
+            }
+          }
+        }
+      };
+      startingPrompts.set(sessionId, controller);
+      let session: AgentSession;
+      let content: PromptContent;
+      try {
+        session = await getSession(sessionId);
+        if (controller.signal.aborted) {
+          context.signal.removeEventListener("abort", abortFromRequest);
+          if (startingPrompts.get(sessionId) === controller) {
+            startingPrompts.delete(sessionId);
+            await applyPendingSessionChanges(session);
+          }
+          return { stopReason: "cancelled" as const };
+        }
+        if (activePrompts.has(sessionId)) {
+          context.signal.removeEventListener("abort", abortFromRequest);
+          throw new acp.RequestError(-32603, "A prompt is already running for this session.", {
+            sessionId,
+          });
+        }
+        content = promptToContent(prompt, config.apiStyle);
+      } catch (error) {
+        context.signal.removeEventListener("abort", abortFromRequest);
+        if (startingPrompts.get(sessionId) === controller) {
+          startingPrompts.delete(sessionId);
+          const loaded = sessions.get(sessionId);
+          if (loaded !== undefined) await applyPendingSessionChanges(loaded);
+        }
+        throw error;
+      } finally {
+        if (startingPrompts.get(sessionId) === controller) startingPrompts.delete(sessionId);
       }
       let promptActive = true;
       let turnUsage: TokenUsage | undefined;
@@ -1838,58 +1972,12 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         timingHost?.reportCommunicationTiming();
         context.signal.removeEventListener("abort", abortFromRequest);
         if (activePrompts.get(sessionId)?.controller === controller) {
-          const pending = pendingConfigChanges.get(sessionId);
-          pendingConfigChanges.delete(sessionId);
-          const refreshedModels = pendingCatalogModels.get(sessionId);
-          pendingCatalogModels.delete(sessionId);
-          if (session.deleted !== true && sessions.get(sessionId) === session) {
-            if (pending !== undefined || refreshedModels !== undefined) {
-              const latestModels = refreshedModels ?? pending?.models ?? [];
-              let changed = false;
-              if (pending?.model !== undefined) {
-                core.setSessionModel(session, pending.model);
-                applyModelMetadata(session, config, latestModels);
-                changed = true;
-              } else if (refreshedModels !== undefined) {
-                applyModelMetadata(session, config, latestModels);
-              }
-              if (pending?.reasoningEffort !== undefined) {
-                session.reasoningEffort = pending.reasoningEffort;
-                changed = true;
-              }
-              if (pending?.fullAccess !== undefined) {
-                core.setSessionFullAccess(session, pending.fullAccess);
-                changed = true;
-              }
-              if (changed) {
-                try {
-                  core.persistSession(session);
-                } catch (error) {
-                  debugLog(config, `Could not save deferred config changes for ${sessionId}: ${errorMessage(error)}`);
-                }
-              }
-              if (pending?.model !== undefined && session.contextUsedTokens !== undefined) {
-                void context.client.notify("session/update", {
-                  sessionId,
-                  update: {
-                    sessionUpdate: "usage_update",
-                    used: Math.max(0, Math.round(session.contextUsedTokens)),
-                    size: Math.max(
-                      1,
-                      Math.round(effectiveContextWindow(config.contextWindow, session.contextWindow)),
-                    ),
-                  },
-                }).catch((error: unknown) => {
-                  debugLog(config, `Could not publish deferred usage update: ${errorMessage(error)}`);
-                });
-              }
-            }
-          }
           activePrompts.delete(sessionId);
+          await applyPendingSessionChanges(session);
         }
       }
     }))
-    .onRequest("session/list", (context) => {
+    .onRequest("session/list", async (context) => {
       const cwd = context.params.cwd;
       const archived = context.params.archived ?? "exclude";
       if (!["exclude", "include", "only"].includes(archived)) {
@@ -1919,7 +2007,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         }
         return key;
       };
-      const all = store.list().filter((session) => {
+      const all = (await store.listAsync()).filter((session) => {
         if (session.subagentParentSessionId !== undefined) return false;
         if (archived === "exclude" && session.archived === true) return false;
         if (archived === "only" && session.archived !== true) return false;
@@ -1949,17 +2037,17 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       return { status: "saved" as const };
     })
     .onRequest("session/archive", async (context) => {
-      const wasVisible = setArchived(context.params.sessionId, true);
+      const wasVisible = await setArchived(context.params.sessionId, true);
       await sendSuggestionsCleared(context.params.sessionId, context.client, wasVisible);
       return {};
     })
-    .onRequest("session/unarchive", (context) => {
-      setArchived(context.params.sessionId, false);
+    .onRequest("session/unarchive", async (context) => {
+      await setArchived(context.params.sessionId, false);
       return {};
     })
     .onRequest("session/delete", async (context) => {
       const sessionId = context.params.sessionId;
-      ensureNotSubagent(sessionId);
+      await ensureNotSubagentAsync(sessionId);
       ensureNoSessionTransition(sessionId);
       debugLog(config, `session/delete ${sessionId}`);
       const active = sessions.get(sessionId) ?? activePrompts.get(sessionId)?.session;
@@ -1977,16 +2065,18 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         }
       }
       activePrompts.get(sessionId)?.controller.abort();
+      startingPrompts.get(sessionId)?.abort();
       const wasVisible = cancelSuggestions(sessionId);
       pendingConfigChanges.delete(sessionId);
       pendingCatalogModels.delete(sessionId);
+      loadingSessions.delete(sessionId);
       sessions.delete(sessionId);
       mcpActiveSessions.delete(sessionId);
       cursorDeliveries.delete(sessionId);
       mcpManager.closeSession(sessionId);
       try {
-        store.deleteSubagentSessions(sessionId);
-        store.delete(sessionId);
+        await store.deleteSubagentSessionsAsync(sessionId);
+        await store.deleteAsync(sessionId);
       } catch (error) {
         throw toInternalError(error);
       }
@@ -1995,7 +2085,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     })
     .onRequest("session/close", async (context) => {
       const sessionId = context.params.sessionId;
-      ensureNotSubagent(sessionId);
+      await ensureNotSubagentAsync(sessionId);
       ensureNoSessionTransition(sessionId);
       debugLog(config, `session/close ${sessionId}`);
       const wasVisible = closeSession(sessionId);
@@ -2004,7 +2094,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
     })
     .onRequest("session/set_title", async (context) => {
       const sessionId = context.params.sessionId;
-      ensureNotSubagent(sessionId);
+      await ensureNotSubagentAsync(sessionId);
       ensureNoSessionTransition(sessionId);
       if (typeof context.params.title !== "string") {
         throw acp.RequestError.invalidParams({ title: context.params.title }, "title must be a string.");
@@ -2013,37 +2103,52 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       if (normalized.length === 0) {
         throw acp.RequestError.invalidParams({ title: context.params.title }, "title cannot be empty.");
       }
+      const pendingLoad = loadingSessions.get(sessionId);
+      if (pendingLoad !== undefined) {
+        await pendingLoad.catch(() => undefined);
+      }
       const active = sessions.get(sessionId);
       if (active !== undefined) {
         active.title = normalized;
-        core.persistSession(active);
+        try {
+          await core.persistSessionAsync(active, undefined, { requireExisting: true });
+        } catch (error) {
+          if (error instanceof SessionNotFoundError) {
+            throw acp.RequestError.sessionNotFound(sessionId);
+          }
+          throw toInternalError(error);
+        }
         await context.client.notify("session/update", {
           sessionId,
           update: { sessionUpdate: "session_info_update", title: normalized },
         });
         return { title: normalized };
       }
-      if (activePrompts.has(sessionId)) {
+      if (isPromptActive(sessionId)) {
         throw new acp.RequestError(-32603, "A prompt is already running for this session.", { sessionId });
       }
-      let stored;
       try {
-        stored = store.load(sessionId);
+        await store.updateAsync(sessionId, (stored) => {
+          stored.title = normalized;
+          stored.updatedAt = new Date().toISOString();
+          return true;
+        });
+        const liveAfter = sessions.get(sessionId) ?? activePrompts.get(sessionId)?.session;
+        if (liveAfter !== undefined) liveAfter.title = normalized;
       } catch (error) {
         if (error instanceof SessionNotFoundError) {
           throw acp.RequestError.sessionNotFound(sessionId);
         }
         throw toInternalError(error);
       }
-      stored.title = normalized;
-      stored.updatedAt = new Date().toISOString();
-      store.save(stored);
       return { title: normalized };
     })
     .onNotification("session/cancel", async (context) => {
       const sessionId = context.params.sessionId;
       debugLog(config, `session/cancel ${sessionId}`);
+      startingPrompts.get(sessionId)?.abort();
       activePrompts.get(sessionId)?.controller.abort();
+    startingPrompts.get(sessionId)?.abort();
       const session = sessions.get(sessionId);
       if (session !== undefined) core.cancelPrecompute(session);
       await sendSuggestionsCleared(sessionId, context.client, cancelSuggestions(sessionId));
@@ -2054,10 +2159,10 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       if (!isRecord(raw) || typeof raw.sessionId !== "string" || typeof raw.cursorId !== "string") {
         throw acp.RequestError.invalidParams(raw, "_session/rewind requires sessionId and cursorId.");
       }
-      ensureNotSubagent(raw.sessionId);
+      await ensureNotSubagentAsync(raw.sessionId);
       const session = sessions.get(raw.sessionId);
       if (session === undefined) throw acp.RequestError.sessionNotFound(raw.sessionId);
-      if (sessionTransitions.has(raw.sessionId) || activePrompts.has(raw.sessionId)) return { rewound: false, reason: "busy" };
+      if (sessionTransitions.has(raw.sessionId) || isPromptActive(raw.sessionId)) return { rewound: false, reason: "busy" };
       if (session.shellJobs.hasRunningJobs() || (session.activeSubagents?.size ?? 0) > 0) return { rewound: false, reason: "backgroundWork" };
       sessionTransitions.add(raw.sessionId);
       try {
@@ -2097,7 +2202,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       const sourceIsActive = source !== undefined;
       if (source === undefined) {
         try {
-          source = core.loadSession(sessionId, cwd, additional, clientPrompt, { persist: false });
+          source = await core.loadSessionAsync(sessionId, cwd, additional, clientPrompt, { persist: false });
         } catch (error) {
           if (error instanceof SessionNotFoundError) {
             throw acp.RequestError.sessionNotFound(sessionId);
@@ -2139,19 +2244,20 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         );
         availableCommands = availableCommandsForSession(forked);
         await mcpPromise;
-        core.persistSession(forked);
+        await core.persistSessionAsync(forked);
         if (sourceIsActive) {
-          core.linkFork(source, forked);
+          await core.linkForkAsync(source, forked);
         } else {
-          const storedParent = store.load(sessionId);
-          storedParent.childSessionIds = [...(storedParent.childSessionIds ?? []), forked.id];
-          storedParent.updatedAt = new Date().toISOString();
-          store.save(storedParent);
+          await store.updateAsync(sessionId, (storedParent) => {
+            storedParent.childSessionIds = [...(storedParent.childSessionIds ?? []), forked.id];
+            storedParent.updatedAt = new Date().toISOString();
+            return true;
+          });
         }
       } catch (error) {
         void modelsPromise.catch(() => []);
         mcpManager.closeSession(forked.id);
-        store.delete(forked.id);
+        await store.deleteAsync(forked.id);
         throw error;
       }
       sessions.set(forked.id, forked);
