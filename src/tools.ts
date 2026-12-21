@@ -52,6 +52,10 @@ const MAX_DIFF_CHARS = 200_000;
 const MAX_EDIT_FILE_BYTES = 20_000_000;
 const MAX_SCRIPT_CONTENT_CHARS = 512_000;
 const MAX_FOREGROUND_TIMEOUT_MS = 1_800_000;
+const INSPECT_GIT_ACTIONS = ["show", "diff", "conflicts"] as const;
+type InspectGitAction = (typeof INSPECT_GIT_ACTIONS)[number];
+const MAX_GIT_INSPECT_BYTES = 20_000_000;
+const MAX_GIT_DIFF_BYTES = 2_000_000;
 
 function decodeChunk(decoder: StringDecoder, chunk: Buffer | string): string {
   return typeof chunk === "string" ? chunk : decoder.write(chunk);
@@ -187,6 +191,61 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
         },
         required: ["pattern"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "inspect_git",
+      description:
+        'Read-only git repository inspection: read a file at a specific revision (action: "show"), view diffs between revisions or the working tree (action: "diff"), or list conflicted files / extract conflict hunks (action: "conflicts"). Never modifies repository state.',
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: [...INSPECT_GIT_ACTIONS],
+            description: 'Inspection action: "show", "diff", or "conflicts".',
+          },
+          path: {
+            type: "string",
+            description:
+              'File or directory path (absolute or relative to the workspace cwd). Required for "show"; optional filter for "diff"; for "conflicts", omit to list all conflicted files or pass a file path to extract its conflict hunks.',
+          },
+          rev: {
+            type: "string",
+            description:
+              'Git revision (e.g. HEAD, MERGE_HEAD, main, commit SHA). Required for "show"; optional base revision for "diff".',
+          },
+          rev_b: {
+            type: "string",
+            description:
+              'Optional second revision for "diff" to compare rev against. When omitted, "diff" compares against the working tree (or staged index when staged is true).',
+          },
+          staged: {
+            type: "boolean",
+            description:
+              'For "diff": compare against staged changes (--cached) instead of the working tree. Cannot be combined with rev_b.',
+          },
+          stat_only: {
+            type: "boolean",
+            description: 'For "diff": return a compact --stat summary instead of full patch hunks.',
+          },
+          offset: {
+            type: "integer",
+            minimum: 1,
+            description: 'For "show": first 1-based line to return. Defaults to 1.',
+          },
+          limit: {
+            type: "integer",
+            minimum: 1,
+            maximum: MAX_READ_LINES,
+            description: `For "show": maximum lines to return. Defaults to ${DEFAULT_READ_LINES}.`,
+          },
+        },
+        required: ["action"],
         additionalProperties: false,
       },
     },
@@ -852,6 +911,41 @@ export function describeToolCall(
         kind: "search",
         rawInput: { path: dirPath },
         locations: locationsFor(dirPath),
+        requiresPermission: false,
+      };
+    }
+    case "inspect_git": {
+      const parsed = parseInspectGitArgs(args, workspace);
+      const display = parsed.resolvedPath === undefined ? undefined : workspace.display(parsed.resolvedPath);
+      let title: string;
+      if (parsed.action === "show") {
+        title = `Git show ${display} @ ${parsed.rev}`;
+      } else if (parsed.action === "diff") {
+        const range =
+          parsed.staged
+            ? parsed.rev !== undefined
+              ? `${parsed.rev} (staged)`
+              : "staged"
+            : parsed.revB !== undefined
+              ? `${parsed.rev ?? "HEAD"}..${parsed.revB}`
+              : parsed.rev ?? "working tree";
+        title = `Git diff ${range}${display === undefined ? "" : ` (${display})`}`;
+      } else {
+        title = display === undefined ? "Git list conflicts" : `Git conflicts in ${display}`;
+      }
+      return {
+        name,
+        title,
+        kind: "read",
+        rawInput: {
+          action: parsed.action,
+          ...(parsed.resolvedPath === undefined ? {} : { path: parsed.resolvedPath }),
+          ...(parsed.rev === undefined ? {} : { rev: parsed.rev }),
+          ...(parsed.revB === undefined ? {} : { rev_b: parsed.revB }),
+          ...(parsed.staged ? { staged: true } : {}),
+          ...(parsed.statOnly ? { stat_only: true } : {}),
+        },
+        ...(parsed.resolvedPath === undefined ? {} : { locations: locationsFor(parsed.resolvedPath) }),
         requiresPermission: false,
       };
     }
@@ -4878,6 +4972,710 @@ function requireJobs(context: ToolContext): ShellJobManager {
   return context.jobs;
 }
 
+interface ParsedInspectGitArgs {
+  action: InspectGitAction;
+  resolvedPath?: string;
+  rev?: string;
+  revB?: string;
+  staged: boolean;
+  statOnly: boolean;
+  offset: number;
+  limit: number;
+}
+
+function parseGitRevisionArg(value: string | undefined, name: string, required: boolean): string | undefined {
+  if (value === undefined) {
+    if (required) throw new ToolInputError(`Argument "${name}" is required for this action.`);
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    throw new ToolInputError(`Argument "${name}" cannot be empty.`);
+  }
+  if (trimmed.startsWith("-")) {
+    throw new ToolInputError(`Argument "${name}" must not start with "-".`);
+  }
+  if (/[\0\r\n:]/u.test(trimmed)) {
+    throw new ToolInputError(`Argument "${name}" contains invalid characters (control characters or ":").`);
+  }
+  return trimmed;
+}
+
+function parseInspectGitArgs(args: Record<string, unknown>, workspace: Workspace): ParsedInspectGitArgs {
+  const rawAction = requiredString(args, "action").trim().toLowerCase();
+  if (!(INSPECT_GIT_ACTIONS as readonly string[]).includes(rawAction)) {
+    throw new ToolInputError(`Argument "action" must be one of: ${INSPECT_GIT_ACTIONS.join(", ")}.`);
+  }
+  const action = rawAction as InspectGitAction;
+  const rawPath = stringArg(args, "path", { optional: true });
+  const rawRev = stringArg(args, "rev", { optional: true });
+  const rawRevB = stringArg(args, "rev_b", { optional: true });
+  const staged = booleanArg(args, "staged") ?? false;
+  const statOnly = booleanArg(args, "stat_only") ?? false;
+  const offsetArg = integerArg(args, "offset", { optional: true, min: 1 });
+  const limitArg = integerArg(args, "limit", { optional: true, min: 1, max: MAX_READ_LINES });
+
+  let resolvedPath: string | undefined;
+  if (rawPath !== undefined) {
+    if (rawPath.trim().length === 0) {
+      throw new ToolInputError('Argument "path" cannot be empty.');
+    }
+    resolvedPath = workspace.resolve(rawPath, "read");
+  }
+
+  if (action === "show") {
+    if (resolvedPath === undefined) {
+      throw new ToolInputError('Argument "path" is required when action is "show".');
+    }
+    if (rawRevB !== undefined || args.staged !== undefined || args.stat_only !== undefined) {
+      throw new ToolInputError('Arguments "rev_b", "staged", and "stat_only" are only valid for action "diff".');
+    }
+    const rev = parseGitRevisionArg(rawRev, "rev", true)!;
+    return {
+      action,
+      resolvedPath,
+      rev,
+      staged: false,
+      statOnly: false,
+      offset: offsetArg ?? 1,
+      limit: limitArg ?? DEFAULT_READ_LINES,
+    };
+  }
+
+  if (action === "diff") {
+    if (offsetArg !== undefined || limitArg !== undefined) {
+      throw new ToolInputError('Arguments "offset" and "limit" are only valid for action "show".');
+    }
+    const rev = parseGitRevisionArg(rawRev, "rev", false);
+    const revB = parseGitRevisionArg(rawRevB, "rev_b", false);
+    if (staged && revB !== undefined) {
+      throw new ToolInputError('Cannot combine "staged: true" with "rev_b".');
+    }
+    return {
+      action,
+      ...(resolvedPath === undefined ? {} : { resolvedPath }),
+      ...(rev === undefined ? {} : { rev }),
+      ...(revB === undefined ? {} : { revB }),
+      staged,
+      statOnly,
+      offset: 1,
+      limit: DEFAULT_READ_LINES,
+    };
+  }
+
+  // action === "conflicts"
+  if (
+    rawRev !== undefined ||
+    rawRevB !== undefined ||
+    args.staged !== undefined ||
+    args.stat_only !== undefined ||
+    offsetArg !== undefined ||
+    limitArg !== undefined
+  ) {
+    throw new ToolInputError('Action "conflicts" only accepts an optional "path" argument.');
+  }
+  return {
+    action,
+    ...(resolvedPath === undefined ? {} : { resolvedPath }),
+    staged: false,
+    statOnly: false,
+    offset: 1,
+    limit: DEFAULT_READ_LINES,
+  };
+}
+
+async function runGitCommand(
+  gitArgs: readonly string[],
+  cwd: string,
+  signal: AbortSignal,
+  options: { timeoutMs?: number; maxStdoutBytes?: number } = {},
+): Promise<{ exitCode: number | null; stdout: Buffer; stderr: string; stdoutTruncated: boolean }> {
+  throwIfAborted(signal);
+  const timeoutMs = Math.min(Math.max(1000, options.timeoutMs ?? 30_000), 60_000);
+  const maxStdoutBytes = options.maxStdoutBytes ?? MAX_GIT_DIFF_BYTES;
+
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    let timedOut = false;
+    let stoppedAtLimit = false;
+    let stdoutTruncated = false;
+    let stdoutBytes = 0;
+    const stdoutChunks: Buffer[] = [];
+    let stderr = "";
+    const stderrDecoder = new StringDecoder("utf8");
+    let spawnError: Error | undefined;
+
+    const child = spawn(
+      "git",
+      ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", ...gitArgs],
+      {
+        cwd,
+        env: {
+          ...buildChildEnv(process.env),
+          GIT_TERMINAL_PROMPT: "0",
+          GIT_PAGER: "cat",
+          GIT_NO_LAZY_FETCH: "1",
+        },
+        windowsHide: true,
+        detached: process.platform !== "win32",
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      terminateProcessTree(child.pid);
+      reject(abortError());
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      terminateProcessTree(child.pid);
+    }, timeoutMs);
+    timer.unref?.();
+
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      if (stoppedAtLimit) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+      const remaining = maxStdoutBytes - stdoutBytes;
+      if (buf.byteLength > remaining) {
+        if (remaining > 0) {
+          stdoutChunks.push(buf.subarray(0, remaining));
+          stdoutBytes += remaining;
+        }
+        stdoutTruncated = true;
+        stoppedAtLimit = true;
+        terminateProcessTree(child.pid);
+      } else {
+        stdoutChunks.push(buf);
+        stdoutBytes += buf.byteLength;
+      }
+    });
+
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      stderr += decodeChunk(stderrDecoder, chunk);
+      if (stderr.length > 32_000) stderr = stderr.slice(-32_000);
+    });
+
+    child.on("error", (error) => {
+      spawnError = error;
+    });
+
+    child.on("close", (code, closeSignal) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      stderr += stderrDecoder.end();
+      if (spawnError !== undefined) {
+        reject(new Error(`Could not run git: ${spawnError.message}`));
+        return;
+      }
+      if (timedOut && !stoppedAtLimit) {
+        reject(new Error(`git command timed out after ${timeoutMs} ms.`));
+        return;
+      }
+      resolve({
+        exitCode: stoppedAtLimit ? 0 : (code ?? (closeSignal ? 128 : null)),
+        stdout: Buffer.concat(stdoutChunks),
+        stderr: stderr.trim(),
+        stdoutTruncated,
+      });
+    });
+  });
+}
+
+function toGitRepoRelativePath(repoRoot: string, resolvedTarget: string): string {
+  const realRoot = resolveRealPathOrNearestAncestor(repoRoot);
+  const realTarget = resolveRealPathOrNearestAncestor(resolvedTarget);
+  const normRoot = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+  const normTarget = process.platform === "win32" ? realTarget.toLowerCase() : realTarget;
+  const rel = path.relative(normRoot, normTarget);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`Path ${resolvedTarget} is outside the git repository root (${realRoot}).`);
+  }
+  if (rel === "") return ".";
+  const exactRel = path.relative(realRoot, realTarget);
+  return exactRel.split(path.sep).join("/");
+}
+
+async function resolveGitRepoInfo(
+  cwd: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<{ repoRoot: string; gitDir: string }> {
+  const top = await runGitCommand(
+    ["rev-parse", "--show-toplevel", "--git-dir"],
+    cwd,
+    signal,
+    { timeoutMs },
+  );
+  if (top.exitCode !== 0) {
+    throw new Error(top.stderr || "Current workspace is not inside a git repository.");
+  }
+  const parts = top.stdout
+    .toString("utf8")
+    .split(/\r?\n/u)
+    .filter((line) => line.length > 0);
+  if (parts.length < 2) {
+    throw new Error("Could not determine git repository root.");
+  }
+  const repoRoot = path.resolve(parts[0]!);
+  const gitDir = path.isAbsolute(parts[1]!) ? parts[1]! : path.resolve(cwd, parts[1]!);
+  return { repoRoot, gitDir };
+}
+
+function workspaceScopePathsForRepo(workspace: Workspace, repoRoot: string): string[] | undefined {
+  if (workspace.allowOutsideRoots) return undefined;
+  const realRepoRoot = resolveRealPathOrNearestAncestor(repoRoot);
+  const normRepoRoot = process.platform === "win32" ? realRepoRoot.toLowerCase() : realRepoRoot;
+  const scopePaths: string[] = [];
+  for (const root of workspace.roots) {
+    const realRoot = resolveRealPathOrNearestAncestor(root);
+    const normRoot = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+    // If an authorized workspace root contains (or equals) the repo root, the whole repo is in scope.
+    const repoFromRoot = path.relative(normRoot, normRepoRoot);
+    if (
+      repoFromRoot === "" ||
+      (repoFromRoot !== ".." && !repoFromRoot.startsWith(`..${path.sep}`) && !path.isAbsolute(repoFromRoot))
+    ) {
+      return undefined;
+    }
+    const rootFromRepo = path.relative(normRepoRoot, normRoot);
+    if (
+      rootFromRepo !== ".." &&
+      !rootFromRepo.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(rootFromRepo)
+    ) {
+      const exactRel = path.relative(realRepoRoot, realRoot).split(path.sep).join("/");
+      if (!scopePaths.includes(exactRel)) scopePaths.push(exactRel);
+    }
+  }
+  return scopePaths;
+}
+
+async function disableGitFilterOverrides(
+  repoRoot: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<string[]> {
+  const res = await runGitCommand(
+    ["config", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|process|required)$"],
+    repoRoot,
+    signal,
+    { timeoutMs, maxStdoutBytes: 512_000 },
+  );
+  if (res.stdoutTruncated) {
+    throw new Error("Git filter configuration is too large to safely disable for a read-only diff.");
+  }
+  if (res.exitCode !== 0) return [];
+  const keys = new Set(
+    res.stdout
+      .toString("utf8")
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0),
+  );
+  const overrides: string[] = [];
+  for (const key of keys) {
+    if (key.toLowerCase().endsWith(".required")) {
+      overrides.push("-c", `${key}=false`);
+    } else {
+      overrides.push("-c", `${key}=`);
+    }
+  }
+  return overrides;
+}
+
+function detectGitInProgressOperations(gitDir: string): string[] {
+  const ops: string[] = [];
+  if (fs.existsSync(path.join(gitDir, "MERGE_HEAD"))) ops.push("merge");
+  if (fs.existsSync(path.join(gitDir, "rebase-merge"))) {
+    ops.push("rebase");
+  } else if (fs.existsSync(path.join(gitDir, "rebase-apply"))) {
+    if (fs.existsSync(path.join(gitDir, "rebase-apply", "applying"))) {
+      ops.push("am");
+    } else {
+      ops.push("rebase");
+    }
+  }
+  if (fs.existsSync(path.join(gitDir, "CHERRY_PICK_HEAD"))) ops.push("cherry-pick");
+  if (fs.existsSync(path.join(gitDir, "REVERT_HEAD"))) ops.push("revert");
+  return ops;
+}
+
+function nearestExistingDir(target: string): string {
+  let current = path.resolve(target);
+  while (true) {
+    try {
+      const stat = fs.statSync(current);
+      return stat.isDirectory() ? current : path.dirname(current);
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return current;
+      current = parent;
+    }
+  }
+}
+
+interface ConflictHunk {
+  index: number;
+  startLine: number;
+  endLine: number;
+  lines: string[];
+}
+
+function extractConflictHunks(text: string): ConflictHunk[] {
+  const lines = text.replace(/\r\n/gu, "\n").split("\n");
+  const hunks: ConflictHunk[] = [];
+  let startIndex = -1;
+  let markerLen = 0;
+  let sawSeparator = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (startIndex < 0) {
+      const openMatch = /^(<{2,})(?:\s|$)/u.exec(line);
+      if (openMatch !== null) {
+        startIndex = i;
+        markerLen = openMatch[1]!.length;
+        sawSeparator = false;
+      }
+    } else if (!sawSeparator && line === "=".repeat(markerLen)) {
+      sawSeparator = true;
+    } else if (
+      sawSeparator &&
+      line.startsWith(">".repeat(markerLen)) &&
+      (line.length === markerLen || /\s/u.test(line[markerLen]!))
+    ) {
+      hunks.push({
+        index: hunks.length + 1,
+        startLine: startIndex + 1,
+        endLine: i + 1,
+        lines: lines.slice(startIndex, i + 1),
+      });
+      startIndex = -1;
+      markerLen = 0;
+      sawSeparator = false;
+    }
+  }
+  return hunks;
+}
+
+function sliceBufferLines(
+  buffer: Buffer,
+  offset: number,
+  limit: number,
+): { totalLines: number; slice: string[] } {
+  const len = buffer.byteLength;
+  if (len === 0) return { totalLines: 0, slice: [] };
+  const slice: string[] = [];
+  let lineNum = 0;
+  let start = 0;
+  const endLineTarget = offset + limit - 1;
+  while (start < len) {
+    const nl = buffer.indexOf(0x0a, start);
+    const lineEnd = nl === -1 ? len : nl;
+    lineNum += 1;
+    if (lineNum >= offset && lineNum <= endLineTarget) {
+      const stripCr = nl !== -1 && lineEnd > start && buffer[lineEnd - 1] === 0x0d ? lineEnd - 1 : lineEnd;
+      slice.push(buffer.toString("utf8", start, stripCr));
+    }
+    if (nl === -1) break;
+    start = nl + 1;
+  }
+  return { totalLines: lineNum, slice };
+}
+
+async function toolInspectGit(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
+  const parsed = parseInspectGitArgs(args, context.workspace);
+  const timeoutMs = Math.min(context.config.shellTimeoutMs, 60_000);
+  const repoLookupCwd =
+    parsed.resolvedPath !== undefined ? nearestExistingDir(parsed.resolvedPath) : context.workspace.cwd;
+  const { repoRoot, gitDir } = await resolveGitRepoInfo(repoLookupCwd, context.signal, timeoutMs);
+
+  if (parsed.action === "show") {
+    const targetPath = parsed.resolvedPath!;
+    const display = context.workspace.display(targetPath);
+    const repoRel = toGitRepoRelativePath(repoRoot, targetPath);
+    if (repoRel === ".") {
+      throw new Error(`Argument "path" must refer to a file, not the repository root.`);
+    }
+    const spec = `${parsed.rev}:${repoRel}`;
+    const objType = await runGitCommand(["cat-file", "-t", spec], repoRoot, context.signal, {
+      timeoutMs,
+      maxStdoutBytes: 1024,
+    });
+    if (objType.exitCode !== 0) {
+      throw new Error(objType.stderr || `Could not read ${display} at revision ${parsed.rev}.`);
+    }
+    const typeName = objType.stdout.toString("utf8").trim();
+    if (typeName === "tree") {
+      throw new Error(`${display} at ${parsed.rev} is a directory, not a file.`);
+    }
+    if (typeName !== "blob") {
+      throw new Error(`${display} at ${parsed.rev} is a git ${typeName}, not a file.`);
+    }
+    const shown = await runGitCommand(
+      ["cat-file", "-p", spec],
+      repoRoot,
+      context.signal,
+      { timeoutMs, maxStdoutBytes: MAX_GIT_INSPECT_BYTES + 1 },
+    );
+    if (shown.exitCode !== 0) {
+      throw new Error(shown.stderr || `Could not read ${display} at revision ${parsed.rev}.`);
+    }
+    if (shown.stdoutTruncated || shown.stdout.byteLength > MAX_GIT_INSPECT_BYTES) {
+      throw new Error(
+        `${display} at ${parsed.rev} is too large to read (exceeds ${MAX_GIT_INSPECT_BYTES} bytes).`,
+      );
+    }
+    if (isBinary(shown.stdout)) {
+      throw new Error(`${display} at ${parsed.rev} looks like a binary file.`);
+    }
+    const { totalLines, slice } = sliceBufferLines(shown.stdout, parsed.offset, parsed.limit);
+    if (totalLines === 0) {
+      return {
+        output: `${display} @ ${parsed.rev} (empty file)`,
+        isError: false,
+        rawOutput: { action: "show", path: targetPath, rev: parsed.rev, totalLines: 0 },
+      };
+    }
+    if (parsed.offset > totalLines) {
+      return {
+        output: `${display} @ ${parsed.rev} has only ${totalLines} line(s); offset ${parsed.offset} is past end of file.`,
+        isError: false,
+        rawOutput: { action: "show", path: targetPath, rev: parsed.rev, totalLines },
+      };
+    }
+    const endLine = parsed.offset + slice.length - 1;
+    const width = String(endLine).length;
+    const numbered = slice.map(
+      (line, index) => `${String(parsed.offset + index).padStart(width, " ")} | ${line}`,
+    );
+    const moreNote =
+      endLine < totalLines ? ` (${totalLines - endLine} more line(s) follow; pass offset: ${endLine + 1})` : "";
+    const body = `${display} @ ${parsed.rev} (lines ${parsed.offset}-${endLine} of ${totalLines})${moreNote}:\n${numbered.join("\n")}`;
+    return {
+      output: truncateMiddle(body, MAX_MODEL_OUTPUT_CHARS),
+      isError: false,
+      rawOutput: {
+        action: "show",
+        path: targetPath,
+        rev: parsed.rev,
+        startLine: parsed.offset,
+        endLine,
+        totalLines,
+      },
+    };
+  }
+
+  if (parsed.action === "diff") {
+    const filterOverrides = await disableGitFilterOverrides(repoRoot, context.signal, timeoutMs);
+    const gitArgs = [
+      "-c",
+      "core.quotepath=false",
+      "-c",
+      "diff.submodule=short",
+      ...filterOverrides,
+      "--literal-pathspecs",
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-color",
+      "--submodule=short",
+      "--ignore-submodules=dirty",
+    ];
+    if (parsed.statOnly) gitArgs.push("--stat");
+    if (parsed.staged) {
+      gitArgs.push("--cached");
+      if (parsed.rev !== undefined) gitArgs.push(parsed.rev);
+    } else if (parsed.revB !== undefined) {
+      gitArgs.push(parsed.rev ?? "HEAD", parsed.revB);
+    } else if (parsed.rev !== undefined) {
+      gitArgs.push(parsed.rev);
+    }
+    if (parsed.resolvedPath !== undefined) {
+      const repoRel = toGitRepoRelativePath(repoRoot, parsed.resolvedPath);
+      if (repoRel !== ".") {
+        gitArgs.push("--", repoRel);
+      } else {
+        gitArgs.push("--");
+      }
+    } else {
+      const scopePaths = workspaceScopePathsForRepo(context.workspace, repoRoot);
+      if (scopePaths !== undefined && scopePaths.length > 0) {
+        gitArgs.push("--", ...scopePaths);
+      } else {
+        gitArgs.push("--");
+      }
+    }
+    const diffed = await runGitCommand(gitArgs, repoRoot, context.signal, {
+      timeoutMs,
+      maxStdoutBytes: MAX_GIT_DIFF_BYTES,
+    });
+    if (diffed.exitCode !== 0) {
+      throw new Error(diffed.stderr || "git diff failed.");
+    }
+    const text = diffed.stdout.toString("utf8").trimEnd();
+    if (text.length === 0) {
+      return {
+        output: "No differences.",
+        isError: false,
+        rawOutput: {
+          action: "diff",
+          empty: true,
+          ...(parsed.rev === undefined ? {} : { rev: parsed.rev }),
+          ...(parsed.revB === undefined ? {} : { rev_b: parsed.revB }),
+          ...(parsed.staged ? { staged: true } : {}),
+          ...(parsed.statOnly ? { stat_only: true } : {}),
+        },
+      };
+    }
+    const truncated = diffed.stdoutTruncated || text.length > MAX_MODEL_OUTPUT_CHARS;
+    const suffix = diffed.stdoutTruncated
+      ? "\n...(diff output truncated at byte limit; narrow with path or stat_only: true)"
+      : "";
+    return {
+      output: truncateMiddle(`${text}${suffix}`, MAX_MODEL_OUTPUT_CHARS),
+      isError: false,
+      rawOutput: {
+        action: "diff",
+        truncated,
+        bytes: diffed.stdout.byteLength,
+        ...(parsed.rev === undefined ? {} : { rev: parsed.rev }),
+        ...(parsed.revB === undefined ? {} : { rev_b: parsed.revB }),
+        ...(parsed.staged ? { staged: true } : {}),
+        ...(parsed.statOnly ? { stat_only: true } : {}),
+      },
+    };
+  }
+
+  // action === "conflicts"
+  const inProgress = detectGitInProgressOperations(gitDir);
+  let conflictsListDir: string | undefined;
+  if (parsed.resolvedPath !== undefined) {
+    const targetPath = parsed.resolvedPath;
+    const isDir = await fs.promises
+      .stat(targetPath)
+      .then((stat) => stat.isDirectory())
+      .catch(() => false);
+    if (isDir) {
+      conflictsListDir = targetPath;
+    } else {
+      const display = context.workspace.display(targetPath);
+      const { text } = await readExistingTextFile(targetPath, display);
+      const hunks = extractConflictHunks(text);
+      if (hunks.length === 0) {
+        return {
+          output: `No conflict markers found in ${display}.`,
+          isError: false,
+          rawOutput: { action: "conflicts", path: targetPath, count: 0, inProgress },
+        };
+      }
+      const sections = hunks.map((hunk) => {
+        const width = String(hunk.endLine).length;
+        const numbered = hunk.lines.map(
+          (line, idx) => `${String(hunk.startLine + idx).padStart(width, " ")} | ${line}`,
+        );
+        return `Conflict ${hunk.index} (lines ${hunk.startLine}-${hunk.endLine}):\n${numbered.join("\n")}`;
+      });
+      const header = `${display}: ${hunks.length} conflict hunk(s)${inProgress.length > 0 ? ` (${inProgress.join(", ")} in progress)` : ""}`;
+      return {
+        output: truncateMiddle(`${header}\n\n${sections.join("\n\n")}`, MAX_MODEL_OUTPUT_CHARS),
+        isError: false,
+        rawOutput: {
+          action: "conflicts",
+          path: targetPath,
+          count: hunks.length,
+          inProgress,
+          hunks: hunks.map((h) => ({ index: h.index, startLine: h.startLine, endLine: h.endLine })),
+        },
+      };
+    }
+  }
+
+  const unmergedArgs = [
+    "-c",
+    "core.quotepath=false",
+    "--literal-pathspecs",
+    "ls-files",
+    "-u",
+    "-z",
+  ];
+  if (conflictsListDir !== undefined) {
+    const dirRel = toGitRepoRelativePath(repoRoot, conflictsListDir);
+    if (dirRel !== ".") {
+      unmergedArgs.push("--", dirRel);
+    }
+  } else {
+    const scopePaths = workspaceScopePathsForRepo(context.workspace, repoRoot);
+    if (scopePaths !== undefined && scopePaths.length > 0) {
+      unmergedArgs.push("--", ...scopePaths);
+    }
+  }
+  const unmerged = await runGitCommand(
+    unmergedArgs,
+    repoRoot,
+    context.signal,
+    { timeoutMs, maxStdoutBytes: MAX_GIT_DIFF_BYTES },
+  );
+  if (unmerged.exitCode !== 0) {
+    throw new Error(unmerged.stderr || "Could not list merge conflicts.");
+  }
+  const rawEntries = unmerged.stdout.toString("utf8").split("\0");
+  if (unmerged.stdoutTruncated && rawEntries.length > 0) {
+    // Drop a potentially cut-off trailing entry when truncated at the byte limit.
+    rawEntries.pop();
+  }
+  const seenFiles = new Set<string>();
+  for (const entry of rawEntries) {
+    const tabIndex = entry.indexOf("\t");
+    if (tabIndex < 0) continue;
+    const repoRelFile = entry.slice(tabIndex + 1);
+    if (repoRelFile.length === 0) continue;
+    const fullPath = path.join(repoRoot, ...repoRelFile.split("/"));
+    seenFiles.add(context.workspace.display(fullPath).split(path.sep).join("/"));
+  }
+  const files = [...seenFiles].sort((a, b) => a.localeCompare(b));
+  const stateLine =
+    inProgress.length > 0 ? `In progress: ${inProgress.join(", ")}` : "In progress: none";
+  if (files.length === 0 && !unmerged.stdoutTruncated) {
+    return {
+      output: `No conflicted files.\n${stateLine}`,
+      isError: false,
+      rawOutput: { action: "conflicts", count: 0, files: [], inProgress },
+    };
+  }
+  const truncNote = unmerged.stdoutTruncated
+    ? "\n...(conflict list truncated at byte limit; pass path to inspect individual files)"
+    : "";
+  const body = `Conflicted files (${files.length}${unmerged.stdoutTruncated ? "+" : ""}):\n${stateLine}\n${files.map((file) => `- ${file}`).join("\n")}${truncNote}`;
+  const truncated = unmerged.stdoutTruncated || body.length > MAX_MODEL_OUTPUT_CHARS;
+  return {
+    output: truncateMiddle(body, MAX_MODEL_OUTPUT_CHARS),
+    isError: false,
+    rawOutput: {
+      action: "conflicts",
+      count: files.length,
+      files,
+      inProgress,
+      ...(truncated ? { truncated: true } : {}),
+    },
+  };
+}
+
 function toolJobOutput(args: Record<string, unknown>, context: ToolContext): ToolResult {
   const jobId = requiredString(args, "job_id");
   const jobs = requireJobs(context);
@@ -5942,6 +6740,8 @@ export async function executeTool(
         return await toolSearchFiles(args, context);
       case "glob":
         return await toolGlob(args, context);
+      case "inspect_git":
+        return await toolInspectGit(args, context);
       case "web_fetch":
         return await toolWebFetch(args, context);
       case "web_search":
@@ -6015,6 +6815,7 @@ export function parseToolArguments(raw: string | undefined): Record<string, unkn
 export function toolKindForName(name: string): ToolKind {
   switch (name) {
     case "read_file":
+    case "inspect_git":
       return "read";
     case "list_dir":
     case "search_files":

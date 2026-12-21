@@ -382,6 +382,7 @@ const PARALLEL_READ_BUILTIN_TOOLS = new Set([
   "list_dir",
   "glob",
   "search_files",
+  "inspect_git",
   "web_fetch",
   "web_search",
   "job_list",

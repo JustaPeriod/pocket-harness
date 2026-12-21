@@ -216,6 +216,11 @@ export function buildSystemPrompt(
     "",
     "Environment and tools:",
     "- glob and search_files honor .gitignore rules.",
+    ...(!disabledTools.has("inspect_git")
+      ? [
+          '- Use inspect_git for read-only git lookups: reading a file at another revision ("show"), viewing diffs ("diff"), or listing conflicted files and extracting conflict hunks ("conflicts").',
+        ]
+      : []),
     "- Additional tools from connected T3 Code or MCP servers, when present, appear in the same tool list.",
     `- shell runs non-interactive commands in ${shell.label}, starting in ${workspace.cwd}. Pass timeout_ms for slow commands, or background: true for long-running or parallel commands (manage them with job_wait, job_output, job_kill, and job_list).`,
     ...(shellNote === undefined ? [] : [`- ${shellNote}`]),
