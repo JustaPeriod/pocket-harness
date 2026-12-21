@@ -1846,6 +1846,46 @@ function formatBudgetedBlocks(
   };
 }
 
+const SEARCH_READ_CONCURRENCY = 16;
+
+function isGuaranteedLinearRegex(pattern: string): boolean {
+  if (pattern.length === 0 || pattern.length > 256) return false;
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      const next = pattern[i + 1];
+      if (next === undefined) return false;
+      if ((next >= "1" && next <= "9") || next === "k") return false;
+      i += 1;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "]") inClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      continue;
+    }
+    if (ch === "(" || ch === ")" || ch === "*" || ch === "+" || ch === "?" || ch === "{") {
+      return false;
+    }
+  }
+  return !inClass;
+}
+
+type PrefetchedSearchFile = (
+  | { kind: "ok"; filePath: string; buffer: Buffer }
+  | { kind: "skip" }
+  | { kind: "oversized" }
+  | { kind: "unreadable" }
+  | { kind: "binary" }
+) & {
+  visitedFilesAtEntry: number;
+  unreadableDirsAtEntry: number;
+};
+
 async function toolSearchFiles(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
   const {
     pattern,
@@ -1868,27 +1908,40 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   }
 
   const literalNeedle = literal ? (caseSensitive ? pattern : pattern.toLowerCase()) : "";
+  const literalNeedleBuffer =
+    literal && caseSensitive && !pattern.includes("\uFFFD") ? Buffer.from(pattern, "utf8") : undefined;
   const flags = caseSensitive ? "" : "i";
+  let safeLineRegex: RegExp | undefined;
+  let safeWholeFileRegex: RegExp | undefined;
   let searchContext: vm.Context | undefined;
   let searchOrderedScript: vm.Script | undefined;
   if (!literal) {
-    searchContext = vm.createContext({
-      pattern,
-      flags,
-      unique: [] as string[],
-      lineIds: [] as number[],
-      cached: [] as Array<boolean | undefined>,
-      remaining: maxResults,
-    });
-    const searchInit = new vm.Script("var __re = new RegExp(pattern, flags);");
-    try {
-      searchInit.runInContext(searchContext, { timeout: SEARCH_FILE_TIMEOUT_MS });
-    } catch (error) {
-      throw new Error(`Invalid regular expression: ${errorMessage(error)}`);
+    if (isGuaranteedLinearRegex(pattern)) {
+      try {
+        safeLineRegex = new RegExp(pattern, flags);
+        safeWholeFileRegex = new RegExp(pattern, `${flags}m`);
+      } catch (error) {
+        throw new Error(`Invalid regular expression: ${errorMessage(error)}`);
+      }
+    } else {
+      searchContext = vm.createContext({
+        pattern,
+        flags,
+        unique: [] as string[],
+        lineIds: [] as number[],
+        cached: [] as Array<boolean | undefined>,
+        remaining: maxResults,
+      });
+      const searchInit = new vm.Script("var __re = new RegExp(pattern, flags);");
+      try {
+        searchInit.runInContext(searchContext, { timeout: SEARCH_FILE_TIMEOUT_MS });
+      } catch (error) {
+        throw new Error(`Invalid regular expression: ${errorMessage(error)}`);
+      }
+      searchOrderedScript = new vm.Script(
+        "var __res = cached.slice(); var __hits = 0; for (var __i = 0; __i < lineIds.length; __i++) { var __id = lineIds[__i]; var __m = __res[__id]; if (__m === undefined) { __m = __re.test(unique[__id]); __res[__id] = __m; } if (__m) { __hits++; if (__hits >= remaining) break; } } __res;",
+      );
     }
-    searchOrderedScript = new vm.Script(
-      "var __res = cached.slice(); var __hits = 0; for (var __i = 0; __i < lineIds.length; __i++) { var __id = lineIds[__i]; var __m = __res[__id]; if (__m === undefined) { __m = __re.test(unique[__id]); __res[__id] = __m; } if (__m) { __hits++; if (__hits >= remaining) break; } } __res;",
-    );
   }
 
   const searchPath = context.workspace.resolve(inputPath, "read");
@@ -1924,27 +1977,61 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     lineMatchCacheChars += line.length;
   };
 
-  const searchOneFile = async (filePath: string): Promise<void> => {
-    if (resultLimitHit || probeInconclusive) return;
-    throwIfAborted(context.signal);
+  const readCandidateFile = async (
+    filePath: string,
+    visitedFilesAtEntry: number,
+    unreadableDirsAtEntry: number,
+  ): Promise<PrefetchedSearchFile> => {
+    const meta = { visitedFilesAtEntry, unreadableDirsAtEntry };
+    if (context.signal.aborted) return { kind: "skip", ...meta };
     let buffer: Buffer;
     try {
       const fileStat = await fs.promises.stat(filePath);
-      if (!fileStat.isFile()) return;
-      if (fileStat.size > MAX_SEARCH_FILE_BYTES) {
-        skippedOversized += 1;
-        return;
-      }
+      if (!fileStat.isFile()) return { kind: "skip", ...meta };
+      if (fileStat.size > MAX_SEARCH_FILE_BYTES) return { kind: "oversized", ...meta };
       buffer = await fs.promises.readFile(filePath);
     } catch {
+      return { kind: "unreadable", ...meta };
+    }
+    if (isBinary(buffer)) return { kind: "binary", ...meta };
+    return { kind: "ok", filePath, buffer, ...meta };
+  };
+
+  let consumedVisitedFiles = 0;
+  let consumedUnreadableDirs = 0;
+
+  const searchOneFile = async (item: PrefetchedSearchFile): Promise<void> => {
+    if (resultLimitHit || probeInconclusive) return;
+    throwIfAborted(context.signal);
+    consumedVisitedFiles = item.visitedFilesAtEntry;
+    consumedUnreadableDirs = item.unreadableDirsAtEntry;
+    if (item.kind === "skip") return;
+    if (item.kind === "oversized") {
+      skippedOversized += 1;
+      return;
+    }
+    if (item.kind === "unreadable") {
       skippedUnreadable += 1;
       return;
     }
-    if (isBinary(buffer)) {
+    if (item.kind === "binary") {
       skippedBinary += 1;
       return;
     }
-    const lines = splitSearchLines(buffer.toString("utf8"));
+    const { filePath, buffer } = item;
+    if (literalNeedleBuffer !== undefined && buffer.indexOf(literalNeedleBuffer) < 0) return;
+    const text = buffer.toString("utf8");
+    if (text.length === 0) return;
+    if (literal) {
+      if (caseSensitive) {
+        if (literalNeedleBuffer === undefined && !text.includes(literalNeedle)) return;
+      } else if (!text.toLowerCase().includes(literalNeedle)) {
+        return;
+      }
+    } else if (safeWholeFileRegex !== undefined && !safeWholeFileRegex.test(text)) {
+      return;
+    }
+    const lines = splitSearchLines(text);
     if (lines.length === 0) return;
 
     const relative = context.workspace.display(filePath);
@@ -1966,6 +2053,17 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           const line = lines[i]!;
           const haystack = caseSensitive ? line : line.toLowerCase();
           if (haystack.includes(literalNeedle)) {
+            outHits.push(i);
+            addedInChunk += 1;
+            if (addedInChunk >= limitHits) break;
+          }
+        }
+        return;
+      }
+      if (safeLineRegex !== undefined) {
+        let addedInChunk = 0;
+        for (let i = start; i < end; i++) {
+          if (safeLineRegex.test(lines[i]!)) {
             outHits.push(i);
             addedInChunk += 1;
             if (addedInChunk >= limitHits) break;
@@ -2111,25 +2209,72 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     }
   };
 
-  for await (const entry of walkGitIgnoredFiles(searchPath, {
+  const iterator = walkGitIgnoredFiles(searchPath, {
     root: workspaceRoot,
     maxFiles: MAX_SEARCH_VISITED_FILES,
     signal: context.signal,
     state: walkState,
-  })) {
-    if (resultLimitHit || probeInconclusive) break;
-    if (includeMatcher !== undefined) {
-      const relativeForFilter = stat.isFile()
-        ? path.basename(searchPath)
-        : path.relative(searchPath, entry.absolutePath).split(path.sep).join("/");
-      if (!includeMatcher.test(relativeForFilter)) continue;
+  })[Symbol.asyncIterator]();
+  let iteratorDone = false;
+  let deferredWalkError: unknown;
+  let hasDeferredWalkError = false;
+  const pendingReads: Array<Promise<PrefetchedSearchFile>> = [];
+
+  const fillQueue = async (): Promise<void> => {
+    const targetConcurrency = selectedCount >= maxResults ? 4 : SEARCH_READ_CONCURRENCY;
+    while (!iteratorDone && pendingReads.length < targetConcurrency) {
+      throwIfAborted(context.signal);
+      let next: IteratorResult<import("./gitignore.js").WorkspaceFileEntry>;
+      try {
+        next = await iterator.next();
+      } catch (error) {
+        deferredWalkError = error;
+        hasDeferredWalkError = true;
+        iteratorDone = true;
+        break;
+      }
+      if (next.done) {
+        iteratorDone = true;
+        break;
+      }
+      const entry = next.value;
+      if (includeMatcher !== undefined) {
+        const relativeForFilter = stat.isFile()
+          ? path.basename(searchPath)
+          : path.relative(searchPath, entry.absolutePath).split(path.sep).join("/");
+        if (!includeMatcher.test(relativeForFilter)) continue;
+      }
+      pendingReads.push(
+        readCandidateFile(
+          entry.absolutePath,
+          walkState.visitedFiles ?? 0,
+          walkState.unreadableDirs ?? 0,
+        ),
+      );
     }
-    await searchOneFile(entry.absolutePath);
+  };
+
+  try {
+    while (!resultLimitHit && !probeInconclusive) {
+      await fillQueue();
+      if (pendingReads.length === 0) {
+        if (hasDeferredWalkError) throw deferredWalkError;
+        break;
+      }
+      const item = await pendingReads.shift()!;
+      await searchOneFile(item);
+    }
+  } finally {
+    await iterator.return?.(undefined);
+    if (pendingReads.length > 0) {
+      await Promise.allSettled(pendingReads);
+    }
   }
 
-  skippedUnreadable += walkState.unreadableDirs ?? 0;
-  const visitedFiles = walkState.visitedFiles ?? 0;
-  const walkTruncated = walkState.truncated && !resultLimitHit;
+  const stoppedEarly = resultLimitHit || probeInconclusive;
+  skippedUnreadable += stoppedEarly ? consumedUnreadableDirs : (walkState.unreadableDirs ?? 0);
+  const visitedFiles = stoppedEarly ? consumedVisitedFiles : (walkState.visitedFiles ?? 0);
+  const walkTruncated = !stoppedEarly && walkState.truncated;
 
   const buildSearchIncompleteInfo = (outputBudgetTruncated: boolean): {
     truncated: boolean;

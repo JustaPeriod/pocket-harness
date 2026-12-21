@@ -86,41 +86,163 @@ function tokenizeGlob(pattern: string): GlobToken[] {
   return tokens;
 }
 
+const LINE_BREAK_PATTERN = /[\n\r\u2028\u2029]/u;
+
+function compileFastGlobVariant(tokens: readonly GlobToken[]): ((value: string) => boolean) | undefined {
+  // Collapse adjacent literal tokens into string segments for fast-path analysis.
+  type Segment = { kind: "lit"; value: string } | { kind: "star" } | { kind: "globstarSlash" };
+  const segments: Segment[] = [];
+  for (const token of tokens) {
+    if (token.kind === "literal") {
+      const prev = segments.at(-1);
+      if (prev?.kind === "lit") prev.value += token.value;
+      else segments.push({ kind: "lit", value: token.value });
+    } else if (token.kind === "star" || token.kind === "globstarSlash") {
+      segments.push({ kind: token.kind });
+    } else {
+      return undefined;
+    }
+  }
+  // 1. Exact literal path (e.g. "dist", "foo/bar.txt")
+  if (segments.length === 0) return (value) => value.length === 0;
+  if (segments.length === 1 && segments[0]!.kind === "lit") {
+    const lit = segments[0]!.value;
+    return (value) => value === lit;
+  }
+  // 2. Single "*" with optional literal prefix/suffix (e.g. "*.log", "src/*.ts", "foo*bar")
+  const starCount = segments.filter((seg) => seg.kind === "star").length;
+  const gsCount = segments.filter((seg) => seg.kind === "globstarSlash").length;
+  if (gsCount === 0 && starCount === 1) {
+    const starIdx = segments.findIndex((seg) => seg.kind === "star");
+    const prefix = starIdx === 1 && segments[0]!.kind === "lit" ? segments[0]!.value : "";
+    const lastSeg = segments[segments.length - 1];
+    const suffix = starIdx === segments.length - 2 && lastSeg?.kind === "lit" ? lastSeg.value : "";
+    if (starIdx <= 1 && starIdx >= segments.length - 2) {
+      const minLen = prefix.length + suffix.length;
+      return (value) =>
+        value.length >= minLen &&
+        value.startsWith(prefix) &&
+        value.endsWith(suffix) &&
+        !value.slice(prefix.length, value.length - suffix.length).includes("/");
+    }
+  }
+  // 3. Single "**/" with optional dir prefix and basename literal/star/literal
+  //    (e.g. "**/node_modules", "**/*.ts", "src/**/*.tsx", "**/test_*.ts")
+  if (gsCount === 1 && starCount <= 1) {
+    const gsIdx = segments.findIndex((seg) => seg.kind === "globstarSlash");
+    if (gsIdx === 0 || (gsIdx === 1 && segments[0]!.kind === "lit")) {
+      const dirPrefix = gsIdx === 1 ? (segments[0]! as { kind: "lit"; value: string }).value : "";
+      const tail = segments.slice(gsIdx + 1);
+      if (tail.length === 1 && tail[0]!.kind === "lit") {
+        const lit = tail[0]!.value;
+        const slashLit = `/${lit}`;
+        if (dirPrefix.length === 0) {
+          return (value) =>
+            value === lit ||
+            (value.endsWith(slashLit) &&
+              !LINE_BREAK_PATTERN.test(value.slice(0, value.length - slashLit.length)));
+        }
+        return (value) => {
+          if (!value.startsWith(dirPrefix)) return false;
+          const rest = value.slice(dirPrefix.length);
+          return (
+            rest === lit ||
+            (rest.endsWith(slashLit) &&
+              !LINE_BREAK_PATTERN.test(rest.slice(0, rest.length - slashLit.length)))
+          );
+        };
+      }
+      if (starCount === 1) {
+        const tailStarIdx = tail.findIndex((seg) => seg.kind === "star");
+        const basePrefix = tailStarIdx === 1 && tail[0]!.kind === "lit" ? tail[0]!.value : "";
+        const tailLast = tail[tail.length - 1];
+        const baseSuffix = tailStarIdx === tail.length - 2 && tailLast?.kind === "lit" ? tailLast.value : "";
+        if (
+          tailStarIdx >= 0 &&
+          tailStarIdx <= 1 &&
+          tailStarIdx >= tail.length - 2 &&
+          !basePrefix.includes("/") &&
+          !baseSuffix.includes("/")
+        ) {
+          const minBase = basePrefix.length + baseSuffix.length;
+          return (value) => {
+            if (dirPrefix.length > 0 && !value.startsWith(dirPrefix)) return false;
+            const rest = dirPrefix.length > 0 ? value.slice(dirPrefix.length) : value;
+            const lastSlash = rest.lastIndexOf("/");
+            if (lastSlash >= 0 && LINE_BREAK_PATTERN.test(rest.slice(0, lastSlash))) return false;
+            const base = lastSlash < 0 ? rest : rest.slice(lastSlash + 1);
+            return base.length >= minBase && base.startsWith(basePrefix) && base.endsWith(baseSuffix);
+          };
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
 function compileGlobPatterns(patterns: readonly string[]): GlobMatcher {
-  const variants = patterns.map(tokenizeGlob);
+  const variants = patterns.map((pattern) => {
+    const tokens = tokenizeGlob(pattern);
+    return { tokens, fast: compileFastGlobVariant(tokens) };
+  });
+  const totalTokenCount = variants.reduce((total, variant) => total + variant.tokens.length, 0);
+  const allFast = variants.every((variant) => variant.fast !== undefined);
   return { test(value: string): boolean {
-    const chars = Array.from(value);
-    const work = variants.reduce((total, tokens) => total + tokens.length * (chars.length + 1), 0);
-    if (work > MAX_GLOB_MATCH_WORK) throw new GlobLimitError("Glob pattern is too complex for this path.");
-    for (const tokens of variants) {
-      let previous = new Uint8Array(chars.length + 1);
-      previous[0] = 1;
-      for (const token of tokens) {
-        const next = new Uint8Array(chars.length + 1);
+    if (totalTokenCount * (value.length + 1) > MAX_GLOB_MATCH_WORK) {
+      const charCount = Array.from(value).length;
+      if (totalTokenCount * (charCount + 1) > MAX_GLOB_MATCH_WORK) {
+        throw new GlobLimitError("Glob pattern is too complex for this path.");
+      }
+    }
+    if (allFast) {
+      for (const variant of variants) {
+        if (variant.fast!(value)) return true;
+      }
+      return false;
+    }
+    let chars: string[] | undefined;
+    let previous: Uint8Array | undefined;
+    let next: Uint8Array | undefined;
+    for (const variant of variants) {
+      if (variant.fast !== undefined) {
+        if (variant.fast(value)) return true;
+        continue;
+      }
+      if (chars === undefined) {
+        chars = Array.from(value);
+        previous = new Uint8Array(chars.length + 1);
+        next = new Uint8Array(chars.length + 1);
+      }
+      previous!.fill(0);
+      previous![0] = 1;
+      for (const token of variant.tokens) {
+        next!.fill(0);
         if (token.kind === "star" || token.kind === "globstar") {
-          next[0] = previous[0]!;
+          next![0] = previous![0]!;
           for (let i = 0; i < chars.length; i++) {
-            const matches = token.kind === "star" ? chars[i] !== "/" : !/[\n\r\u2028\u2029]/u.test(chars[i]!);
-            next[i + 1] = previous[i + 1]! || (matches && next[i] !== 0) ? 1 : 0;
+            const matches = token.kind === "star" ? chars[i] !== "/" : !LINE_BREAK_PATTERN.test(chars[i]!);
+            next![i + 1] = previous![i + 1]! || (matches && next![i] !== 0) ? 1 : 0;
           }
         } else if (token.kind === "globstarSlash") {
-          next.set(previous);
+          next!.set(previous!);
           let active = false;
           for (let i = 0; i < chars.length; i++) {
-            active ||= previous[i] !== 0;
-            if (/[\n\r\u2028\u2029]/u.test(chars[i]!)) active = false;
-            else if (chars[i] === "/" && active) next[i + 1] = 1;
+            active ||= previous![i] !== 0;
+            if (LINE_BREAK_PATTERN.test(chars[i]!)) active = false;
+            else if (chars[i] === "/" && active) next![i + 1] = 1;
           }
         } else {
           for (let i = 0; i < chars.length; i++) {
             const matches = token.kind === "literal" ? token.value === chars[i] :
               token.kind === "any" ? chars[i] !== "/" : token.regex.test(chars[i]!);
-            if (previous[i] !== 0 && matches) next[i + 1] = 1;
+            if (previous![i] !== 0 && matches) next![i + 1] = 1;
           }
         }
+        const swap = previous;
         previous = next;
+        next = swap;
       }
-      if (previous[chars.length] !== 0) return true;
+      if (previous![chars.length] !== 0) return true;
     }
     return false;
   } };
@@ -327,6 +449,7 @@ export async function* walkGitIgnoredFiles(
     directory: string,
     relativeDirectory: string,
     activeRules: readonly IgnoreRule[],
+    loadDirIgnore: boolean,
   ): AsyncGenerator<WorkspaceFileEntry> {
     if (signal?.aborted) return;
     let entries: fs.Dirent[];
@@ -335,6 +458,21 @@ export async function* walkGitIgnoredFiles(
     } catch {
       recordUnreadable();
       return;
+    }
+    let dirRules = activeRules;
+    const isCaseInsensitiveFs = process.platform === "win32" || process.platform === "darwin";
+    const hasDirIgnore = loadDirIgnore && entries.some((entry) =>
+      isCaseInsensitiveFs ? entry.name.toLowerCase() === ".gitignore" : entry.name === ".gitignore",
+    );
+    if (hasDirIgnore) {
+      const dirIgnore = await readRulesForDirectory(directory, relativeDirectory);
+      if (dirIgnore.unreadable) {
+        recordUnreadable();
+        return;
+      }
+      if (dirIgnore.rules.length > 0) {
+        dirRules = [...activeRules, ...dirIgnore.rules];
+      }
     }
     entries.sort((left, right) => left.name.localeCompare(right.name));
     for (const entry of entries) {
@@ -347,16 +485,10 @@ export async function* walkGitIgnoredFiles(
       const relativePath = relativeDirectory.length === 0 ? entry.name : `${relativeDirectory}/${entry.name}`;
       if (entry.isDirectory()) {
         if (entry.name === ".git") continue;
-        if (isIgnored(activeRules, relativePath, true)) continue;
-        const dirIgnore = await readRulesForDirectory(fullPath, relativePath);
-        if (dirIgnore.unreadable) {
-          recordUnreadable();
-          continue;
-        }
-        const childRules = [...activeRules, ...dirIgnore.rules];
-        yield* visit(fullPath, relativePath, childRules);
+        if (isIgnored(dirRules, relativePath, true)) continue;
+        yield* visit(fullPath, relativePath, dirRules, true);
       } else if (entry.isFile()) {
-        if (isIgnored(activeRules, relativePath, false)) continue;
+        if (isIgnored(dirRules, relativePath, false)) continue;
         yielded += 1;
         if (options.state !== undefined) options.state.visitedFiles = yielded;
         yield { absolutePath: fullPath, relativePath };
@@ -365,7 +497,7 @@ export async function* walkGitIgnoredFiles(
   }
 
   if (startIsDirectory) {
-    yield* visit(start, toPosix(path.relative(root, start)), rules);
+    yield* visit(start, toPosix(path.relative(root, start)), rules, false);
     return;
   }
   const relativeFile = toPosix(path.relative(root, start));

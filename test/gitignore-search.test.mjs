@@ -6,7 +6,7 @@ import * as path from "node:path";
 
 import { describeToolCall, executeTool } from "../dist/tools.js";
 import { Workspace } from "../dist/workspace.js";
-import { walkGitIgnoredFiles } from "../dist/gitignore.js";
+import { compilePathGlob, walkGitIgnoredFiles } from "../dist/gitignore.js";
 
 function tempDir(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `pocket-harness-${name}-`));
@@ -130,4 +130,36 @@ test("search_files and glob honor root, nested, and git exclude ignore rules", a
   } finally {
     removeDir(root);
   }
+});
+
+test("compilePathGlob fast paths match standard patterns and reject line breaks or slash crossings", () => {
+  const anyTs = compilePathGlob("**/*.ts");
+  assert.equal(anyTs.test("a.ts"), true);
+  assert.equal(anyTs.test("src/nested/a.ts"), true);
+  assert.equal(anyTs.test("src/a.tsx"), false);
+  assert.equal(anyTs.test("src\n/a.ts"), false);
+  assert.equal(anyTs.test("name\u2028.ts"), true);
+  assert.equal(anyTs.test("src/name\u2028.ts"), true);
+  assert.equal(anyTs.test("src\u2028/a.ts"), false);
+
+  const scopedTs = compilePathGlob("src/**/*.ts");
+  assert.equal(scopedTs.test("src/a.ts"), true);
+  assert.equal(scopedTs.test("src/deep/b.ts"), true);
+  assert.equal(scopedTs.test("lib/a.ts"), false);
+  assert.equal(scopedTs.test("src/deep\n/b.ts"), false);
+
+  const rootLog = compilePathGlob("*.log");
+  assert.equal(rootLog.test("app.log"), true);
+  assert.equal(rootLog.test("dir/app.log"), false);
+
+  const dirMatch = compilePathGlob("**/node_modules");
+  assert.equal(dirMatch.test("node_modules"), true);
+  assert.equal(dirMatch.test("pkg/node_modules"), true);
+  assert.equal(dirMatch.test("pkg/my_node_modules"), false);
+  assert.equal(dirMatch.test("pkg\n/node_modules"), false);
+
+  const basePref = compilePathGlob("**/test_*.ts");
+  assert.equal(basePref.test("test_one.ts"), true);
+  assert.equal(basePref.test("a/b/test_two.ts"), true);
+  assert.equal(basePref.test("a/test_dir/other.ts"), false);
 });

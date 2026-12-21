@@ -443,3 +443,85 @@ test("zero-match search_files bounds long patterns within ACP output limit and k
     removeDir(root);
   }
 });
+
+test("search_files preserves deterministic order across concurrent prefetch windows and handles anchored linear regexes", async () => {
+  const root = tempDir("search-concurrent-order");
+  try {
+    for (let i = 0; i < 30; i++) {
+      const name = `f_${String(i).padStart(2, "0")}.txt`;
+      const body = i % 3 === 0 ? `header\nTARGET_${i}\nfooter\n` : `header\nother_${i}\nfooter\n`;
+      writeFile(root, name, body);
+    }
+    const ctx = makeContext(root);
+    const anchored = await executeTool(
+      "search_files",
+      { pattern: "^TARGET_\\d+$", context_lines: 0, output_mode: "files" },
+      ctx,
+    );
+    assert.equal(anchored.isError, false);
+    assert.equal(anchored.rawOutput.complete, true);
+    assert.deepEqual(
+      anchored.rawOutput.files,
+      Array.from({ length: 10 }, (_, k) => `f_${String(k * 3).padStart(2, "0")}.txt`),
+    );
+
+    const capped = await executeTool(
+      "search_files",
+      { pattern: "target_", literal: true, max_results: 3, output_mode: "files" },
+      ctx,
+    );
+    assert.equal(capped.isError, false);
+    assert.equal(capped.rawOutput.truncated, true);
+    assert.deepEqual(capped.rawOutput.files, ["f_00.txt", "f_03.txt", "f_06.txt"]);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("search_files handles Unicode case folding, replacement chars, and does not report unreadable dirs past stop point", async () => {
+  const root = tempDir("search-edge-cases");
+  try {
+    writeFile(root, "kelvin.txt", "temp \u212A value\n");
+    fs.writeFileSync(path.join(root, "bad-utf8.txt"), Buffer.from([0x61, 0xff, 0x62, 0x0a]));
+    const ctx = makeContext(root);
+
+    const kelvin = await executeTool(
+      "search_files",
+      { pattern: "k", literal: true, case_sensitive: false, output_mode: "files" },
+      ctx,
+    );
+    assert.equal(kelvin.isError, false);
+    assert.deepEqual(kelvin.rawOutput.files, ["kelvin.txt"]);
+
+    const replacement = await executeTool(
+      "search_files",
+      { pattern: "\uFFFD", literal: true, case_sensitive: true, output_mode: "files" },
+      ctx,
+    );
+    assert.equal(replacement.isError, false);
+    assert.deepEqual(replacement.rawOutput.files, ["bad-utf8.txt"]);
+
+    // Early stop on result_limit must not attribute unreadable directories prefetched past the stop point.
+    const stopRoot = tempDir("search-stop-unreadable");
+    try {
+      writeFile(stopRoot, "a.txt", "needle\n");
+      writeFile(stopRoot, "b.txt", "needle\n");
+      fs.mkdirSync(path.join(stopRoot, "z_dir", ".gitignore"), { recursive: true });
+      writeFile(stopRoot, "z_dir/c.txt", "needle\n");
+      const stopRes = await executeTool(
+        "search_files",
+        { pattern: "needle", literal: true, max_results: 1, output_mode: "files" },
+        makeContext(stopRoot),
+      );
+      assert.equal(stopRes.isError, false);
+      assert.deepEqual(stopRes.rawOutput.files, ["a.txt"]);
+      assert.deepEqual(stopRes.rawOutput.incompleteReasons, ["result_limit"]);
+      assert.equal(stopRes.rawOutput.skipped.unreadable, 0);
+      assert.equal(stopRes.rawOutput.visitedFiles, 2);
+    } finally {
+      removeDir(stopRoot);
+    }
+  } finally {
+    removeDir(root);
+  }
+});
