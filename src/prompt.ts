@@ -28,12 +28,20 @@ function samePath(a: string, b: string): boolean {
   return instructionPathKey(a) === instructionPathKey(b);
 }
 
-function canonicalPath(target: string): string {
+function normalizeCanonicalKey(canonical: string): string {
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+}
+
+function canonicalExistingPath(target: string): string | undefined {
   try {
     return fs.realpathSync.native(target);
   } catch {
-    return path.resolve(target);
+    return undefined;
   }
+}
+
+function canonicalPath(target: string): string {
+  return canonicalExistingPath(target) ?? path.resolve(target);
 }
 
 function readOneAgentsFile(filePath: string): string | undefined {
@@ -116,6 +124,7 @@ function readAgentsInstructions(
 /** Find nested instructions applicable to a successfully accessed workspace path. */
 export function discoverNestedInstructions(workspace: Workspace, target: string, includeRoot = false, includeTarget = false, skipPaths?: ReadonlySet<string>): Array<{ path: string; text: string }> {
   const resolved = workspace.resolve(target, "read");
+  const resolvedKey = normalizeCanonicalKey(resolved);
   let directory = resolved;
   try {
     if (!fs.statSync(resolved).isDirectory()) directory = path.dirname(resolved);
@@ -124,7 +133,7 @@ export function discoverNestedInstructions(workspace: Workspace, target: string,
     directory = path.dirname(resolved);
     while (!fs.existsSync(directory)) {
       const parent = path.dirname(directory);
-      if (samePath(parent, directory)) return [];
+      if (parent === directory) return [];
       directory = parent;
     }
   }
@@ -133,9 +142,10 @@ export function discoverNestedInstructions(workspace: Workspace, target: string,
   const seen = new Set<string>();
   const files: Array<{ path: string; text: string }> = [];
   for (const root of roots) {
+    const rootKey = normalizeCanonicalKey(root);
     const directories: string[] = [];
     for (let current = directory; pathWithin(current, root); current = path.dirname(current)) {
-      const atRoot = samePath(current, root);
+      const atRoot = normalizeCanonicalKey(current) === rootKey;
       if (atRoot && !includeRoot) break;
       directories.push(current);
       if (atRoot) break;
@@ -144,9 +154,10 @@ export function discoverNestedInstructions(workspace: Workspace, target: string,
     // Revisit those same bounded ancestors when a file under that root is accessed.
     if (includeRoot) directories.push(...instructionAncestors(root).reverse().slice(1));
     for (const current of directories) {
-      const file = canonicalPath(path.join(current, "AGENTS.md"));
-      const key = instructionPathKey(file);
-      if (!seen.has(key) && !skipPaths?.has(key) && pathWithin(file, canonicalPath(current)) && (includeTarget || !samePath(file, resolved))) {
+      const file = canonicalExistingPath(path.join(current, "AGENTS.md"));
+      if (file === undefined) continue;
+      const key = normalizeCanonicalKey(file);
+      if (!seen.has(key) && !skipPaths?.has(key) && (includeTarget || key !== resolvedKey) && pathWithin(file, canonicalPath(current))) {
         seen.add(key);
         const text = readOneAgentsFile(file);
         if (text !== undefined) files.push({ path: file, text });

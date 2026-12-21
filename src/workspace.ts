@@ -11,6 +11,33 @@ function isMissing(error: unknown): boolean {
 
 function canonicalizeForContainment(input: string): string {
   const resolved = path.resolve(input);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch (error) {
+    if (isMissing(error)) {
+      let leafExists = false;
+      try {
+        const stat = fs.lstatSync(resolved);
+        if (stat.isSymbolicLink()) {
+          throw new WorkspaceError(`Path traverses a dangling symbolic link: ${resolved}`);
+        }
+        leafExists = true;
+      } catch (lstatError) {
+        if (lstatError instanceof WorkspaceError) throw lstatError;
+        if (!isMissing(lstatError)) leafExists = true;
+      }
+      if (!leafExists) {
+        const parent = path.dirname(resolved);
+        if (parent !== resolved) {
+          try {
+            return path.join(fs.realpathSync.native(parent), path.basename(resolved));
+          } catch {
+            // Parent also missing or inaccessible; fall back to component walk.
+          }
+        }
+      }
+    }
+  }
   const parsed = path.parse(resolved);
   let current = parsed.root;
   const missing: string[] = [];

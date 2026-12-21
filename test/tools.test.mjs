@@ -90,6 +90,39 @@ test("workspace confines paths and follows extra roots and symlinks", () => {
   }
 });
 
+test("workspace resolution rejects a nested additional root replaced with an outside link", () => {
+  const root = tempDir("ws-base");
+  const outside = tempDir("ws-outside");
+  try {
+    const nested = path.join(root, "packages", "app");
+    fs.mkdirSync(path.join(nested, "src"), { recursive: true });
+    fs.writeFileSync(path.join(nested, "src", "index.ts"), "export {};\n");
+    fs.writeFileSync(path.join(outside, "secret.txt"), "top-secret");
+
+    const workspace = new Workspace(root, [nested]);
+    assert.equal(workspace.resolve("."), workspace.cwd);
+    assert.equal(
+      workspace.resolve("packages/app/src/index.ts"),
+      path.join(workspace.cwd, "packages", "app", "src", "index.ts"),
+    );
+
+    // Replace the nested additional root with a link pointing outside the workspace.
+    fs.rmSync(nested, { recursive: true, force: true });
+    try {
+      fs.symlinkSync(outside, nested, process.platform === "win32" ? "junction" : "dir");
+    } catch (error) {
+      if (!["EPERM", "EACCES", "ENOTSUP"].includes(error.code)) throw error;
+    }
+    if (fs.existsSync(nested)) {
+      assert.throws(() => workspace.resolve("packages/app/secret.txt", "read"), WorkspaceError);
+      assert.throws(() => workspace.resolve("packages/app/new.txt", "write"), WorkspaceError);
+    }
+  } finally {
+    removeDir(root);
+    removeDir(outside);
+  }
+});
+
 test("ask_user describes as a permission-free form tool and validates input", () => {
   const root = tempDir("ask");
   try {
