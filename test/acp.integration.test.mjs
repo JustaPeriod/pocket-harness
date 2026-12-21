@@ -1551,13 +1551,26 @@ test("cursor announcements are valid after resume without replay and eviction", 
     await client.request("initialize", params);
     const parent = await client.request("session/new", { cwd: workspace, mcpServers: [] });
     await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "First" }] });
+    const firstEnd = client.notifications.find((entry) => entry.params?.update?.sessionUpdate === "cursor_update").params.update.cursorId;
     await client.close();
     client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
     await client.request("initialize", params);
     await client.request("session/resume", { sessionId: parent.sessionId, cwd: workspace, mcpServers: [] });
-    for (let turn = 0; turn < 12; turn++) {
+    for (let turn = 0; turn < 24; turn++) {
       await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: `Turn ${turn}` }] });
     }
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const atLimit = store.load(parent.sessionId).cursors;
+    assert.equal(atLimit.length, 50);
+    assert.ok(atLimit.some((cursor) => cursor.id === firstEnd));
+    assert.doesNotThrow(() => store.loadCursor(parent.sessionId, firstEnd));
+    for (let turn = 24; turn < 27; turn++) {
+      await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: `Turn ${turn}` }] });
+    }
+    const afterEviction = store.load(parent.sessionId).cursors;
+    assert.equal(afterEviction.length, 50);
+    assert.equal(afterEviction.some((cursor) => cursor.id === firstEnd), false);
+    assert.throws(() => store.loadCursor(parent.sessionId, firstEnd));
     const announced = new Set();
     const visibleMessages = new Set();
     let invalidations = 0;
@@ -1620,6 +1633,8 @@ test("ACP cursors fork and privately rewind a persisted conversation", async () 
     await client.close();
     client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
     await client.request("initialize", params);
+    const unopenedFork = await client.request("session/fork", { sessionId: parent.sessionId, cwd: workspace, cursorId: firstEnd.cursorId, mcpServers: [] });
+    assert.deepEqual(store.load(unopenedFork.sessionId).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text), ["First turn"]);
     await client.request("session/load", { sessionId: parent.sessionId, cwd: workspace, mcpServers: [] });
     assert.ok(client.notifications.some((entry) => entry.params?.update?.sessionUpdate === "cursor_update" && entry.params.update.cursorId === cursorId));
     assert.ok(client.notifications.some((entry) => entry.params?.update?.sessionUpdate === "cursor_update" && entry.params.update.cursorId === firstEnd.cursorId && entry.params.update.anchor?.type === "agent_message"));

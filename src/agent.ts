@@ -399,6 +399,8 @@ const PARALLEL_EDIT_BUILTIN_TOOLS = new Set([
 ]);
 const MAX_PARALLEL_TOOL_CALLS = 8;
 const MAX_UNREAD_NOTICE_SUBAGENTS = 20;
+// Checkpoints kept per conversation for rewind, fork, and undo; older cursor files are deleted.
+const MAX_CHECKPOINTS = 50;
 const TOOL_IMAGE_QUOTA_OMISSION = "[Some tool images were omitted because the session attachment limit was reached.]";
 
 type ToolBatchKind = "read" | "edit" | "subagent" | "sequential";
@@ -1339,7 +1341,7 @@ export class HarnessCore {
       await this.store.saveCursorAsync(session.id, cursor.id, checkpoint);
       const cursors = session.cursors ?? (session.cursors = []);
       cursors.push(cursor);
-      const invalidated = cursors.length > 20 ? cursors.splice(0, cursors.length - 20) : [];
+      const invalidated = cursors.length > MAX_CHECKPOINTS ? cursors.splice(0, cursors.length - MAX_CHECKPOINTS) : [];
       await this.persistSessionAsync(session, host);
       for (const old of invalidated) {
         try { await this.store.deleteCursorAsync(session.id, old.id); }
@@ -3096,7 +3098,7 @@ export class HarnessCore {
   private pushUndoCheckpoint(session: AgentSession): void {
     const stack = session.undoStack ?? (session.undoStack = []);
     stack.push(this.makeCheckpoint(session));
-    if (stack.length > 20) stack.shift();
+    if (stack.length > MAX_CHECKPOINTS) stack.shift();
     this.deleteUndoneSubagents(session);
     session.redoStack = [];
   }
@@ -3118,7 +3120,7 @@ export class HarnessCore {
     await this.store.saveCursorAsync(session.id, cursor.id, this.makeCheckpoint(session));
     const cursors = session.cursors ?? (session.cursors = []);
     cursors.push(cursor);
-    const invalidated = cursors.length > 20 ? cursors.splice(0, cursors.length - 20) : [];
+    const invalidated = cursors.length > MAX_CHECKPOINTS ? cursors.splice(0, cursors.length - MAX_CHECKPOINTS) : [];
     await this.persistSessionAsync(session, host);
     for (const old of invalidated) {
       try { await this.store.deleteCursorAsync(session.id, old.id); }
