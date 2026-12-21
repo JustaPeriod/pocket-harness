@@ -265,7 +265,7 @@ test("background jobs keep newest output on overflow and tolerate non-fatal Powe
   const shell = detectShell();
   try {
     const workspace = new Workspace(root);
-    const config = makeConfig(dataDir, { shellTimeoutMs: 1000 });
+    const config = makeConfig(dataDir, { shellTimeoutMs: 5000 });
     const signal = new AbortController().signal;
     const context = { workspace, config, signal, jobs };
 
@@ -440,7 +440,133 @@ test("PowerShell wrapper preserves native exit codes and distinguishes silenced 
       assert.equal(result.rawOutput.exitCode, expectedExit, `${command}: ${result.output}`);
       assert.equal(result.isError, expectedError, `${command}: ${result.output}`);
     }
+
+    // Table-formatted objects (like Get-ChildItem and pscustomobject) must flush before exit
+    fs.mkdirSync(path.join(root, "node_modules", "typescript-fake"), { recursive: true });
+    const gci = await executeTool(
+      "shell",
+      { command: "Get-ChildItem node_modules -Directory -Filter '*typescript*'" },
+      context,
+    );
+    assert.equal(gci.isError, false, gci.output);
+    assert.match(gci.output, /typescript-fake/);
+    assert.ok(gci.rawOutput.stdoutBytes > 0);
+
+    const utf8Out = await executeTool("shell", { command: "Write-Output 'café'" }, context);
+    assert.equal(utf8Out.isError, false, utf8Out.output);
+    assert.match(utf8Out.output, /café/);
   } finally {
+    removeDir(root);
+    removeDir(dataDir);
+  }
+});
+
+test("shell reports stream diagnostics, accepts 30-minute foreground timeout, and surfaces unread background job notices", async () => {
+  const root = tempDir("jobs-notices-ws");
+  const dataDir = tempDir("jobs-notices-data");
+  const jobs = new ShellJobManager();
+  const shell = detectShell();
+  const receivedBodies = [];
+  const server = http.createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk.toString();
+    receivedBodies.push(JSON.parse(raw));
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "ok" } }] })}\n\n`);
+    response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+    response.end("data: [DONE]\n\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  try {
+    const workspace = new Workspace(root);
+    const config = makeConfig(dataDir, {
+      baseUrl: `http://127.0.0.1:${address.port}/v1`,
+      shellTimeoutMs: 5000,
+    });
+    const signal = new AbortController().signal;
+    const context = { workspace, config, signal, jobs };
+
+    // Stream byte diagnostics for empty vs non-empty output
+    const emptyCmd = await executeTool(
+      "shell",
+      { command: shellCommand(shell, "$null", ":") },
+      context,
+    );
+    assert.equal(emptyCmd.isError, false);
+    assert.equal(emptyCmd.rawOutput.stdoutBytes, 0);
+    assert.equal(emptyCmd.rawOutput.stderrBytes, 0);
+    assert.equal(emptyCmd.rawOutput.stderrNonEmpty, false);
+    assert.match(emptyCmd.output, /streams: stdout 0 bytes, stderr 0 bytes/);
+
+    // 30-minute foreground timeout cap is accepted, above 30 minutes is rejected
+    const longCapOk = await executeTool(
+      "shell",
+      { command: shellCommand(shell, "Write-Output 'cap-ok'", "echo cap-ok"), timeout_ms: 1_800_000 },
+      context,
+    );
+    assert.equal(longCapOk.isError, false, longCapOk.output);
+    assert.match(longCapOk.output, /cap-ok/);
+
+    const overCap = await executeTool(
+      "shell",
+      { command: shellCommand(shell, "Write-Output 'no'", "echo no"), timeout_ms: 1_800_001 },
+      context,
+    );
+    assert.equal(overCap.isError, true);
+    assert.match(overCap.output, /at most 1800000/);
+
+    // Unread background job completion notice is attached on next model turn and cleared by job_output
+    const core = new HarnessCore(config, new SessionStore(dataDir));
+    const session = core.newSession(root);
+    const started = session.shellJobs.start(
+      shellCommand(shell, "Write-Output ('bg-' + 'output-secret')", "printf '%s%s\\n' 'bg-' 'output-secret'"),
+      5000,
+      root,
+    );
+    // Wait until the job finishes without calling markRead
+    const deadline = Date.now() + 5000;
+    while (session.shellJobs.get(started.id)?.status === "running" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    const finishedSnap = session.shellJobs.get(started.id);
+    assert.equal(finishedSnap?.status, "completed");
+    assert.equal(finishedSnap?.unread, true);
+
+    const host = {
+      async emit() {},
+      async requestPermission() { return "allow"; },
+      debug() {},
+    };
+    await core.prompt(session, { text: "Check status" }, host, signal);
+    const firstTurnSystems = receivedBodies[0].messages
+      .filter((m) => m.role === "system")
+      .map((m) => m.content)
+      .join("\n");
+    assert.match(firstTurnSystems, /Finished background shell jobs with unread output/);
+    assert.match(firstTurnSystems, new RegExp(started.id));
+    // Untrusted stdout must NOT be injected into system messages; only metadata (byte counts) appears
+    assert.doesNotMatch(firstTurnSystems, /bg-output-secret/);
+    assert.match(firstTurnSystems, /stdout \d+B, stderr \d+B/);
+
+    // Reading job_output marks it read, so the next turn no longer shows the unread notice
+    const readOut = await executeTool(
+      "job_output",
+      { job_id: started.id },
+      { workspace, config, signal, jobs: session.shellJobs },
+    );
+    assert.equal(readOut.isError, false);
+    assert.equal(session.shellJobs.get(started.id)?.unread, false);
+
+    await core.prompt(session, { text: "Next turn" }, host, signal);
+    const secondTurnSystems = receivedBodies[1].messages
+      .filter((m) => m.role === "system")
+      .map((m) => m.content)
+      .join("\n");
+    assert.doesNotMatch(secondTurnSystems, /Finished background shell jobs with unread output/);
+  } finally {
+    jobs.closeAll();
+    await new Promise((resolve) => server.close(resolve));
     removeDir(root);
     removeDir(dataDir);
   }

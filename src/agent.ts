@@ -1413,8 +1413,12 @@ export class HarnessCore {
               ? baseCallConfig
               : { ...baseCallConfig, sendPromptCacheKey: false };
           const compactionLiveState = formatPostCompactionLiveState(session.historySummary, summaryCtx);
+          const unreadNotices = [
+            this.formatUnreadSubagentNotice(session, summaryCtx.subagents),
+            this.formatUnreadJobNotice(summaryCtx.jobs),
+          ].filter((entry): entry is string => entry !== undefined);
           const baseLiveState =
-            compactionLiveState ?? this.formatUnreadSubagentNotice(session, summaryCtx.subagents);
+            compactionLiveState ?? (unreadNotices.length > 0 ? unreadNotices.join("\n\n") : undefined);
           const accessModeLiveState = this.formatAccessModeLiveState(session);
           const liveState =
             baseLiveState !== undefined && accessModeLiveState !== undefined
@@ -2118,10 +2122,18 @@ export class HarnessCore {
       }
     }
     const subagents = this.listSubagentSnapshots(session);
+    const jobs = session.shellJobs?.list().map((job) => ({
+      id: job.id,
+      command: job.command,
+      status: job.status,
+      exitCode: job.exitCode,
+      ...(job.finishedAt === undefined ? {} : { finishedAt: job.finishedAt }),
+      ...(job.unread ? { unread: true, stdoutBytes: job.stdoutBytes, stderrBytes: job.stderrBytes } : {}),
+    }));
     return {
       compaction: session.lastCompaction,
       todos: session.todos,
-      jobs: session.shellJobs?.list(),
+      jobs,
       ...(subagents.length === 0 ? {} : { subagents }),
       ...(skills === undefined ? {} : { skills }),
       ...(session.instructionPaths === undefined || session.instructionPaths.length === 0
@@ -4276,6 +4288,49 @@ export class HarnessCore {
       omitted > 0
         ? `Background subagent updates (showing ${selected.length} of ${allUnread.length} uncollected results, ${omitted} omitted — call subagent_list to view all or subagent_status to read full output):`
         : "Background subagent updates (uncollected results — call subagent_status to read full output):";
+    return `${header}\n${lines.join("\n")}`;
+  }
+
+  private formatUnreadJobNotice(
+    jobs?: readonly {
+      id: string;
+      command: string;
+      status: string;
+      exitCode: number | null;
+      finishedAt?: string;
+      unread?: boolean;
+      stdoutBytes?: number;
+      stderrBytes?: number;
+    }[],
+  ): string | undefined {
+    if (jobs === undefined || jobs.length === 0) return undefined;
+    const allUnread = jobs
+      .map((job, index) => ({ job, index }))
+      .filter(({ job }) => job.status !== "running" && job.unread === true)
+      .sort((left, right) => {
+        const leftTime = left.job.finishedAt ?? "";
+        const rightTime = right.job.finishedAt ?? "";
+        if (leftTime !== rightTime) return leftTime.localeCompare(rightTime);
+        return left.index - right.index;
+      })
+      .map(({ job }) => job);
+    if (allUnread.length === 0) return undefined;
+    const selected = allUnread.slice(-MAX_UNREAD_NOTICE_SUBAGENTS);
+    const omitted = allUnread.length - selected.length;
+    const lines = selected.map((job) => {
+      const statusLabel =
+        job.exitCode !== null ? `${job.status}, exit ${job.exitCode}` : job.status;
+      const command = truncateMiddle(job.command.replace(/\s+/gu, " ").trim(), 120);
+      const streamNote =
+        job.stdoutBytes !== undefined || job.stderrBytes !== undefined
+          ? ` (stdout ${job.stdoutBytes ?? 0}B, stderr ${job.stderrBytes ?? 0}B)`
+          : "";
+      return `- job_id: ${job.id} [${statusLabel}, unread]: ${command}${streamNote}`;
+    });
+    const header =
+      omitted > 0
+        ? `Finished background shell jobs with unread output (showing ${selected.length} of ${allUnread.length}; call job_list to view all and job_output to read full output):`
+        : "Finished background shell jobs with unread output (call job_output to read full output):";
     return `${header}\n${lines.join("\n")}`;
   }
 

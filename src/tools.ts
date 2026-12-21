@@ -51,6 +51,7 @@ const MAX_READ_SCAN_BYTES = 8 * 1024 * 1024;
 const MAX_DIFF_CHARS = 200_000;
 const MAX_EDIT_FILE_BYTES = 20_000_000;
 const MAX_SCRIPT_CONTENT_CHARS = 512_000;
+const MAX_FOREGROUND_TIMEOUT_MS = 1_800_000;
 
 function decodeChunk(decoder: StringDecoder, chunk: Buffer | string): string {
   return typeof chunk === "string" ? chunk : decoder.write(chunk);
@@ -376,7 +377,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
             minimum: 0,
             maximum: 86_400_000,
             description:
-              "Timeout in milliseconds. Foreground commands default to the harness shell timeout (min 1000, max 600000). Background jobs have no timeout by default (0 disables timeout; max 86400000).",
+              "Timeout in milliseconds. Foreground commands default to the harness shell timeout (min 1000, max 1800000). Background jobs have no timeout by default (0 disables timeout; max 86400000).",
           },
           background: {
             type: "boolean",
@@ -415,9 +416,9 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           timeout_ms: {
             type: "integer",
             minimum: 1000,
-            maximum: 600000,
+            maximum: MAX_FOREGROUND_TIMEOUT_MS,
             description:
-              "Timeout in milliseconds. Defaults to the harness shell timeout (min 1000, max 600000).",
+              "Timeout in milliseconds. Defaults to the harness shell timeout (min 1000, max 1800000).",
           },
         },
         required: ["language"],
@@ -454,8 +455,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           timeout_ms: {
             type: "integer",
             minimum: 1000,
-            maximum: 600000,
-            description: "Maximum wait in milliseconds. Defaults to the harness shell timeout.",
+            maximum: MAX_FOREGROUND_TIMEOUT_MS,
+            description: "Maximum wait in milliseconds. Defaults to the harness shell timeout (min 1000, max 1800000).",
           },
         },
         required: ["job_id"],
@@ -1052,7 +1053,7 @@ export function describeToolCall(
       const timeoutMs = integerArg(args, "timeout_ms", {
         optional: true,
         min: 1000,
-        max: 600_000,
+        max: MAX_FOREGROUND_TIMEOUT_MS,
       });
       if (inputPath !== undefined) {
         if (inputPath.trim().length === 0) {
@@ -1109,7 +1110,7 @@ export function describeToolCall(
     case "job_wait": {
       const jobId = requiredString(args, "job_id");
       if (jobId.trim().length === 0) throw new ToolInputError("Argument \"job_id\" cannot be empty.");
-      const timeoutMs = integerArg(args, "timeout_ms", { optional: true, min: 1000, max: 600_000 });
+      const timeoutMs = integerArg(args, "timeout_ms", { optional: true, min: 1000, max: MAX_FOREGROUND_TIMEOUT_MS });
       return {
         name,
         title: `Wait for job ${jobId}`,
@@ -1181,7 +1182,7 @@ export function describeToolCall(
     }
     case "subagent_wait": {
       const subagentId = requiredString(args, "subagent_id").trim();
-      if (subagentId.length === 0) throw new ToolInputError('Argument "subagent_id" cannot be empty.');
+      if (subagentId.trim().length === 0) throw new ToolInputError('Argument "subagent_id" cannot be empty.');
       const timeoutMs = integerArg(args, "timeout_ms", { optional: true, min: 1000, max: 600_000 });
       return {
         name,
@@ -3904,6 +3905,10 @@ async function toolApplyPatch(args: Record<string, unknown>, context: ToolContex
 // native exit codes fail accurately.
 function wrapPowerShellCommand(command: string): string {
   return [
+    "try {",
+    "  [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    "  $OutputEncoding = [Console]::OutputEncoding",
+    "} catch {}",
     "$ErrorActionPreference = 'Continue'",
     "$global:LASTEXITCODE = 0",
     "$script:__ph_ok = $true",
@@ -3919,7 +3924,7 @@ function wrapPowerShellCommand(command: string): string {
     "} else {",
     "$_",
     "}",
-    "}",
+    "} | Out-Default",
     "} catch {",
     "$script:__ph_ps_err = $true",
     "[Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
@@ -4053,8 +4058,11 @@ export interface ShellJobSnapshot {
   finishedAt?: string;
   stdout: string;
   stderr: string;
+  stdoutBytes: number;
+  stderrBytes: number;
   stdoutTruncated: boolean;
   stderrTruncated: boolean;
+  unread: boolean;
 }
 
 interface ManagedShellJob {
@@ -4068,8 +4076,11 @@ interface ManagedShellJob {
   finishedAt?: string;
   stdout: string;
   stderr: string;
+  stdoutBytes: number;
+  stderrBytes: number;
   stdoutTruncated: boolean;
   stderrTruncated: boolean;
+  unread: boolean;
   timedOut: boolean;
   killRequested: boolean;
   timer: NodeJS.Timeout | undefined;
@@ -4112,8 +4123,11 @@ export class ShellJobManager {
       startedAt: new Date().toISOString(),
       stdout: "",
       stderr: "",
+      stdoutBytes: 0,
+      stderrBytes: 0,
       stdoutTruncated: false,
       stderrTruncated: false,
+      unread: false,
       timedOut: false,
       killRequested: false,
       timer:
@@ -4125,6 +4139,7 @@ export class ShellJobManager {
               if (job.status === "running") {
                 job.status = "timed_out";
                 job.finishedAt = new Date().toISOString();
+                job.unread = true;
                 this.resolveWaiters(job);
               }
             }, timeoutMs)
@@ -4151,6 +4166,12 @@ export class ShellJobManager {
       }
     };
     const append = (stream: "stdout" | "stderr", chunk: Buffer | string): void => {
+      const byteLen = typeof chunk === "string" ? Buffer.byteLength(chunk, "utf8") : chunk.byteLength;
+      if (stream === "stdout") job.stdoutBytes += byteLen;
+      else job.stderrBytes += byteLen;
+      if (byteLen > 0 && job.status !== "running") {
+        job.unread = true;
+      }
       const decoder = stream === "stdout" ? stdoutDecoder : stderrDecoder;
       appendText(stream, decodeChunk(decoder, chunk));
     };
@@ -4162,15 +4183,28 @@ export class ShellJobManager {
     });
     child.on("close", (code, signal) => {
       const stdoutTail = stdoutDecoder.end();
-      if (stdoutTail.length > 0) appendText("stdout", stdoutTail);
+      if (stdoutTail.length > 0) {
+        appendText("stdout", stdoutTail);
+        if (job.status !== "running") job.unread = true;
+      }
       const stderrTail = stderrDecoder.end();
-      if (stderrTail.length > 0) appendText("stderr", stderrTail);
+      if (stderrTail.length > 0) {
+        appendText("stderr", stderrTail);
+        if (job.status !== "running") job.unread = true;
+      }
       if (job.timer !== undefined) clearTimeout(job.timer);
       job.exitCode = code ?? (signal ? 128 : null);
       if (job.status === "running") {
-        if (job.killRequested) job.status = "killed";
-        else if (job.timedOut) job.status = "timed_out";
-        else job.status = code === 0 ? "completed" : "failed";
+        if (job.killRequested) {
+          job.status = "killed";
+          if (job.stdoutBytes > 0 || job.stderrBytes > 0) job.unread = true;
+        } else if (job.timedOut) {
+          job.status = "timed_out";
+          job.unread = true;
+        } else {
+          job.status = code === 0 ? "completed" : "failed";
+          job.unread = true;
+        }
         job.finishedAt = new Date().toISOString();
       }
       this.resolveWaiters(job);
@@ -4190,14 +4224,24 @@ export class ShellJobManager {
       ...(job.finishedAt === undefined ? {} : { finishedAt: job.finishedAt }),
       stdout: job.stdout,
       stderr: job.stderr,
+      stdoutBytes: job.stdoutBytes,
+      stderrBytes: job.stderrBytes,
       stdoutTruncated: job.stdoutTruncated,
       stderrTruncated: job.stderrTruncated,
+      unread: job.unread,
     };
   }
 
   get(id: string): ShellJobSnapshot | undefined {
     const job = this.jobs.get(id);
     return job === undefined ? undefined : this.snapshot(job);
+  }
+
+  markRead(id: string): void {
+    const job = this.jobs.get(id);
+    if (job !== undefined && job.status !== "running") {
+      job.unread = false;
+    }
   }
 
   list(): ShellJobSnapshot[] {
@@ -4254,6 +4298,7 @@ export class ShellJobManager {
     const fallback = setTimeout(() => {
       if (job.status !== "running") return;
       job.status = "killed";
+      if (job.stdoutBytes > 0 || job.stderrBytes > 0) job.unread = true;
       job.finishedAt = new Date().toISOString();
       this.resolveWaiters(job);
     }, 1_500);
@@ -4283,6 +4328,13 @@ function formatJobResult(job: ShellJobSnapshot): ToolResult {
   ];
   if (job.exitCode !== null) lines.push(`exit code: ${job.exitCode}`);
   if (job.status === "running") lines.push("(job is still running)");
+  const stdoutDisplayTruncated = job.stdoutTruncated || job.stdout.length > 20_000;
+  const stderrDisplayTruncated = job.stderrTruncated || job.stderr.length > 20_000;
+  const stdoutRawTruncated = job.stdoutTruncated || job.stdout.length > 10_000;
+  const stderrRawTruncated = job.stderrTruncated || job.stderr.length > 10_000;
+  lines.push(
+    `streams: stdout ${job.stdoutBytes} bytes${stdoutDisplayTruncated ? " (truncated)" : ""}, stderr ${job.stderrBytes} bytes${stderrDisplayTruncated ? " (truncated)" : ""}`,
+  );
   const stdoutBody = job.stdoutTruncated
     ? job.stdout.slice(-20_000)
     : truncateMiddle(job.stdout, 20_000);
@@ -4305,8 +4357,11 @@ function formatJobResult(job: ShellJobSnapshot): ToolResult {
       exitCode: job.exitCode,
       stdout: job.stdoutTruncated ? job.stdout.slice(-10_000) : truncateMiddle(job.stdout, 10_000),
       stderr: job.stderrTruncated ? job.stderr.slice(-10_000) : truncateMiddle(job.stderr, 10_000),
-      ...(job.stdoutTruncated ? { stdoutTruncated: true } : {}),
-      ...(job.stderrTruncated ? { stderrTruncated: true } : {}),
+      stdoutBytes: job.stdoutBytes,
+      stderrBytes: job.stderrBytes,
+      stderrNonEmpty: job.stderrBytes > 0,
+      ...(stdoutRawTruncated ? { stdoutTruncated: true } : {}),
+      ...(stderrRawTruncated ? { stderrTruncated: true } : {}),
     },
   };
 }
@@ -4337,6 +4392,8 @@ async function runChildProcess(
     let aborted = false;
     let stdout = "";
     let stderr = "";
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let stdoutTruncated = false;
     let stderrTruncated = false;
     let spawnError: Error | undefined;
@@ -4373,7 +4430,14 @@ async function runChildProcess(
       } else if (spawnError !== undefined) {
         lines.push(`Error: Could not start ${processLabel}: ${spawnError.message}`);
       }
+      const stdoutDisplayTruncated = stdoutTruncated || stdout.length > 20_000;
+      const stderrDisplayTruncated = stderrTruncated || stderr.length > 20_000;
+      const stdoutRawTruncated = stdoutTruncated || stdout.length > 10_000;
+      const stderrRawTruncated = stderrTruncated || stderr.length > 10_000;
       lines.push(`exit code: ${exitCode === null ? "unknown" : exitCode}`);
+      lines.push(
+        `streams: stdout ${stdoutBytes} bytes${stdoutDisplayTruncated ? " (truncated)" : ""}, stderr ${stderrBytes} bytes${stderrDisplayTruncated ? " (truncated)" : ""}`,
+      );
       lines.push(`stdout:\n${stdoutText || "(empty)"}${stdoutTruncated ? "\n(earlier stdout truncated)" : ""}`);
       lines.push(`stderr:\n${stderrText || "(empty)"}${stderrTruncated ? "\n(earlier stderr truncated)" : ""}`);
       const output = truncateMiddle(lines.join("\n"), MAX_MODEL_OUTPUT_CHARS);
@@ -4387,6 +4451,11 @@ async function runChildProcess(
           ...(terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
           stdout: stdoutTruncated ? stdout.slice(-10_000) : truncateMiddle(stdout, 10_000),
           stderr: stderrTruncated ? stderr.slice(-10_000) : truncateMiddle(stderr, 10_000),
+          stdoutBytes,
+          stderrBytes,
+          stderrNonEmpty: stderrBytes > 0,
+          ...(stdoutRawTruncated ? { stdoutTruncated: true } : {}),
+          ...(stderrRawTruncated ? { stderrTruncated: true } : {}),
           ...(spawnError === undefined ? {} : { error: spawnError.message }),
         },
       };
@@ -4453,9 +4522,11 @@ async function runChildProcess(
       }
     };
     child.stdout?.on("data", (chunk: Buffer | string) => {
+      stdoutBytes += typeof chunk === "string" ? Buffer.byteLength(chunk, "utf8") : chunk.byteLength;
       appendOutput("stdout", decodeChunk(stdoutDecoder, chunk));
     });
     child.stderr?.on("data", (chunk: Buffer | string) => {
+      stderrBytes += typeof chunk === "string" ? Buffer.byteLength(chunk, "utf8") : chunk.byteLength;
       appendOutput("stderr", decodeChunk(stderrDecoder, chunk));
     });
     child.on("error", (error) => {
@@ -4643,7 +4714,7 @@ async function toolRunScript(args: Record<string, unknown>, context: ToolContext
     integerArg(args, "timeout_ms", {
       optional: true,
       min: 1000,
-      max: 600_000,
+      max: MAX_FOREGROUND_TIMEOUT_MS,
     }) ?? context.config.shellTimeoutMs;
   throwIfAborted(context.signal);
 
@@ -4777,7 +4848,7 @@ async function toolShell(args: Record<string, unknown>, context: ToolContext): P
     : integerArg(args, "timeout_ms", {
         optional: true,
         min: 1000,
-        max: 600_000,
+        max: MAX_FOREGROUND_TIMEOUT_MS,
       }) ?? context.config.shellTimeoutMs;
   throwIfAborted(context.signal);
   if (background) {
@@ -4809,8 +4880,10 @@ function requireJobs(context: ToolContext): ShellJobManager {
 
 function toolJobOutput(args: Record<string, unknown>, context: ToolContext): ToolResult {
   const jobId = requiredString(args, "job_id");
-  const snapshot = requireJobs(context).get(jobId);
+  const jobs = requireJobs(context);
+  const snapshot = jobs.get(jobId);
   if (snapshot === undefined) throw new Error(`Unknown background job: ${jobId}.`);
+  if (snapshot.status !== "running") jobs.markRead(jobId);
   return formatJobResult(snapshot);
 }
 
@@ -4819,10 +4892,12 @@ async function toolJobWait(args: Record<string, unknown>, context: ToolContext):
   const timeoutMs = integerArg(args, "timeout_ms", {
     optional: true,
     min: 1000,
-    max: 600_000,
+    max: MAX_FOREGROUND_TIMEOUT_MS,
   }) ?? context.config.shellTimeoutMs;
-  const snapshot = await requireJobs(context).wait(jobId, timeoutMs, context.signal);
+  const jobs = requireJobs(context);
+  const snapshot = await jobs.wait(jobId, timeoutMs, context.signal);
   throwIfAborted(context.signal);
+  if (snapshot.status !== "running") jobs.markRead(jobId);
   return formatJobResult(snapshot);
 }
 
@@ -4849,12 +4924,18 @@ function toolJobList(context: ToolContext): ToolResult {
   }
   const lines = jobs.map(
     (job) =>
-      `${job.id}\t${job.status}\t${job.exitCode === null ? "-" : String(job.exitCode)}\t${job.command}`,
+      `${job.id}\t${job.status}${job.unread ? " (unread)" : ""}\t${job.exitCode === null ? "-" : String(job.exitCode)}\t${job.command}`,
   );
   return {
     output: lines.join("\n"),
     isError: false,
-    rawOutput: { jobs: jobs.map((job) => ({ job_id: job.id, status: job.status })) },
+    rawOutput: {
+      jobs: jobs.map((job) => ({
+        job_id: job.id,
+        status: job.status,
+        ...(job.unread ? { unread: true } : {}),
+      })),
+    },
   };
 }
 

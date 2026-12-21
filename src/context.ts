@@ -84,6 +84,9 @@ export interface CompactionJobSummary {
   status: string;
   exitCode: number | null;
   finishedAt?: string;
+  unread?: boolean;
+  stdoutBytes?: number;
+  stderrBytes?: number;
 }
 
 export interface CompactionSubagentSummary {
@@ -291,39 +294,51 @@ function formatSummaryJobs(jobs: readonly CompactionJobSummary[] | undefined): s
   if (jobs === undefined) return undefined;
   if (jobs.length === 0) return "Background shell jobs (authoritative session state):\n(none)";
   const running = jobs.filter((job) => job.status === "running");
-  const finished = jobs
-    .map((job, index) => ({ job, index }))
-    .filter(({ job }) => job.status !== "running")
-    .sort((left, right) => {
-      const leftTime = left.job.finishedAt ?? "";
-      const rightTime = right.job.finishedAt ?? "";
-      if (leftTime !== rightTime) return leftTime.localeCompare(rightTime);
-      return left.index - right.index;
-    })
-    .map(({ job }) => job);
-  const selectedRunning = running.slice(-MAX_SUMMARY_JOBS);
-  const remainingSlots = Math.max(0, MAX_SUMMARY_JOBS - selectedRunning.length);
-  const selectedFinished = remainingSlots > 0 ? finished.slice(-remainingSlots) : [];
-  const selected = [...selectedRunning, ...selectedFinished];
+  const sortFinished = (items: readonly CompactionJobSummary[]) =>
+    items
+      .map((job, index) => ({ job, index }))
+      .sort((left, right) => {
+        const leftTime = left.job.finishedAt ?? "";
+        const rightTime = right.job.finishedAt ?? "";
+        if (leftTime !== rightTime) return leftTime.localeCompare(rightTime);
+        return left.index - right.index;
+      })
+      .map(({ job }) => job);
+  const unreadFinished = sortFinished(jobs.filter((job) => job.status !== "running" && job.unread === true));
+  const readFinished = sortFinished(jobs.filter((job) => job.status !== "running" && job.unread !== true));
+  const selectedUnread = unreadFinished.slice(-MAX_SUMMARY_JOBS);
+  const remainingAfterUnread = Math.max(0, MAX_SUMMARY_JOBS - selectedUnread.length);
+  const selectedRunning = remainingAfterUnread > 0 ? running.slice(-remainingAfterUnread) : [];
+  const remainingAfterRunning = Math.max(0, remainingAfterUnread - selectedRunning.length);
+  const selectedRead = remainingAfterRunning > 0 ? readFinished.slice(-remainingAfterRunning) : [];
+  const selected = [...selectedRunning, ...selectedUnread, ...selectedRead];
   const omittedRunning = running.length - selectedRunning.length;
-  const omittedFinished = finished.length - selectedFinished.length;
+  const omittedUnread = unreadFinished.length - selectedUnread.length;
+  const omittedRead = readFinished.length - selectedRead.length;
   const lines = selected.map((job) => {
     const statusLabel =
       job.status !== "running" && job.exitCode !== null
         ? `${job.status}, exit ${job.exitCode}`
         : job.status;
+    const unreadTag = job.unread === true ? ", unread" : "";
     const command = truncateMiddle(
       job.command.replace(/\s+/gu, " ").trim(),
       MAX_SUMMARY_JOB_COMMAND_CHARS,
     );
-    return `- ${job.id} [${statusLabel}]: ${command}`;
+    const streamNote =
+      job.unread === true && (job.stdoutBytes !== undefined || job.stderrBytes !== undefined)
+        ? ` (stdout ${job.stdoutBytes ?? 0}B, stderr ${job.stderrBytes ?? 0}B)`
+        : "";
+    return `- ${job.id} [${statusLabel}${unreadTag}]: ${command}${streamNote}`;
   });
   let header = "Background shell jobs (authoritative session state):";
-  if (omittedRunning > 0 || omittedFinished > 0) {
+  if (omittedRunning > 0 || omittedUnread > 0 || omittedRead > 0) {
     const omittedParts: string[] = [];
     if (omittedRunning > 0) omittedParts.push(`${omittedRunning} running`);
-    if (omittedFinished > 0) omittedParts.push(`${omittedFinished} older finished`);
-    header = `Background shell jobs (authoritative session state; showing ${selected.length} of ${jobs.length}, ${omittedParts.join(" and ")} omitted):`;
+    if (omittedUnread > 0) omittedParts.push(`${omittedUnread} unread`);
+    if (omittedRead > 0) omittedParts.push(`${omittedRead} older finished`);
+    const suffix = omittedUnread > 0 ? "; call job_list to view all" : "";
+    header = `Background shell jobs (authoritative session state; showing ${selected.length} of ${jobs.length}, ${omittedParts.join(" and ")} omitted${suffix}):`;
   }
   return `${header}\n${lines.join("\n")}`;
 }
