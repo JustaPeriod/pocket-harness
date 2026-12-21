@@ -336,6 +336,7 @@ interface SessionCacheEntry {
   meta: Record<string, unknown>;
   fingerprints: ArrayFingerprints;
   signature: string;
+  summarySignature?: string;
   journalRecords: number;
   generation: number;
 }
@@ -1163,10 +1164,12 @@ function writeSnapshotAtomic(
   session: StoredSession,
   fsync: boolean,
   generation: number,
+  ensureDir = true,
 ): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  if (ensureDir) fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tempPath = `${filePath}.${process.pid}.${Date.now().toString(36)}.tmp`;
   const text = JSON.stringify({ ...session, [SNAPSHOT_GENERATION_KEY]: generation }, null, 2);
+  let renamed = false;
   try {
     if (fsync) {
       const fd = fs.openSync(tempPath, "w");
@@ -1180,23 +1183,30 @@ function writeSnapshotAtomic(
       fs.writeFileSync(tempPath, text, "utf8");
     }
     fs.renameSync(tempPath, filePath);
+    renamed = true;
   } finally {
-    try {
-      fs.unlinkSync(tempPath);
-    } catch {
-      // The temp file may already have been renamed or never created.
+    if (!renamed) {
+      try {
+        fs.unlinkSync(tempPath);
+      } catch {
+        // The temp file may already have been renamed or never created.
+      }
     }
   }
 }
 
 function rewriteJournalAtomic(journalPath: string, text: string): void {
   const tempPath = `${journalPath}.${NodeCrypto.randomUUID()}.tmp`;
+  let renamed = false;
   try {
     fs.writeFileSync(tempPath, text, "utf8");
     fs.renameSync(tempPath, journalPath);
+    renamed = true;
   } finally {
-    try { fs.unlinkSync(tempPath); }
-    catch { /* The temp file may already have been renamed or never created. */ }
+    if (!renamed) {
+      try { fs.unlinkSync(tempPath); }
+      catch { /* The temp file may already have been renamed or never created. */ }
+    }
   }
 }
 
@@ -1274,6 +1284,7 @@ export class SessionStore {
   private readonly cache = new Map<string, SessionCacheEntry>();
   private readonly largeStrings = new LargeStringFingerprintCache();
   private readonly cursorReferences = new Map<string, { signature: string; references: string[]; chunks: string[] }>();
+  private sessionsDirReady = false;
 
   constructor(dataDir: string, options: SessionStoreOptions = {}) {
     this.sessionsDir = path.join(dataDir, "sessions");
@@ -1281,9 +1292,15 @@ export class SessionStore {
     this.lockStaleMs = options.lockStaleMs ?? DEFAULT_LOCK_STALE_MS;
     this.journalMaxBytes = options.journalMaxBytes ?? DEFAULT_JOURNAL_MAX_BYTES;
     this.journalMaxRecords = options.journalMaxRecords ?? DEFAULT_JOURNAL_MAX_RECORDS;
-    this.snapshotFsync = options.snapshotFsync ?? true;
+    this.snapshotFsync = options.snapshotFsync ?? false;
     this.maxAttachmentBytes = options.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
     this.maxSessionAttachmentBytes = options.maxSessionAttachmentBytes ?? DEFAULT_MAX_SESSION_ATTACHMENT_BYTES;
+  }
+
+  private ensureSessionsDir(): void {
+    if (this.sessionsDirReady) return;
+    fs.mkdirSync(this.sessionsDir, { recursive: true });
+    this.sessionsDirReady = true;
   }
 
   private snapshotPath(id: string): string {
@@ -1379,6 +1396,7 @@ export class SessionStore {
     for (const [hash, bytes] of pending) {
       const target = path.join(dir, hash);
       const temp = path.join(dir, `.${hash}.${NodeCrypto.randomUUID()}.tmp`);
+      let renamed = false;
       try {
         const fd = fs.openSync(temp, "wx", 0o600);
         try {
@@ -1386,8 +1404,11 @@ export class SessionStore {
           if (this.snapshotFsync) fs.fsyncSync(fd);
         } finally { fs.closeSync(fd); }
         fs.renameSync(temp, target);
+        renamed = true;
       } finally {
-        try { fs.unlinkSync(temp); } catch { /* Renamed or never created. */ }
+        if (!renamed) {
+          try { fs.unlinkSync(temp); } catch { /* Renamed or never created. */ }
+        }
       }
     }
     return mapped;
@@ -1600,11 +1621,15 @@ export class SessionStore {
             if (!fs.existsSync(chunk)) {
               fs.mkdirSync(path.dirname(chunk), { recursive: true });
               const chunkTemp = `${chunk}.${NodeCrypto.randomUUID()}.tmp`;
+              let chunkRenamed = false;
               try {
                 fs.writeFileSync(chunkTemp, text, { encoding: "utf8", mode: 0o600 });
                 fs.renameSync(chunkTemp, chunk);
+                chunkRenamed = true;
               } finally {
-                try { fs.unlinkSync(chunkTemp); } catch { /* Renamed or never created. */ }
+                if (!chunkRenamed) {
+                  try { fs.unlinkSync(chunkTemp); } catch { /* Renamed or never created. */ }
+                }
               }
             }
             hashes.push(hash);
@@ -1617,7 +1642,9 @@ export class SessionStore {
         fs.renameSync(temp, target);
         committed = true;
       } finally {
-        try { fs.unlinkSync(temp); } catch { /* Renamed or never created. */ }
+        if (!committed) {
+          try { fs.unlinkSync(temp); } catch { /* Renamed or never created. */ }
+        }
         if (!committed || replacing) {
           try { this.pruneAttachments(id); } catch { /* Keep data if cleanup cannot safely complete. */ }
         }
@@ -1649,16 +1676,12 @@ export class SessionStore {
     });
   }
 
-  private writeSummary(id: string, session: StoredSession, sourceSignature: string): void {
+  private writeSummary(id: string, session: StoredSession, sourceSignature: string): boolean {
     try {
       const target = this.summaryPath(id);
       const tempPath = `${target}.${process.pid}.${NodeCrypto.randomUUID()}.tmp`;
-      const text = JSON.stringify(
-        { ...summaryFromSession(session), sourceSignature },
-        null,
-        2,
-      );
-      fs.mkdirSync(path.dirname(target), { recursive: true });
+      const text = JSON.stringify({ ...summaryFromSession(session), sourceSignature });
+      this.ensureSessionsDir();
       fs.writeFileSync(tempPath, text, "utf8");
       try {
         fs.renameSync(tempPath, target);
@@ -1670,8 +1693,19 @@ export class SessionStore {
           // The temp file may already be gone.
         }
       }
+      return true;
     } catch {
       // The summary is an index; listing falls back to the session snapshot if it cannot be written.
+      return false;
+    }
+  }
+
+  private hasFreshSummary(id: string, signature: string): boolean {
+    try {
+      const raw: unknown = JSON.parse(fs.readFileSync(this.summaryPath(id), "utf8"));
+      return parseSummaryFile(raw, id).sourceSignature === signature;
+    } catch {
+      return false;
     }
   }
 
@@ -1707,7 +1741,7 @@ export class SessionStore {
   }
 
   private withLock<T>(id: string, fn: () => T): T {
-    fs.mkdirSync(this.sessionsDir, { recursive: true });
+    this.ensureSessionsDir();
     const release = acquireLockSync(this.lockPath(id), {
       lockTimeoutMs: this.lockTimeoutMs,
       lockStaleMs: this.lockStaleMs,
@@ -1719,16 +1753,22 @@ export class SessionStore {
     }
   }
 
-  private fileSignature(id: string): string {
+  private fileSignature(id: string, knownJournalStat?: fs.Stats | null): string {
     const snapshotPath = this.snapshotPath(id);
-    const journalPath = this.journalPath(id);
     const snapshotStat = fs.statSync(snapshotPath);
     let journalPart = "missing";
-    try {
-      const journalStat = fs.statSync(journalPath);
-      journalPart = `${journalStat.size}:${journalStat.mtimeMs}`;
-    } catch {
-      // No journal yet.
+    if (knownJournalStat !== undefined) {
+      if (knownJournalStat !== null) {
+        journalPart = `${knownJournalStat.size}:${knownJournalStat.mtimeMs}`;
+      }
+    } else {
+      const journalPath = this.journalPath(id);
+      try {
+        const journalStat = fs.statSync(journalPath);
+        journalPart = `${journalStat.size}:${journalStat.mtimeMs}`;
+      } catch {
+        // No journal yet.
+      }
     }
     return `${snapshotStat.size}:${snapshotStat.mtimeMs}|${journalPart}`;
   }
@@ -1740,12 +1780,14 @@ export class SessionStore {
     fingerprints: ArrayFingerprints,
     journalRecords: number,
     generation: number,
+    summarySignature?: string,
   ): void {
     this.cache.delete(id);
     this.cache.set(id, {
       meta: structuredClone(metaFromSession(state)),
       fingerprints,
       signature,
+      ...(summarySignature === undefined ? {} : { summarySignature }),
       journalRecords,
       generation,
     });
@@ -1777,12 +1819,21 @@ export class SessionStore {
     fingerprints: ArrayFingerprints,
     journalRecords: number,
     generation: number,
+    knownJournalStat?: fs.Stats | null,
   ): void {
     markLastTranscriptEntryPersisted(session.transcript);
     try {
-      const signature = this.fileSignature(id);
-      this.writeSummary(id, session, signature);
-      this.remember(id, session, signature, fingerprints, journalRecords, generation);
+      const signature = this.fileSignature(id, knownJournalStat);
+      const summaryWritten = this.writeSummary(id, session, signature);
+      this.remember(
+        id,
+        session,
+        signature,
+        fingerprints,
+        journalRecords,
+        generation,
+        summaryWritten ? signature : undefined,
+      );
     } catch {
       // The save has already committed. If its signature cannot be read,
       // require a reload before another write instead of masking a conflict.
@@ -1898,7 +1949,9 @@ export class SessionStore {
     return this.withLock(id, () => {
       const result = this.readCompositeLocked(id);
       markLastTranscriptEntryPersisted(result.state.transcript);
-      this.writeSummary(id, result.state, result.signature);
+      const summaryFresh =
+        this.hasFreshSummary(id, result.signature) ||
+        this.writeSummary(id, result.state, result.signature);
       this.remember(
         id,
         result.state,
@@ -1906,6 +1959,7 @@ export class SessionStore {
         result.fingerprints,
         result.journalRecords,
         result.generation,
+        summaryFresh ? result.signature : undefined,
       );
       return result.state;
     });
@@ -2009,8 +2063,8 @@ export class SessionStore {
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
           }
-          writeSnapshotAtomic(snapshotPath, stored, this.snapshotFsync, generation);
-          this.rememberCommittedSave(id, session, fingerprints, 0, generation);
+          writeSnapshotAtomic(snapshotPath, stored, this.snapshotFsync, generation, false);
+          this.rememberCommittedSave(id, session, fingerprints, 0, generation, null);
           return;
         }
         let entry = this.cache.get(id);
@@ -2045,7 +2099,11 @@ export class SessionStore {
         );
         if (diff === undefined) {
           markLastTranscriptEntryPersisted(session.transcript);
-          this.writeSummary(id, session, currentSignature);
+          if (entry.summarySignature !== currentSignature) {
+            if (this.writeSummary(id, session, currentSignature)) {
+              entry.summarySignature = currentSignature;
+            }
+          }
           return;
         }
         const arraysChanged = diff.arrays !== undefined && Object.keys(diff.arrays).length > 0;
@@ -2089,6 +2147,7 @@ export class SessionStore {
           compactForAttachments;
         let generation = entry.generation;
         let committedRecords = records;
+        let finalJournalStat: fs.Stats | null | undefined = journalStat;
         if (shouldCompact) {
           const nextGeneration = entry.generation + 1;
           try {
@@ -2101,17 +2160,22 @@ export class SessionStore {
                 stored = session;
               }
             }
-            writeSnapshotAtomic(snapshotPath, stored, this.snapshotFsync, nextGeneration);
+            writeSnapshotAtomic(snapshotPath, stored, this.snapshotFsync, nextGeneration, false);
             generation = nextGeneration;
             committedRecords = 0;
-            try { fs.unlinkSync(journalPath); }
-            catch { /* Old records are ignored under the new generation. */ }
+            try {
+              fs.unlinkSync(journalPath);
+              finalJournalStat = null;
+            } catch {
+              /* Old records are ignored under the new generation. */
+              finalJournalStat = undefined;
+            }
           } catch {
             // The journal append already committed this save. A failed atomic
             // snapshot replacement leaves that journal available for recovery.
           }
         }
-        this.rememberCommittedSave(id, session, nextFingerprints, committedRecords, generation);
+        this.rememberCommittedSave(id, session, nextFingerprints, committedRecords, generation, finalJournalStat);
       } finally {
         // A failed save may have staged blobs that were never referenced.
         if (attachmentsStaged) {

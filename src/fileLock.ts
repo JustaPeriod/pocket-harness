@@ -32,9 +32,13 @@ const TICKET_PATTERN = /^ticket-(\d+)-([0-9a-f-]+)$/iu;
 const CHOOSING_PREFIX = "choosing-";
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 let cachedCurrentProcessIdentity: string | null = null;
+let warmCurrentProcessIdentityPromise: Promise<string | undefined> | undefined;
 
 function readProcessIdentity(pid: number): string | undefined {
   if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  if (pid === process.pid && cachedCurrentProcessIdentity !== null) {
+    return cachedCurrentProcessIdentity;
+  }
   try {
     if (process.platform === "win32") {
       const out = NodeChildProcess.execFileSync(
@@ -64,14 +68,98 @@ function readProcessIdentity(pid: number): string | undefined {
   return undefined;
 }
 
-function currentProcessIdentity(): string | undefined {
-  if (process.platform !== "win32" && process.platform !== "linux") return undefined;
-  if (cachedCurrentProcessIdentity === null) {
+/**
+ * Resolve the current process's OS-native start identity without blocking the
+ * event loop on Windows. Subsequent locks in this process automatically include
+ * the cached identity once available.
+ */
+export function warmCurrentProcessIdentity(): Promise<string | undefined> {
+  if (process.platform !== "win32" && process.platform !== "linux") {
+    return Promise.resolve(undefined);
+  }
+  if (cachedCurrentProcessIdentity !== null) {
+    return Promise.resolve(cachedCurrentProcessIdentity);
+  }
+  if (process.platform === "linux") {
     const resolved = readProcessIdentity(process.pid);
     if (resolved !== undefined) cachedCurrentProcessIdentity = resolved;
-    return resolved;
+    return Promise.resolve(resolved);
   }
-  return cachedCurrentProcessIdentity;
+  if (warmCurrentProcessIdentityPromise !== undefined) {
+    return warmCurrentProcessIdentityPromise;
+  }
+  warmCurrentProcessIdentityPromise = new Promise<string | undefined>((resolve) => {
+    let settled = false;
+    const finish = (value: string | undefined): void => {
+      if (settled) return;
+      settled = true;
+      process.removeListener("exit", onExit);
+      if (value !== undefined) {
+        cachedCurrentProcessIdentity = value;
+      } else {
+        warmCurrentProcessIdentityPromise = undefined;
+      }
+      resolve(value);
+    };
+    let child: NodeChildProcess.ChildProcess | undefined;
+    const onExit = (): void => {
+      try {
+        child?.kill();
+      } catch {
+        // Already exited.
+      }
+    };
+    try {
+      child = NodeChildProcess.execFile(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `$p = Get-Process -Id ${process.pid} -ErrorAction Stop; $p.StartTime.ToUniversalTime().Ticks`,
+        ],
+        {
+          encoding: "utf8",
+          timeout: 2_000,
+          windowsHide: true,
+          env: buildChildEnv(process.env),
+        },
+        (error, stdout) => {
+          if (error !== null) {
+            finish(undefined);
+            return;
+          }
+          const trimmed = String(stdout ?? "").trim();
+          finish(/^\d+$/u.test(trimmed) ? `win32:${trimmed}` : undefined);
+        },
+      );
+      child.unref();
+      (child.stdout as (NodeJS.ReadableStream & { unref?: () => void }) | null)?.unref?.();
+      (child.stderr as (NodeJS.ReadableStream & { unref?: () => void }) | null)?.unref?.();
+      (child.stdin as (NodeJS.WritableStream & { unref?: () => void }) | null)?.unref?.();
+      process.once("exit", onExit);
+    } catch {
+      finish(undefined);
+    }
+  });
+  return warmCurrentProcessIdentityPromise;
+}
+
+function currentProcessIdentity(): string | undefined {
+  if (process.platform === "linux") {
+    if (cachedCurrentProcessIdentity === null) {
+      const resolved = readProcessIdentity(process.pid);
+      if (resolved !== undefined) cachedCurrentProcessIdentity = resolved;
+      return resolved;
+    }
+    return cachedCurrentProcessIdentity;
+  }
+  if (process.platform === "win32") {
+    if (cachedCurrentProcessIdentity !== null) return cachedCurrentProcessIdentity;
+    void warmCurrentProcessIdentity();
+    return undefined;
+  }
+  return undefined;
 }
 
 function sleepSync(ms: number): void {
@@ -266,7 +354,7 @@ function checkWaitStatus(
 function registerTicketSync(
   lockDir: string,
   token: string,
-): { choosingPath: string; ticketPath: string; ticket: number } {
+): { choosingPath: string; choosingRemoved: boolean; ticketPath: string; ticket: number } {
   fs.mkdirSync(lockDir, { recursive: true });
   const choosingPath = path.join(lockDir, `${CHOOSING_PREFIX}${token}`);
   const pidIdentity = currentProcessIdentity();
@@ -303,8 +391,8 @@ function registerTicketSync(
     safeUnlink(choosingPath);
     throw error;
   }
-  safeUnlink(choosingPath);
-  return { choosingPath, ticketPath, ticket };
+  const choosingRemoved = safeUnlink(choosingPath);
+  return { choosingPath, choosingRemoved, ticketPath, ticket };
 }
 
 export function acquireBakeryLockSync(
@@ -318,7 +406,7 @@ export function acquireBakeryLockSync(
   const timeoutMessage =
     options.timeoutMessage ?? `Timed out waiting for lock ${lockPath}.`;
 
-  let ticketInfo: { choosingPath: string; ticketPath: string; ticket: number } | undefined;
+  let ticketInfo: { choosingPath: string; choosingRemoved: boolean; ticketPath: string; ticket: number } | undefined;
   try {
     while (ticketInfo === undefined) {
       try {
@@ -353,7 +441,7 @@ export function acquireBakeryLockSync(
     );
     return () => {
       stopHeartbeat();
-      safeUnlink(ticketInfo!.choosingPath);
+      if (!ticketInfo!.choosingRemoved) safeUnlink(ticketInfo!.choosingPath);
       safeUnlink(ticketInfo!.ticketPath);
       cleanupEmptyDir(lockDir);
     };
@@ -378,7 +466,7 @@ export async function acquireBakeryLock(
   const timeoutMessage =
     options.timeoutMessage ?? `Timed out waiting for lock ${lockPath}.`;
 
-  let ticketInfo: { choosingPath: string; ticketPath: string; ticket: number } | undefined;
+  let ticketInfo: { choosingPath: string; choosingRemoved: boolean; ticketPath: string; ticket: number } | undefined;
   try {
     while (ticketInfo === undefined) {
       try {
@@ -413,7 +501,7 @@ export async function acquireBakeryLock(
     );
     return () => {
       stopHeartbeat();
-      safeUnlink(ticketInfo!.choosingPath);
+      if (!ticketInfo!.choosingRemoved) safeUnlink(ticketInfo!.choosingPath);
       safeUnlink(ticketInfo!.ticketPath);
       cleanupEmptyDir(lockDir);
     };

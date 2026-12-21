@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { makeAcpHost } from "../dist/acp.js";
-import { acquireBakeryLockSync } from "../dist/fileLock.js";
+import { acquireBakeryLockSync, warmCurrentProcessIdentity } from "../dist/fileLock.js";
 import { isValidAttachmentData, SessionAttachmentLimitError, SessionConflictError, SessionNotFoundError, SessionStore } from "../dist/sessionStore.js";
 import { HarnessCore } from "../dist/agent.js";
 
@@ -464,7 +464,7 @@ test("session journals compact into the snapshot once they reach the record limi
   }
 });
 
-test("session store uses write locks, clears stale locks, and detects conflicting writers", () => {
+test("session store uses write locks, clears stale locks, and detects conflicting writers", async () => {
   const dataDir = tempDir("store-lock");
   try {
     const sessionsDir = path.join(dataDir, "sessions");
@@ -530,6 +530,7 @@ test("session store uses write locks, clears stale locks, and detects conflictin
     // On platforms with exact OS process identity checks, verify a matching live
     // pidIdentity past the ceiling is kept, while a mismatched (reused PID) one is reclaimed.
     if (process.platform === "win32" || process.platform === "linux") {
+      await warmCurrentProcessIdentity();
       const farPast = new Date(Date.now() - 10 * 60_000);
       const probePath = path.join(sessionsDir, "probe-id.lock");
       const releaseProbe = acquireBakeryLockSync(probePath, { lockTimeoutMs: 2_000, lockStaleMs: 5_000 });
@@ -1051,6 +1052,69 @@ test("ACP host coalesces adjacent delta chunks without mutating persisted transc
     store.save(cloned);
     const reloaded = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
     assert.equal(reloaded.messages.at(-1).content, "after-release");
+  } finally {
+    removeDir(dataDir);
+  }
+});
+
+test("session store skips redundant summary writes on load and unchanged saves", () => {
+  const dataDir = tempDir("store-summary-skip");
+  const originalWrite = fsBuiltin.writeFileSync;
+  try {
+    const id = "ph_summary_skip";
+    const summaryPrefix = path.join(dataDir, "sessions", `${id}.json.meta`);
+    const store = new SessionStore(dataDir);
+    const session = makeSession(id);
+    store.save(session);
+
+    let summaryWrites = 0;
+    fsBuiltin.writeFileSync = (target, ...args) => {
+      if (typeof target === "string" && target.startsWith(summaryPrefix)) {
+        summaryWrites += 1;
+      }
+      return originalWrite(target, ...args);
+    };
+    syncBuiltinESMExports();
+
+    // Unchanged save should not rewrite the already-fresh summary file.
+    store.save(session);
+    assert.equal(summaryWrites, 0);
+
+    // Loading a session whose summary already matches should not rewrite it either.
+    const reader = new SessionStore(dataDir);
+    reader.load(id);
+    assert.equal(summaryWrites, 0);
+  } finally {
+    fsBuiltin.writeFileSync = originalWrite;
+    syncBuiltinESMExports();
+    removeDir(dataDir);
+  }
+});
+
+test("first bakery lock does not block synchronously on process identity lookup", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const dataDir = tempDir("lock-nonblocking");
+  try {
+    const lockPath = path.join(dataDir, "first.lock");
+    const moduleUrl = new URL("../dist/fileLock.js", import.meta.url).href;
+    const script = `
+      import { acquireBakeryLockSync, warmCurrentProcessIdentity } from ${JSON.stringify(moduleUrl)};
+      const started = performance.now();
+      const release = acquireBakeryLockSync(${JSON.stringify(lockPath)}, { lockTimeoutMs: 2000, lockStaleMs: 5000 });
+      const lockMs = performance.now() - started;
+      release();
+      const identity = await warmCurrentProcessIdentity();
+      console.log(JSON.stringify({ lockMs, hasIdentity: typeof identity === "string" }));
+    `;
+    const output = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      encoding: "utf8",
+      timeout: 10_000,
+    }).trim();
+    const parsed = JSON.parse(output);
+    assert.ok(parsed.lockMs < 150, `expected first lock to avoid blocking PowerShell startup, took ${Math.round(parsed.lockMs)}ms`);
+    if (process.platform === "win32" || process.platform === "linux") {
+      assert.equal(parsed.hasIdentity, true);
+    }
   } finally {
     removeDir(dataDir);
   }

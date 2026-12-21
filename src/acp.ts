@@ -17,6 +17,7 @@ import { supportedEffortsForModel } from "./compaction.js";
 import { effectiveContextWindow } from "./context.js";
 import { writeDebugLog } from "./debugLog.js";
 import { discoverCommands, discoverSkills } from "./extensibility.js";
+import { warmCurrentProcessIdentity } from "./fileLock.js";
 import { LlmError, addTokenUsage, normalizeAudioMime, normalizeMimeType, streamChatCompletion, toTokenUsage } from "./llm.js";
 import { McpManager, type McpRoot, type McpServerSpec } from "./mcp.js";
 import { isPersistedTranscriptEntry, isValidAttachmentData, SessionAttachmentLimitError, SessionNotFoundError, SessionStore, type StoredCursor, type TranscriptEntry } from "./sessionStore.js";
@@ -918,12 +919,13 @@ function availableCommandsForSession(session: AgentSession): acp.AvailableComman
 async function publishAvailableCommands(
   client: acp.AgentContext,
   session: AgentSession,
+  precomputed?: acp.AvailableCommand[],
 ): Promise<void> {
   await client.notify("session/update", {
     sessionId: session.id,
     update: {
       sessionUpdate: "available_commands_update",
-      availableCommands: availableCommandsForSession(session),
+      availableCommands: precomputed ?? availableCommandsForSession(session),
     },
   });
 }
@@ -975,6 +977,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
   const core = new HarnessCore(config, store, catalog);
   const mcpManager = new McpManager((message) => debugLog(config, message));
   void catalog.ensureLoaded();
+  void warmCurrentProcessIdentity();
   const sessions = new Map<string, AgentSession>();
   const pendingConfigChanges = new Map<string, PendingConfigChanges>();
   const pendingCatalogModels = new Map<string, CatalogModel[]>();
@@ -1441,8 +1444,20 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         }
         throw toInternalError(error);
       }
+      const modelsPromise = measureAcp(
+        config,
+        `model catalog session=${session.id}`,
+        () => catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS }),
+      );
+      let availableCommands: acp.AvailableCommand[];
       try {
-        await measureAcp(config, `MCP connect session=${session.id}`, () => connectMcpForSession(session, context.params.mcpServers, context.client));
+        const mcpPromise = measureAcp(
+          config,
+          `MCP connect session=${session.id}`,
+          () => connectMcpForSession(session, context.params.mcpServers, context.client),
+        );
+        availableCommands = availableCommandsForSession(session);
+        await mcpPromise;
         const saveStarted = performance.now();
         let saveStatus = "failed";
         try {
@@ -1452,16 +1467,18 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           debugLog(config, `Performance: initial session save session=${session.id} status=${saveStatus} duration_ms=${Math.round(performance.now() - saveStarted)}`);
         }
       } catch (error) {
+        void modelsPromise.catch(() => []);
         mcpManager.closeSession(session.id);
         store.delete(session.id);
         throw toInternalError(error);
       }
       sessions.set(session.id, session);
-      const models = await measureAcp(config, `model catalog session=${session.id}`, () => catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS }));
+      await modelsPromise;
+      const models = await catalog.ensureLoaded({ maxWaitMs: 0 });
       debugLog(config, `Performance: ACP model catalog result session=${session.id} source=${catalog.hasLiveModels() ? "live" : "fallback"} models=${models.length}`);
       const configOptions = configOptionsForSession(models, session);
       applyModelMetadata(session, config, models);
-      await publishAvailableCommands(context.client, session);
+      await publishAvailableCommands(context.client, session, availableCommands);
       activateMcpAfterResponse(session, context.client);
       return {
         sessionId: session.id,
@@ -1475,8 +1492,17 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       const clientPrompt = parseClientSystemPrompt(systemPrompt);
       const additional = optionalStringArray(additionalDirectories, "additionalDirectories");
       const session = loadSessionForRequest(sessionId, cwd, additional, clientPrompt);
-      await replaceSession(session, context.params.mcpServers, context.client);
-      const models = await catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS });
+      const modelsPromise = catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS });
+      let availableCommands: acp.AvailableCommand[];
+      try {
+        const replacePromise = replaceSession(session, context.params.mcpServers, context.client);
+        availableCommands = availableCommandsForSession(session);
+        await replacePromise;
+      } catch (error) {
+        void modelsPromise.catch(() => []);
+        throw error;
+      }
+      const models = await modelsPromise;
       applyModelMetadata(session, config, models);
       // A full replay rebuilds the client's cursor and anchor state.
       cursorDeliveries.delete(session.id);
@@ -1546,7 +1572,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       }
       if (session.todos !== undefined) await replayHost.emit({ type: "plan_update", todos: session.todos });
       replayHost.reportCommunicationTiming();
-      await publishAvailableCommands(context.client, session);
+      await publishAvailableCommands(context.client, session, availableCommands);
       await publishSessionUsage(context.client, session);
       activateMcpAfterResponse(session, context.client);
       const latestModels = await catalog.ensureLoaded({ maxWaitMs: 0 });
@@ -1561,10 +1587,19 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       const clientPrompt = parseClientSystemPrompt(systemPrompt);
       const additional = optionalStringArray(additionalDirectories, "additionalDirectories");
       const session = loadSessionForRequest(sessionId, cwd, additional, clientPrompt);
-      await replaceSession(session, context.params.mcpServers, context.client);
-      const models = await catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS });
+      const modelsPromise = catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS });
+      let availableCommands: acp.AvailableCommand[];
+      try {
+        const replacePromise = replaceSession(session, context.params.mcpServers, context.client);
+        availableCommands = availableCommandsForSession(session);
+        await replacePromise;
+      } catch (error) {
+        void modelsPromise.catch(() => []);
+        throw error;
+      }
+      const models = await modelsPromise;
       applyModelMetadata(session, config, models);
-      await publishAvailableCommands(context.client, session);
+      await publishAvailableCommands(context.client, session, availableCommands);
       await publishSessionUsage(context.client, session);
       activateMcpAfterResponse(session, context.client);
       const latestModels = await catalog.ensureLoaded({ maxWaitMs: 0 });
@@ -2002,16 +2037,20 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         }
         throw toInternalError(error);
       }
+      const modelsPromise = catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS });
+      let availableCommands: acp.AvailableCommand[];
       try {
         if (checkpoint !== undefined) {
           core.applyCursorCheckpoint(forked, checkpoint);
           forked.transcript = forked.transcript.filter((entry) => !entry.event?.type.startsWith("subagent_"));
         }
-        await connectMcpForSession(
+        const mcpPromise = connectMcpForSession(
           forked,
           Array.isArray(raw.mcpServers) ? (raw.mcpServers as acp.McpServer[]) : [],
           context.client,
         );
+        availableCommands = availableCommandsForSession(forked);
+        await mcpPromise;
         core.persistSession(forked);
         if (sourceIsActive) {
           core.linkFork(source, forked);
@@ -2022,15 +2061,17 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
           store.save(storedParent);
         }
       } catch (error) {
+        void modelsPromise.catch(() => []);
         mcpManager.closeSession(forked.id);
         store.delete(forked.id);
         throw error;
       }
       sessions.set(forked.id, forked);
-      const models = await catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS });
+      await modelsPromise;
+      const models = await catalog.ensureLoaded({ maxWaitMs: 0 });
       const configOptions = configOptionsForSession(models, forked);
       applyModelMetadata(forked, config, models);
-      await publishAvailableCommands(context.client, forked);
+      await publishAvailableCommands(context.client, forked, availableCommands);
       activateMcpAfterResponse(forked, context.client);
       return { sessionId: forked.id, configOptions };
       });
