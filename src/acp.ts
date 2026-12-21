@@ -862,7 +862,8 @@ function availableCommandsForSession(session: AgentSession): acp.AvailableComman
     });
   }
   if (!(session.disabledTools ?? []).includes("skill")) {
-    for (const skill of discoverSkills(session.workspace.roots)) {
+    const skills = session.discoveredSkills ?? discoverSkills(session.workspace.roots);
+    for (const skill of skills) {
       commands.push({ name: `$${skill.id}`, description: skill.description });
     }
   }
@@ -1384,7 +1385,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       const additional = optionalStringArray(additionalDirectories, "additionalDirectories");
       let session: AgentSession;
       try {
-        session = core.newSession(cwd, additional ?? [], clientPrompt);
+        session = core.newSession(cwd, additional ?? [], clientPrompt, { persist: false });
       } catch (error) {
         if (error instanceof WorkspaceError) {
           throw acp.RequestError.invalidParams(
@@ -1396,16 +1397,24 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       }
       try {
         await measureAcp(config, `MCP connect session=${session.id}`, () => connectMcpForSession(session, context.params.mcpServers, context.client));
+        const saveStarted = performance.now();
+        let saveStatus = "failed";
+        try {
+          core.persistSession(session);
+          saveStatus = "completed";
+        } finally {
+          debugLog(config, `Performance: initial session save session=${session.id} status=${saveStatus} duration_ms=${Math.round(performance.now() - saveStarted)}`);
+        }
       } catch (error) {
+        mcpManager.closeSession(session.id);
         store.delete(session.id);
-        throw error;
+        throw toInternalError(error);
       }
       sessions.set(session.id, session);
       const models = await measureAcp(config, `model catalog session=${session.id}`, () => catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS }));
       debugLog(config, `Performance: ACP model catalog result session=${session.id} source=${catalog.hasLiveModels() ? "live" : "fallback"} models=${models.length}`);
       const configOptions = configOptionsForSession(models, session);
       applyModelMetadata(session, config, models);
-      core.persistSession(session);
       await publishAvailableCommands(context.client, session);
       activateMcpAfterResponse(session, context.client);
       return {
@@ -1509,7 +1518,6 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       await replaceSession(session, context.params.mcpServers, context.client);
       const models = await catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS });
       applyModelMetadata(session, config, models);
-      core.persistSession(session);
       await publishAvailableCommands(context.client, session);
       await publishSessionUsage(context.client, session);
       activateMcpAfterResponse(session, context.client);
@@ -1941,7 +1949,7 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       }
       let forked: AgentSession;
       try {
-        forked = core.forkSession(source, cwd, additional, clientPrompt, { linkParent: false });
+        forked = core.forkSession(source, cwd, additional, clientPrompt, { linkParent: false, persist: false });
       } catch (error) {
         if (error instanceof WorkspaceError) {
           throw acp.RequestError.invalidParams({ cwd, additionalDirectories: additional }, error.message);
@@ -1952,13 +1960,13 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
         if (checkpoint !== undefined) {
           core.applyCursorCheckpoint(forked, checkpoint);
           forked.transcript = forked.transcript.filter((entry) => !entry.event?.type.startsWith("subagent_"));
-          core.persistSession(forked);
         }
         await connectMcpForSession(
           forked,
           Array.isArray(raw.mcpServers) ? (raw.mcpServers as acp.McpServer[]) : [],
           context.client,
         );
+        core.persistSession(forked);
         if (sourceIsActive) {
           core.linkFork(source, forked);
         } else {
@@ -1976,7 +1984,6 @@ export function createAcpApp(config: HarnessConfig): { app: acp.AgentApp; close:
       const models = await catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS });
       const configOptions = configOptionsForSession(models, forked);
       applyModelMetadata(forked, config, models);
-      core.persistSession(forked);
       await publishAvailableCommands(context.client, forked);
       activateMcpAfterResponse(forked, context.client);
       return { sessionId: forked.id, configOptions };

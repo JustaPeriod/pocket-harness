@@ -69,3 +69,32 @@ test("session setup reports a failed initial save and keeps the error", () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("newSession skips saving when persist is false and reuses discovered skills", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-setup-skills-"));
+  try {
+    const dataDir = path.join(root, "data");
+    const workspace = path.join(root, "workspace");
+    const skillDir = path.join(workspace, ".pocket-harness", "skills", "fast-check");
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, "SKILL.md"),
+      "---\nname: fast-check\ndescription: Run fast check\n---\nInstructions.\n",
+    );
+    let saves = 0;
+    const config = { ...loadConfig().config, debug: false, dataDir };
+    const core = new HarnessCore(config, { save() { saves += 1; } });
+
+    const deferred = core.newSession(workspace, [], undefined, { persist: false });
+    assert.equal(saves, 0);
+    assert.ok(deferred.discoveredSkills?.some((skill) => skill.id === "fast-check"));
+
+    const disabled = core.newSession(workspace, [], undefined, {
+      persist: false,
+      disabledTools: ["skill"],
+    });
+    assert.deepEqual(disabled.discoveredSkills, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

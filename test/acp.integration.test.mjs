@@ -3291,14 +3291,20 @@ test("ACP session/new uses warm disk cache during slow /models and pushes backgr
   let warmClient;
   try {
     // Seed the local model catalog cache with an initial cold run.
+    let seededSessionId;
     const seedClient = new AcpClient(env);
     try {
       await seedClient.request("initialize", t3InitializeParams());
       const seeded = await seedClient.request("session/new", { cwd: workspace, mcpServers: [] });
+      seededSessionId = seeded.sessionId;
       assert.deepEqual(
         seeded.configOptions.find((entry) => entry.id === "model").options.map((opt) => opt.value),
         ["model-a", "model-b"],
       );
+      // Brand-new session should have been saved only once (snapshot only, no journal append from a second save).
+      const sessionsDir = path.join(dataDir, "sessions");
+      assert.equal(fs.existsSync(path.join(sessionsDir, `${seededSessionId}.json`)), true);
+      assert.equal(fs.existsSync(path.join(sessionsDir, `${seededSessionId}.jsonl`)), false);
     } finally {
       await seedClient.close();
     }

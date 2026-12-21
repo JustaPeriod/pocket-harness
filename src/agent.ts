@@ -56,6 +56,7 @@ import {
   type HookDefinition,
   type HookResult,
   type PluginTool,
+  type SkillInfo,
 } from "./extensibility.js";
 import {
   LlmError,
@@ -163,6 +164,7 @@ export interface SessionCheckpoint {
   title?: string;
   todos?: PlanItem[];
   loadedSkills?: LoadedSkillRef[];
+  discoveredSkills?: SkillInfo[];
 }
 
 interface HookOutcome {
@@ -211,6 +213,7 @@ export interface AgentSession {
   shellJobs: ShellJobManager;
   todos?: PlanItem[];
   loadedSkills?: LoadedSkillRef[];
+  discoveredSkills?: SkillInfo[];
   parentSessionId?: string;
   subagentParentSessionId?: string;
   subagentState?: PersistedSubagentState;
@@ -634,7 +637,7 @@ export class HarnessCore {
     cwd: string,
     additionalDirectories: readonly string[] = [],
     clientSystemPrompt?: ClientSystemPrompt,
-    options?: { disabledTools?: readonly string[]; fullAccess?: boolean; subagentParentSessionId?: string },
+    options?: { disabledTools?: readonly string[]; fullAccess?: boolean; subagentParentSessionId?: string; persist?: boolean },
   ): AgentSession {
     const debug = this.performanceLogger();
     const started = performance.now();
@@ -648,6 +651,7 @@ export class HarnessCore {
     const now = new Date().toISOString();
     const disabledTools = expandDisabledTools(options?.disabledTools);
     let instructionPaths: string[] = [];
+    let discoveredSkills: SkillInfo[] = [];
     const session: AgentSession = {
       id: newId("ph"),
       cwd: workspace.cwd,
@@ -660,8 +664,12 @@ export class HarnessCore {
         onInstructionPaths: (paths) => {
           instructionPaths = paths;
         },
+        onSkills: (skills) => {
+          discoveredSkills = skills;
+        },
       }),
       instructionPaths,
+      discoveredSkills,
       createdAt: now,
       updatedAt: now,
       ...(clientSystemPrompt === undefined ? {} : { clientSystemPrompt }),
@@ -688,13 +696,15 @@ export class HarnessCore {
       pluginTools: [],
       extensionsLoaded: false,
     };
-    const saveStarted = performance.now();
-    let saveStatus = "failed";
-    try {
-      this.store.save(toStoredSession(session));
-      saveStatus = "completed";
-    } finally {
-      debug?.(`Performance: initial session save session=${session.id} status=${saveStatus} duration_ms=${Math.round(performance.now() - saveStarted)}`);
+    if (options?.persist !== false) {
+      const saveStarted = performance.now();
+      let saveStatus = "failed";
+      try {
+        this.store.save(toStoredSession(session));
+        saveStatus = "completed";
+      } finally {
+        debug?.(`Performance: initial session save session=${session.id} status=${saveStatus} duration_ms=${Math.round(performance.now() - saveStarted)}`);
+      }
     }
     debug?.(`Performance: session setup finished session=${session.id} duration_ms=${Math.round(performance.now() - started)}`);
     return session;
@@ -721,6 +731,7 @@ export class HarnessCore {
     const archivedMessages = [...(stored.archivedMessages ?? [])];
     trimArchivedMessages(archivedMessages, this.archivedMessageLimit());
     let instructionPaths: string[] = [];
+    let discoveredSkills: SkillInfo[] = [];
     const session: AgentSession = {
       ...stored,
       cwd: workspace.cwd,
@@ -732,8 +743,12 @@ export class HarnessCore {
         onInstructionPaths: (paths) => {
           instructionPaths = paths;
         },
+        onSkills: (skills) => {
+          discoveredSkills = skills;
+        },
       }),
       instructionPaths,
+      discoveredSkills,
       ...(effectiveSystemPrompt === undefined
         ? { clientSystemPrompt: undefined }
         : { clientSystemPrompt: effectiveSystemPrompt }),
@@ -778,7 +793,7 @@ export class HarnessCore {
     cwd?: string,
     additionalDirectories?: readonly string[],
     clientSystemPrompt?: ClientSystemPrompt,
-    options?: { linkParent?: boolean },
+    options?: { linkParent?: boolean; persist?: boolean },
   ): AgentSession {
     const now = new Date().toISOString();
     const fullAccess = source.fullAccess === true;
@@ -793,6 +808,7 @@ export class HarnessCore {
     const forkedArchived = structuredClone(source.archivedMessages);
     trimArchivedMessages(forkedArchived, this.archivedMessageLimit());
     let instructionPaths: string[] = [];
+    let discoveredSkills: SkillInfo[] = [];
     const session: AgentSession = {
       id: newId("ph"),
       cwd: workspace.cwd,
@@ -804,8 +820,12 @@ export class HarnessCore {
         onInstructionPaths: (paths) => {
           instructionPaths = paths;
         },
+        onSkills: (skills) => {
+          discoveredSkills = skills;
+        },
       }),
       instructionPaths,
+      discoveredSkills,
       ...(effectiveSystemPrompt === undefined
         ? {}
         : { clientSystemPrompt: effectiveSystemPrompt }),
@@ -857,7 +877,9 @@ export class HarnessCore {
       extensionsLoaded: false,
       deleted: false,
     };
-    this.store.save(toStoredSession(session));
+    if (options?.persist !== false) {
+      this.store.save(toStoredSession(session));
+    }
     if (options?.linkParent !== false) this.linkFork(source, session);
     return session;
   }
@@ -919,6 +941,9 @@ export class HarnessCore {
       debug: this.performanceLogger(),
       onInstructionPaths: (paths) => {
         session.instructionPaths = paths;
+      },
+      onSkills: (skills) => {
+        session.discoveredSkills = skills;
       },
     });
     for (const child of session.activeSubagents ?? []) {
@@ -3794,6 +3819,9 @@ export class HarnessCore {
         disabledTools: loaded.disabledTools,
         fullAccess: loaded.fullAccess === true,
         debug: this.performanceLogger(),
+        onSkills: (skills) => {
+          loaded.discoveredSkills = skills;
+        },
       });
       const fallbackTurns = loaded.transcript.filter((entry) => entry.role === "user").length;
       const restored = this.persistedStatusFromSaved(

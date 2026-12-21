@@ -15,6 +15,7 @@ export interface BuildSystemPromptOptions {
   fullAccess?: boolean;
   debug?: (message: string) => void;
   onInstructionPaths?: (paths: string[]) => void;
+  onSkills?: (skills: SkillInfo[]) => void;
 }
 
 const MAX_AGENTS_FILE_CHARS = 24_000;
@@ -178,10 +179,11 @@ export function buildSystemPrompt(
     options?.debug,
     options?.onInstructionPaths,
   );
-  const skillsStarted = performance.now();
-  const skills = discoverSkills(workspace.roots);
-  options?.debug?.(`Performance: skill discovery count=${skills.length} duration_ms=${Math.round(performance.now() - skillsStarted)}`);
   const disabledTools = new Set(options?.disabledTools ?? []);
+  const skillsStarted = performance.now();
+  const skills = disabledTools.has("skill") ? [] : discoverSkills(workspace.roots);
+  options?.onSkills?.(skills);
+  options?.debug?.(`Performance: skill discovery count=${skills.length} duration_ms=${Math.round(performance.now() - skillsStarted)}`);
   const fullAccess = options?.fullAccess === true;
 
   const builtInLines = [
