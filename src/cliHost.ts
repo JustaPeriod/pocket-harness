@@ -1,7 +1,10 @@
 import * as readline from "node:readline/promises";
 
 import { writeDebugLog } from "./debugLog.js";
+import { formatTokenCount } from "./format.js";
 import { addTokenUsage } from "./llm.js";
+
+export { formatTokenCount };
 
 import type {
   AgentEvent,
@@ -12,10 +15,6 @@ import type {
   PermissionRequest,
   TokenUsage,
 } from "./types.js";
-
-export function formatTokenCount(count: number): string {
-  return Math.max(0, Math.round(count)).toLocaleString("en-US");
-}
 
 export function formatTokenBreakdown(usage: TokenUsage): string {
   const parts: string[] = [];

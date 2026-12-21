@@ -1,27 +1,17 @@
 #!/usr/bin/env node
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as readline from "node:readline/promises";
+import type * as readline from "node:readline/promises";
 
-import { runAcpServer } from "./acp.js";
-import { HarnessCore, HarnessError, type AgentSession } from "./agent.js";
-import { ModelCatalog, STARTUP_CATALOG_GRACE_MS, applyModelMetadata } from "./catalog.js";
-import { CliHost, formatTokenCount, formatUsageReport } from "./cliHost.js";
-import {
-  configIssues,
-  formatConfigForDoctor,
-  loadConfig,
-  type HarnessConfig,
-  type LoadedConfig,
-} from "./config.js";
-import { runConfigUi } from "./configUi.js";
-import { writeDebugLog } from "./debugLog.js";
-import { discoverCommands } from "./extensibility.js";
-import { registerRunningAgent } from "./runningAgents.js";
-import { SessionStore, type SessionSummary } from "./sessionStore.js";
-import { detectShell } from "./tools.js";
+import type { AgentSession, HarnessCore } from "./agent.js";
+import type { HarnessConfig, LoadedConfig } from "./config.js";
+import type { SessionSummary } from "./sessionStore.js";
 import type { PromptContent, WireImage } from "./types.js";
 import { APP_TITLE, VERSION } from "./version.js";
+
+class CliError extends Error {
+  override readonly name = "CliError";
+}
 
 interface CliOptions {
   command: "acp" | "config" | "doctor" | "run" | "interactive" | "sessions" | "help" | "version";
@@ -150,7 +140,7 @@ function parseArgs(argv: string[]): CliOptions {
     if (arg.startsWith("--archived=")) {
       const value = arg.slice("--archived=".length).trim().toLowerCase();
       if (value !== "exclude" && value !== "include" && value !== "only") {
-        throw new HarnessError("--archived must be one of: exclude, include, only.");
+        throw new CliError("--archived must be one of: exclude, include, only.");
       }
       archived = value;
       continue;
@@ -158,7 +148,7 @@ function parseArgs(argv: string[]): CliOptions {
     if (arg === "--resume" || arg === "-r") {
       const value = argv[++index];
       if (value === undefined || value.trim().length === 0) {
-        throw new HarnessError("--resume needs a session id.");
+        throw new CliError("--resume needs a session id.");
       }
       resume = value.trim();
       continue;
@@ -166,7 +156,7 @@ function parseArgs(argv: string[]): CliOptions {
     if (arg.startsWith("--resume=")) {
       const value = arg.slice("--resume=".length).trim();
       if (value.length === 0) {
-        throw new HarnessError("--resume needs a session id.");
+        throw new CliError("--resume needs a session id.");
       }
       resume = value;
       continue;
@@ -174,7 +164,7 @@ function parseArgs(argv: string[]): CliOptions {
     if (arg === "--image" || arg === "-i") {
       const value = argv[++index];
       if (value === undefined || value.trim().length === 0) {
-        throw new HarnessError("--image needs a file path.");
+        throw new CliError("--image needs a file path.");
       }
       images.push(value.trim());
       continue;
@@ -182,7 +172,7 @@ function parseArgs(argv: string[]): CliOptions {
     if (arg.startsWith("--image=")) {
       const value = arg.slice("--image=".length).trim();
       if (value.length === 0) {
-        throw new HarnessError("--image needs a file path.");
+        throw new CliError("--image needs a file path.");
       }
       images.push(value);
       continue;
@@ -190,7 +180,7 @@ function parseArgs(argv: string[]): CliOptions {
     if (arg === "--cwd" || arg === "-C") {
       const value = argv[++index];
       if (value === undefined) {
-        throw new HarnessError("--cwd needs a directory.");
+        throw new CliError("--cwd needs a directory.");
       }
       cwd = path.resolve(process.cwd(), value);
       cwdExplicit = true;
@@ -209,7 +199,7 @@ function parseArgs(argv: string[]): CliOptions {
       const value = argv[++index];
       const parsedPort = value === undefined ? Number.NaN : Number(value);
       if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
-        throw new HarnessError("--port needs a port number between 0 and 65535.");
+        throw new CliError("--port needs a port number between 0 and 65535.");
       }
       port = parsedPort;
       continue;
@@ -217,13 +207,13 @@ function parseArgs(argv: string[]): CliOptions {
     if (arg.startsWith("--port=")) {
       const parsedPort = Number(arg.slice("--port=".length));
       if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
-        throw new HarnessError("--port needs a port number between 0 and 65535.");
+        throw new CliError("--port needs a port number between 0 and 65535.");
       }
       port = parsedPort;
       continue;
     }
     if (arg.startsWith("-")) {
-      throw new HarnessError(`Unknown option: ${arg}`);
+      throw new CliError(`Unknown option: ${arg}`);
     }
     if (command === undefined) {
       if (arg === "acp" || arg === "doctor" || arg === "run" || arg === "sessions") {
@@ -241,7 +231,7 @@ function parseArgs(argv: string[]): CliOptions {
     if (command === "run") {
       promptParts.push(arg);
     } else {
-      throw new HarnessError(`Unexpected argument: ${arg}`);
+      throw new CliError(`Unexpected argument: ${arg}`);
     }
   }
 
@@ -274,18 +264,18 @@ function readImageAttachment(
   try {
     stat = fs.statSync(resolved);
   } catch (error) {
-    throw new HarnessError(
+    throw new CliError(
       `Could not read image ${imagePath}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
   if (!stat.isFile()) {
-    throw new HarnessError(`Image path is not a regular file: ${imagePath}`);
+    throw new CliError(`Image path is not a regular file: ${imagePath}`);
   }
   if (stat.size === 0) {
-    throw new HarnessError(`Image file is empty: ${imagePath}`);
+    throw new CliError(`Image file is empty: ${imagePath}`);
   }
   if (stat.size > MAX_IMAGE_BYTES) {
-    throw new HarnessError(
+    throw new CliError(
       `Image file ${imagePath} is too large (${stat.size} bytes, limit ${MAX_IMAGE_BYTES}).`,
     );
   }
@@ -293,21 +283,21 @@ function readImageAttachment(
   try {
     buffer = fs.readFileSync(resolved);
   } catch (error) {
-    throw new HarnessError(
+    throw new CliError(
       `Could not read image ${imagePath}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
   if (buffer.length === 0) {
-    throw new HarnessError(`Image file is empty: ${imagePath}`);
+    throw new CliError(`Image file is empty: ${imagePath}`);
   }
   if (buffer.length > MAX_IMAGE_BYTES) {
-    throw new HarnessError(
+    throw new CliError(
       `Image file ${imagePath} is too large (${buffer.length} bytes, limit ${MAX_IMAGE_BYTES}).`,
     );
   }
   const mimeType = IMAGE_MIME_TYPES[path.extname(resolved).toLowerCase()];
   if (mimeType === undefined) {
-    throw new HarnessError(
+    throw new CliError(
       `Unsupported image type for ${imagePath}. Supported extensions: .png, .jpg, .jpeg, .gif, .webp, .bmp`,
     );
   }
@@ -317,21 +307,50 @@ function readImageAttachment(
   };
 }
 
-function assertConfigured(config: HarnessConfig, issues: string[]): void {
+async function assertConfigured(config: HarnessConfig, issues: string[]): Promise<void> {
+  const { configIssues } = await import("./config.js");
   const all = configIssues(config, issues);
   if (all.length === 0) return;
-  throw new HarnessError(
+  throw new CliError(
     `Pocket Harness is not configured:\n${all.map((issue) => `  - ${issue}`).join("\n")}\nRun "pocket-harness config" or edit ~/.pocket-harness/config.json, then run "pocket-harness doctor".`,
   );
 }
 
-function createCore(loaded: LoadedConfig): HarnessCore {
-  const catalog = new ModelCatalog(loaded.config, (message) => {
-    if (loaded.config.debug) writeDebugLog(loaded.config.dataDir, message, "debug");
+async function loadRuntimeModules() {
+  const [agentMod, catalogMod, cliHostMod, debugLogMod, extensibilityMod, sessionStoreMod, readlineMod] =
+    await Promise.all([
+      import("./agent.js"),
+      import("./catalog.js"),
+      import("./cliHost.js"),
+      import("./debugLog.js"),
+      import("./extensibility.js"),
+      import("./sessionStore.js"),
+      import("node:readline/promises"),
+    ]);
+  return {
+    HarnessCore: agentMod.HarnessCore,
+    ModelCatalog: catalogMod.ModelCatalog,
+    STARTUP_CATALOG_GRACE_MS: catalogMod.STARTUP_CATALOG_GRACE_MS,
+    applyModelMetadata: catalogMod.applyModelMetadata,
+    CliHost: cliHostMod.CliHost,
+    formatTokenCount: cliHostMod.formatTokenCount,
+    formatUsageReport: cliHostMod.formatUsageReport,
+    writeDebugLog: debugLogMod.writeDebugLog,
+    discoverCommands: extensibilityMod.discoverCommands,
+    SessionStore: sessionStoreMod.SessionStore,
+    readline: readlineMod,
+  };
+}
+
+type RuntimeModules = Awaited<ReturnType<typeof loadRuntimeModules>>;
+
+function createCore(loaded: LoadedConfig, runtime: RuntimeModules): HarnessCore {
+  const catalog = new runtime.ModelCatalog(loaded.config, (message) => {
+    if (loaded.config.debug) runtime.writeDebugLog(loaded.config.dataDir, message, "debug");
   });
-  return new HarnessCore(
+  return new runtime.HarnessCore(
     loaded.config,
-    new SessionStore(loaded.config.dataDir),
+    new runtime.SessionStore(loaded.config.dataDir),
     catalog,
   );
 }
@@ -339,13 +358,17 @@ function createCore(loaded: LoadedConfig): HarnessCore {
 async function applyCatalogMetadata(
   core: HarnessCore,
   session: AgentSession,
+  runtime: RuntimeModules,
 ): Promise<void> {
   if (core.catalog === undefined) return;
-  const models = await core.catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS });
-  applyModelMetadata(session, core.config, models);
+  const models = await core.catalog.ensureLoaded({ maxWaitMs: runtime.STARTUP_CATALOG_GRACE_MS });
+  runtime.applyModelMetadata(session, core.config, models);
 }
 
-function formatSessionLine(session: SessionSummary): string {
+function formatSessionLine(
+  session: SessionSummary,
+  formatTokenCount: (count: number) => string,
+): string {
   const title = session.title?.trim() || "(untitled)";
   const label = session.archived === true ? `[archived] ${title}` : title;
   const tokens =
@@ -367,14 +390,18 @@ function filterSessions(
   });
 }
 
-function runSessions(loaded: LoadedConfig, archived: CliOptions["archived"]): void {
+async function runSessions(loaded: LoadedConfig, archived: CliOptions["archived"]): Promise<void> {
+  const [{ SessionStore }, { formatTokenCount }] = await Promise.all([
+    import("./sessionStore.js"),
+    import("./format.js"),
+  ]);
   const store = new SessionStore(loaded.config.dataDir);
   const sessions = filterSessions(store.list(), archived);
   if (sessions.length === 0) {
     process.stdout.write("No saved sessions.\n");
     return;
   }
-  process.stdout.write(sessions.map(formatSessionLine).join(""));
+  process.stdout.write(sessions.map((session) => formatSessionLine(session, formatTokenCount)).join(""));
 }
 
 function loadSessionForCli(
@@ -389,7 +416,7 @@ function loadSessionForCli(
     core.setSessionFullAccess(session, fullAccess);
     return session;
   } catch (error) {
-    throw new HarnessError(
+    throw new CliError(
       `Could not resume session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
@@ -399,24 +426,25 @@ async function runOneShot(
   loaded: LoadedConfig,
   options: CliOptions,
 ): Promise<void> {
-  assertConfigured(loaded.config, loaded.issues);
+  await assertConfigured(loaded.config, loaded.issues);
   const attachments = options.images.map((imagePath) => readImageAttachment(imagePath));
   const prompt = options.prompt ?? "";
   if (prompt.trim().length === 0 && attachments.length === 0) {
-    throw new HarnessError("No prompt given. Try: pocket-harness run \"list the files\"");
+    throw new CliError("No prompt given. Try: pocket-harness run \"list the files\"");
   }
-  const core = createCore(loaded);
+  const runtime = await loadRuntimeModules();
+  const core = createCore(loaded, runtime);
   const session =
     options.resume === undefined
       ? core.newSession(options.cwd)
       : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit, loaded.config.fullAccess === true);
-  if (core.catalog instanceof ModelCatalog) {
+  if (core.catalog instanceof runtime.ModelCatalog) {
     core.catalog.setUpdatedListener((models) => {
-      applyModelMetadata(session, core.config, models);
+      runtime.applyModelMetadata(session, core.config, models);
     });
   }
-  await applyCatalogMetadata(core, session);
-  const host = new CliHost(session.model, options.autoApprove, {
+  await applyCatalogMetadata(core, session, runtime);
+  const host = new runtime.CliHost(session.model, options.autoApprove, {
     ...(process.stdin.isTTY === undefined ? {} : { isTTY: process.stdin.isTTY }),
     debug: loaded.config.debug,
     dataDir: loaded.config.dataDir,
@@ -425,7 +453,7 @@ async function runOneShot(
   const onSigint = () => controller.abort();
   process.once("SIGINT", onSigint);
   const rl = process.stdin.isTTY
-    ? readline.createInterface({ input: process.stdin, output: process.stderr, terminal: true })
+    ? runtime.readline.createInterface({ input: process.stdin, output: process.stderr, terminal: true })
     : undefined;
   host.setReadline(rl);
   host.startTurn();
@@ -447,29 +475,30 @@ async function runOneShot(
     throw error;
   } finally {
     core.cancelBackgroundWork(session);
-    if (core.catalog instanceof ModelCatalog) core.catalog.dispose();
+    if (core.catalog instanceof runtime.ModelCatalog) core.catalog.dispose();
     process.removeListener("SIGINT", onSigint);
     rl?.close();
   }
 }
 
 async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promise<void> {
-  assertConfigured(loaded.config, loaded.issues);
-  const core = createCore(loaded);
+  await assertConfigured(loaded.config, loaded.issues);
+  const runtime = await loadRuntimeModules();
+  const core = createCore(loaded, runtime);
   let session: AgentSession =
     options.resume === undefined
       ? core.newSession(options.cwd)
       : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit, loaded.config.fullAccess === true);
-  if (core.catalog instanceof ModelCatalog) {
+  if (core.catalog instanceof runtime.ModelCatalog) {
     core.catalog.setUpdatedListener((models) => {
-      applyModelMetadata(session, core.config, models);
+      runtime.applyModelMetadata(session, core.config, models);
     });
   }
-  await applyCatalogMetadata(core, session);
+  await applyCatalogMetadata(core, session, runtime);
   let pendingImages: Array<{ name: string; image: WireImage }> = options.images.map((imagePath) =>
     readImageAttachment(imagePath),
   );
-  const host = new CliHost(session.model, options.autoApprove, {
+  const host = new runtime.CliHost(session.model, options.autoApprove, {
     ...(process.stdin.isTTY === undefined ? {} : { isTTY: process.stdin.isTTY }),
     debug: loaded.config.debug,
     dataDir: loaded.config.dataDir,
@@ -485,7 +514,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
     rl.close();
   };
   const attachReadline = () => {
-    rl = readline.createInterface({
+    rl = runtime.readline.createInterface({
       input: process.stdin,
       output: process.stderr,
       terminal: process.stdin.isTTY,
@@ -506,7 +535,9 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       process.stderr.write("No saved sessions.\n");
       return;
     }
-    process.stderr.write(sessions.map(formatSessionLine).join(""));
+    process.stderr.write(
+      sessions.map((entry) => formatSessionLine(entry, runtime.formatTokenCount)).join(""),
+    );
   };
 
   process.stderr.write(
@@ -527,7 +558,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       if (trimmed.length === 0 && pendingImages.length === 0) continue;
       if (trimmed === "/exit" || trimmed === "/quit") break;
       if (trimmed === "/help") {
-        const customCommands = discoverCommands(session.workspace.roots);
+        const customCommands = runtime.discoverCommands(session.workspace.roots);
         process.stderr.write(
           "Commands: /help, /clear (fresh session), /model (show model and session), /usage (show token usage), /image FILE (queue an image for the next prompt), /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit\n" +
             (customCommands.length > 0
@@ -549,7 +580,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
         const title = trimmed.slice("/branch".length).trim();
         const branch = core.branchSession(session, title);
         core.cancelBackgroundWork(session);
-        await applyCatalogMetadata(core, branch);
+        await applyCatalogMetadata(core, branch, runtime);
         session = branch;
         pendingImages = [];
         process.stderr.write(
@@ -572,7 +603,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       }
       if (trimmed === "/usage") {
         process.stderr.write(
-          formatUsageReport({
+          runtime.formatUsageReport({
             contextUsed: session.contextUsedTokens,
             contextWindow: core.contextWindowSize(session),
             tokenUsage: session.tokenUsage,
@@ -628,7 +659,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
         try {
           const resumed = loadSessionForCli(core, sessionId, options.cwd, false, loaded.config.fullAccess === true);
           core.cancelBackgroundWork(session);
-          await applyCatalogMetadata(core, resumed);
+          await applyCatalogMetadata(core, resumed, runtime);
           session = resumed;
           process.stderr.write(`Resumed session ${session.id} | model: ${session.model} | cwd: ${session.cwd}\n`);
         } catch (error) {
@@ -639,7 +670,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       if (trimmed === "/clear") {
         const fresh = core.newSession(session.cwd);
         core.cancelBackgroundWork(session);
-        await applyCatalogMetadata(core, fresh);
+        await applyCatalogMetadata(core, fresh, runtime);
         session = fresh;
         pendingImages = [];
         process.stderr.write(`Started a fresh session: ${session.id}\n`);
@@ -670,7 +701,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       }
     }
   } finally {
-    if (core.catalog instanceof ModelCatalog) core.catalog.dispose();
+    if (core.catalog instanceof runtime.ModelCatalog) core.catalog.dispose();
     core.cancelBackgroundWork(session);
     rl.close();
   }
@@ -687,6 +718,7 @@ async function main(): Promise<void> {
     return;
   }
   if (options.command === "config") {
+    const { runConfigUi } = await import("./configUi.js");
     await runConfigUi({
       ...(options.noOpen ? { open: false } : {}),
       ...(options.port === undefined ? {} : { port: options.port }),
@@ -695,6 +727,10 @@ async function main(): Promise<void> {
   }
 
   if (options.command === "doctor") {
+    const [{ formatConfigForDoctor, loadConfig }, { detectShell }] = await Promise.all([
+      import("./config.js"),
+      import("./shell.js"),
+    ]);
     const loaded = loadConfig();
     const shell = detectShell();
     const lines = [
@@ -708,10 +744,18 @@ async function main(): Promise<void> {
     return;
   }
   if (options.command === "sessions") {
-    runSessions(loadConfig(), options.archived);
+    const { loadConfig } = await import("./config.js");
+    await runSessions(loadConfig(), options.archived);
     return;
   }
   if (options.command === "acp") {
+    const [{ loadConfig }, { registerRunningAgent }, { writeDebugLog }, { runAcpServer }] =
+      await Promise.all([
+        import("./config.js"),
+        import("./runningAgents.js"),
+        import("./debugLog.js"),
+        import("./acp.js"),
+      ]);
     const registrationStarted = performance.now();
     const release = await registerRunningAgent("acp", options.cwd);
     const registrationMs = Math.round(performance.now() - registrationStarted);
@@ -727,6 +771,10 @@ async function main(): Promise<void> {
     return;
   }
   if (options.command === "run") {
+    const [{ loadConfig }, { registerRunningAgent }] = await Promise.all([
+      import("./config.js"),
+      import("./runningAgents.js"),
+    ]);
     const release = await registerRunningAgent("run", options.cwd);
     try {
       const loaded = loadConfig();
@@ -737,6 +785,10 @@ async function main(): Promise<void> {
     }
     return;
   }
+  const [{ loadConfig }, { registerRunningAgent }] = await Promise.all([
+    import("./config.js"),
+    import("./runningAgents.js"),
+  ]);
   const release = await registerRunningAgent("interactive", options.cwd);
   try {
     const loaded = loadConfig();
