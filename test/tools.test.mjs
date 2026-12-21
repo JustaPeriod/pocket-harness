@@ -4,12 +4,15 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import { buildSystemPrompt } from "../dist/prompt.js";
 import {
   TOOL_DEFINITIONS,
   ToolInputError,
   describeToolCall,
+  detectScriptRuntime,
   detectShell,
   executeTool,
+  listAvailableScriptLanguages,
   truncateMiddle,
 } from "../dist/tools.js";
 import { Workspace, WorkspaceError } from "../dist/workspace.js";
@@ -485,6 +488,203 @@ test("read_file stops early on huge files, search_files guards against catastrop
     assert.equal(overGlob.rawOutput.files.length, 2);
     assert.equal(overGlob.rawOutput.truncated, true);
     assert.match(overGlob.output, /stopped at 2 matches/);
+  } finally {
+    removeDir(root);
+    removeDir(dataDir);
+  }
+});
+
+test("run_snippet runs multi-line scripts outside the workspace, enforces permissions, and cleans up", async () => {
+  const root = tempDir("run-script");
+  const dataDir = tempDir("run-script-data");
+  try {
+    const workspace = new Workspace(root);
+    const config = makeConfig(dataDir);
+    const context = contextFor(workspace, config);
+
+    assert.ok(TOOL_DEFINITIONS.some((tool) => tool.function.name === "run_snippet"));
+    assert.ok(listAvailableScriptLanguages().includes("node"));
+
+    const descriptor = describeToolCall(
+      "run_snippet",
+      { language: "node", content: "console.log('hi');\nconsole.log('bye');" },
+      workspace,
+    );
+    assert.equal(descriptor.kind, "execute");
+    assert.equal(descriptor.requiresPermission, true);
+    assert.match(descriptor.title, /^Run node snippet \(2 lines\): console\.log\('hi'\); console\.log\('bye'\);$/);
+
+    // Long scripts must not be truncated in approval rawInput
+    const longScript = `// ${"x".repeat(12_000)}\nconsole.log("end");`;
+    const longDescriptor = describeToolCall("run_snippet", { language: "node", content: longScript }, workspace);
+    assert.equal(longDescriptor.rawInput.content.length, longScript.length);
+    assert.ok(longDescriptor.rawInput.content.endsWith('console.log("end");'));
+
+    assert.throws(
+      () => describeToolCall("run_snippet", { language: "ruby", content: "puts 1" }, workspace),
+      ToolInputError,
+    );
+    assert.throws(
+      () => describeToolCall("run_snippet", { language: "node", content: "   " }, workspace),
+      ToolInputError,
+    );
+
+    // Node script with complex quotes, backslashes, and regexes; CWD is workspace; no workspace temp files
+    const nodeResult = await executeTool(
+      "run_snippet",
+      {
+        language: "node",
+        content: [
+          'const fs = require("node:fs");',
+          'const match = "foo\\\\bar \\"baz\\" \'qux\'".match(/\\\\bar\\s+"([^"]+)"/);',
+          'console.log(JSON.stringify({ cwd: process.cwd(), captured: match?.[1], files: fs.readdirSync(".") }));',
+        ].join("\n"),
+      },
+      context,
+    );
+    assert.equal(nodeResult.isError, false, nodeResult.output);
+    assert.equal(nodeResult.rawOutput.language, "node");
+    const parsed = JSON.parse(nodeResult.rawOutput.stdout.trim());
+    assert.equal(fs.realpathSync.native(parsed.cwd), fs.realpathSync.native(root));
+    assert.equal(parsed.captured, "baz");
+    assert.deepEqual(parsed.files, []);
+    assert.deepEqual(fs.readdirSync(root), []);
+
+    // ESM syntax in node script works automatically in Node 22+
+    const esmResult = await executeTool(
+      "run_snippet",
+      {
+        language: "node",
+        content: 'import * as path from "node:path";\nconsole.log(path.basename(process.cwd()));',
+      },
+      context,
+    );
+    assert.equal(esmResult.isError, false, esmResult.output);
+    assert.equal(esmResult.rawOutput.stdout.trim(), path.basename(root));
+
+    // Workspace node_modules packages resolve via NODE_PATH
+    const fakePkgDir = path.join(root, "node_modules", "fake-local-pkg");
+    fs.mkdirSync(fakePkgDir, { recursive: true });
+    fs.writeFileSync(path.join(fakePkgDir, "index.js"), 'module.exports = { answer: 42 };\n');
+    const pkgResult = await executeTool(
+      "run_snippet",
+      {
+        language: "node",
+        content: 'console.log(require("fake-local-pkg").answer);',
+      },
+      context,
+    );
+    assert.equal(pkgResult.isError, false, pkgResult.output);
+    assert.equal(pkgResult.rawOutput.stdout.trim(), "42");
+
+    // Non-zero exit code and stderr capture
+    const failResult = await executeTool(
+      "run_snippet",
+      {
+        language: "node",
+        content: 'console.error("boom");\nprocess.exit(4);',
+      },
+      context,
+    );
+    assert.equal(failResult.isError, true);
+    assert.match(failResult.output, /exit code: 4/);
+    assert.match(failResult.output, /boom/);
+
+    // PowerShell script when available
+    if (detectScriptRuntime("powershell") !== undefined) {
+      const psResult = await executeTool(
+        "run_snippet",
+        {
+          language: "powershell",
+          content: [
+            "$items = @('alpha', 'café')",
+            "foreach ($item in $items) { Write-Output \"item:$item\" }",
+          ].join("\n"),
+        },
+        context,
+      );
+      assert.equal(psResult.isError, false, psResult.output);
+      assert.match(psResult.output, /item:alpha/);
+      assert.match(psResult.output, /item:café/);
+
+      // Non-zero native exit code inside a PowerShell script must propagate as failure
+      const psFail = await executeTool(
+        "run_snippet",
+        {
+          language: "powershell",
+          content: `& "${process.execPath}" -e "process.exit(7)"`,
+        },
+        context,
+      );
+      assert.equal(psFail.isError, true, psFail.output);
+      assert.match(psFail.output, /exit code: 7/);
+
+      // A failed native command followed by recovery succeeds cleanly
+      const psRecovered = await executeTool(
+        "run_snippet",
+        {
+          language: "powershell",
+          content: [
+            `& "${process.execPath}" -e "process.exit(7)"`,
+            'Write-Output "recovered"',
+          ].join("\n"),
+        },
+        context,
+      );
+      assert.equal(psRecovered.isError, false, psRecovered.output);
+      assert.match(psRecovered.output, /recovered/);
+    }
+
+    // Bash script when available (including CRLF normalization)
+    if (detectScriptRuntime("bash") !== undefined) {
+      const bashResult = await executeTool(
+        "run_snippet",
+        {
+          language: "bash",
+          content: "x=hello\r\necho \"$x world\"\r\n",
+        },
+        context,
+      );
+      assert.equal(bashResult.isError, false, bashResult.output);
+      assert.match(bashResult.output, /hello world/);
+    }
+
+    // Timeout and abort handling
+    const timedOut = await executeTool(
+      "run_snippet",
+      {
+        language: "node",
+        content: "setTimeout(() => {}, 10000);",
+        timeout_ms: 1000,
+      },
+      context,
+    );
+    assert.equal(timedOut.isError, true);
+    assert.match(timedOut.output, /timed out after 1000 ms/);
+
+    const controller = new AbortController();
+    const abortedPromise = executeTool(
+      "run_snippet",
+      {
+        language: "node",
+        content: "setTimeout(() => {}, 10000);",
+        timeout_ms: 5000,
+      },
+      contextFor(workspace, config, controller.signal),
+    );
+    setTimeout(() => controller.abort(), 150);
+    await assert.rejects(abortedPromise, (error) => error?.name === "AbortError");
+
+    // System prompt mentions run_snippet, available languages, and reuse guidance unless disabled (both default and override)
+    const promptWithTool = buildSystemPrompt(workspace);
+    assert.match(promptWithTool, /run_snippet runs one-off multi-line code snippets/);
+    assert.match(promptWithTool, /available languages:.*node/);
+    assert.match(promptWithTool, /write a normal file instead/);
+    const overridePrompt = buildSystemPrompt(workspace, { mode: "override", text: "Custom base." });
+    assert.match(overridePrompt, /One-off snippet languages \(run_snippet\):.*node/);
+    assert.match(overridePrompt, /write a normal file instead/);
+    const promptWithoutTool = buildSystemPrompt(workspace, undefined, { disabledTools: ["run_snippet"] });
+    assert.doesNotMatch(promptWithoutTool, /run_snippet runs one-off multi-line code snippets/);
   } finally {
     removeDir(root);
     removeDir(dataDir);

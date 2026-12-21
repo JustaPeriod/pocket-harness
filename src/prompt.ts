@@ -6,7 +6,7 @@ import {
   discoverSkills,
   type SkillInfo,
 } from "./extensibility.js";
-import type { ShellInfo } from "./shell.js";
+import { listAvailableScriptLanguages, type ShellInfo } from "./shell.js";
 import type { ClientSystemPrompt } from "./types.js";
 import { detectShell } from "./tools.js";
 import type { Workspace } from "./workspace.js";
@@ -201,6 +201,7 @@ export function buildSystemPrompt(
     options?.onInstructionPaths,
   );
   const disabledTools = new Set(options?.disabledTools ?? []);
+  const scriptLanguages = disabledTools.has("run_snippet") ? [] : listAvailableScriptLanguages();
   const skillsStarted = performance.now();
   const skills = disabledTools.has("skill") ? [] : discoverSkills(workspace.roots);
   options?.onSkills?.(skills);
@@ -218,6 +219,11 @@ export function buildSystemPrompt(
     "- Additional tools from connected T3 Code or MCP servers, when present, appear in the same tool list.",
     `- shell runs non-interactive commands in ${shell.label}, starting in ${workspace.cwd}. Pass timeout_ms for slow commands, or background: true for long-running or parallel commands (manage them with job_wait, job_output, job_kill, and job_list).`,
     ...(shellNote === undefined ? [] : [`- ${shellNote}`]),
+    ...(scriptLanguages.length > 0
+      ? [
+          `- run_snippet runs one-off multi-line code snippets outside the workspace (available languages: ${scriptLanguages.join(", ")}), avoiding shell quoting issues. For scripts you plan to reuse or iterate on, write a normal file instead.`,
+        ]
+      : []),
     ...(fullAccess
       ? [
           `- File tools have full access outside the workspace roots (default roots: ${roots}). Paths are absolute or relative to ${workspace.cwd}.`,
@@ -248,6 +254,11 @@ export function buildSystemPrompt(
           `Platform: ${platform}`,
           `Shell: ${shell.label}`,
           ...(shellNote === undefined ? [] : [shellNote]),
+          ...(scriptLanguages.length > 0
+            ? [
+                `One-off snippet languages (run_snippet): ${scriptLanguages.join(", ")} (write a normal file instead for scripts you plan to reuse)`,
+              ]
+            : []),
           `Workspace roots: ${roots}`,
           ...(fullAccess
             ? ["Access mode: full access (file tools may access paths outside workspace roots without permission prompts)"]

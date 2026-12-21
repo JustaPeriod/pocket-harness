@@ -112,6 +112,40 @@ export interface CliHostOptions {
   dataDir?: string;
 }
 
+function sanitizeForTerminal(text: string): string {
+  return text
+    .replace(/\r\n/gu, "\n")
+    .replace(
+      /[\x00-\x08\x0b-\x1f\x7f-\x9f]/gu,
+      (ch) => `\\x${ch.charCodeAt(0).toString(16).padStart(2, "0")}`,
+    );
+}
+
+function sliceCodePointSafe(text: string, start: number, end: number): number {
+  let boundary = Math.min(end, text.length);
+  if (boundary > start && boundary < text.length) {
+    const code = text.charCodeAt(boundary - 1);
+    // Avoid splitting a UTF-16 surrogate pair.
+    if (code >= 0xd800 && code <= 0xdbff) {
+      boundary -= 1;
+    }
+  }
+  return boundary;
+}
+
+function clipPreviewLine(line: string, maxChars = 240): string {
+  if (line.length <= maxChars) return line;
+  const half = Math.floor(maxChars / 2);
+  const headEnd = sliceCodePointSafe(line, 0, half);
+  let tailStart = line.length - half;
+  if (tailStart > 0 && tailStart < line.length) {
+    const code = line.charCodeAt(tailStart);
+    if (code >= 0xdc00 && code <= 0xdfff) tailStart += 1;
+  }
+  const omitted = tailStart - headEnd;
+  return `${line.slice(0, headEnd)} ... (${omitted} chars omitted) ... ${line.slice(tailStart)}`;
+}
+
 export class CliHost implements AgentHost {
   private lastOutputEndedWithNewline = true;
   private readonly toolTitles = new Map<string, string>();
@@ -295,8 +329,8 @@ export class CliHost implements AgentHost {
         return;
       case "tool_call":
         this.ensureOutputLineClosed();
-        this.toolTitles.set(event.toolCallId, event.title);
-        process.stderr.write(`  [${event.kind}] ${event.title}\n`);
+        this.toolTitles.set(event.toolCallId, sanitizeForTerminal(event.title).replace(/\n/gu, " "));
+        process.stderr.write(`  [${event.kind}] ${this.toolTitles.get(event.toolCallId)}\n`);
         return;
       case "tool_call_update": {
         if (event.status === "failed") {
@@ -416,12 +450,13 @@ export class CliHost implements AgentHost {
     signal: AbortSignal,
   ): Promise<PermissionOutcome> {
     if (signal.aborted) return "cancelled";
+    const safeTitle = sanitizeForTerminal(request.title).replace(/\n/gu, " ");
     const explicitApproval =
       request.explicitApproval === true || request.name === "workspace_extensions";
     if (this.autoApprove && !explicitApproval) {
       if (this.idlePromptController === undefined) {
         this.ensureOutputLineClosed();
-        process.stderr.write(`  [auto-approved] ${request.title}\n`);
+        process.stderr.write(`  [auto-approved] ${safeTitle}\n`);
       }
       return "allow";
     }
@@ -429,8 +464,8 @@ export class CliHost implements AgentHost {
       this.ensureOutputLineClosed();
       process.stderr.write(
         explicitApproval
-          ? `  [denied: explicit approval required; add folder to trustedExtensionDirs] ${request.title}\n`
-          : `  [denied: non-interactive] ${request.title}\n`,
+          ? `  [denied: explicit approval required; add folder to trustedExtensionDirs] ${safeTitle}\n`
+          : `  [denied: non-interactive] ${safeTitle}\n`,
       );
       return "deny";
     }
@@ -438,10 +473,96 @@ export class CliHost implements AgentHost {
       async () => {
         if (signal.aborted) return "cancelled";
         this.ensureOutputLineClosed();
-        const answer = await this.askLine(`Allow ${request.title}? [y/N] `, signal);
-        if (answer === "__ABORT__" || answer === "__NO_TERMINAL__" || signal.aborted) return "cancelled";
-        const normalized = answer.trim().toLowerCase();
-        return normalized === "y" || normalized === "yes" ? "allow" : "deny";
+        let scriptLines: string[] | undefined;
+        let scriptTruncated = false;
+        if (
+          request.name === "run_snippet" &&
+          request.rawInput !== null &&
+          typeof request.rawInput === "object" &&
+          typeof (request.rawInput as { content?: unknown }).content === "string"
+        ) {
+          const safeContent = sanitizeForTerminal((request.rawInput as { content: string }).content);
+          scriptLines = safeContent.split("\n");
+          const hasOversizedLine = scriptLines.some((line) => line.length > 240);
+          if (scriptLines.length > 80 || safeContent.length > 8_000 || hasOversizedLine) {
+            scriptTruncated = true;
+            const headLines = scriptLines.slice(0, 40).map((line) => clipPreviewLine(line));
+            const tailLines =
+              scriptLines.length > 80
+                ? scriptLines.slice(-40).map((line) => clipPreviewLine(line))
+                : scriptLines.slice(40).map((line) => clipPreviewLine(line));
+            const omittedLines = Math.max(0, scriptLines.length - 80);
+            const middle = omittedLines > 0 ? `\n... (${omittedLines} lines omitted) ...\n` : "\n";
+            const body = tailLines.length > 0 ? `${headLines.join("\n")}${middle}${tailLines.join("\n")}` : headLines.join("\n");
+            process.stderr.write(
+              `--- snippet preview (${scriptLines.length} ${scriptLines.length === 1 ? "line" : "lines"}, ${safeContent.length} chars) ---\n${body}\n--- end snippet preview ---\n`,
+            );
+          } else {
+            process.stderr.write(
+              `--- snippet ---\n${safeContent}${safeContent.endsWith("\n") ? "" : "\n"}--- end snippet ---\n`,
+            );
+          }
+        }
+        while (true) {
+          const promptLabel = scriptTruncated
+            ? `Allow ${safeTitle}? [y/N/v(iew full snippet)] `
+            : `Allow ${safeTitle}? [y/N] `;
+          const answer = await this.askLine(promptLabel, signal);
+          if (answer === "__ABORT__" || answer === "__NO_TERMINAL__" || signal.aborted) return "cancelled";
+          const normalized = answer.trim().toLowerCase();
+          if (scriptTruncated && (normalized === "v" || normalized === "view")) {
+            const maxLinesPerPage = 60;
+            const maxCharsPerPage = 4_000;
+            let lineIndex = 0;
+            let charOffset = 0;
+            while (lineIndex < scriptLines!.length) {
+              let linesShown = 0;
+              let charsShown = 0;
+              let output = "";
+              while (lineIndex < scriptLines!.length && linesShown < maxLinesPerPage && charsShown < maxCharsPerPage) {
+                const line = scriptLines![lineIndex]!;
+                const remaining = line.length - charOffset;
+                const budget = Math.max(1, maxCharsPerPage - charsShown);
+                if (remaining <= budget) {
+                  output += line.slice(charOffset);
+                  if (lineIndex + 1 < scriptLines!.length) output += "\n";
+                  charsShown += remaining + 1;
+                  linesShown += 1;
+                  lineIndex += 1;
+                  charOffset = 0;
+                } else {
+                  const end = sliceCodePointSafe(line, charOffset, charOffset + budget);
+                  const stepEnd = end > charOffset ? end : Math.min(line.length, charOffset + 2);
+                  output += line.slice(charOffset, stepEnd);
+                  charsShown += stepEnd - charOffset;
+                  charOffset = stepEnd;
+                  if (charOffset >= line.length) {
+                    if (lineIndex + 1 < scriptLines!.length) output += "\n";
+                    lineIndex += 1;
+                    charOffset = 0;
+                    linesShown += 1;
+                  }
+                  break;
+                }
+              }
+              process.stderr.write(output.endsWith("\n") ? output : `${output}\n`);
+              if (lineIndex < scriptLines!.length) {
+                const position =
+                  charOffset > 0
+                    ? `line ${lineIndex + 1} of ${scriptLines!.length} (char ${charOffset}/${scriptLines![lineIndex]!.length})`
+                    : `up to line ${lineIndex} of ${scriptLines!.length}`;
+                const more = await this.askLine(
+                  `-- ${position} (Enter for more, q to stop) -- `,
+                  signal,
+                );
+                if (more === "__ABORT__" || more === "__NO_TERMINAL__" || signal.aborted) return "cancelled";
+                if (more.trim().toLowerCase() === "q") break;
+              }
+            }
+            continue;
+          }
+          return normalized === "y" || normalized === "yes" ? "allow" : "deny";
+        }
       },
       signal,
       "cancelled",
