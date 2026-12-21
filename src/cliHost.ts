@@ -302,6 +302,15 @@ export class CliHost implements AgentHost {
         if (event.status === "failed") {
           const title = this.toolTitles.get(event.toolCallId) ?? "tool";
           process.stderr.write(`  [failed] ${title}\n`);
+          const detailText = event.content
+            ?.find(
+              (item): item is { type: "content"; content: { type: "text"; text: string } } =>
+                item.type === "content" && item.content.type === "text",
+            )
+            ?.content.text;
+          if (detailText !== undefined && detailText.includes("Partial rollback warning")) {
+            process.stderr.write(`  [warning] ${detailText}\n`);
+          }
           return;
         }
         if (

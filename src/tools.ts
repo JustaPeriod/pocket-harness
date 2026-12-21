@@ -1196,13 +1196,17 @@ function isBinary(buffer: Buffer): boolean {
   return buffer.includes(0);
 }
 
-async function readTextFileIfPresent(filePath: string): Promise<string | null> {
+async function readExistingSnapshotIfPresent(
+  filePath: string,
+): Promise<{ text: string | null; bytes: Buffer } | null> {
   try {
     const stat = await fs.promises.stat(filePath);
     if (!stat.isFile() || stat.size > MAX_EDIT_FILE_BYTES) return null;
     const buffer = await fs.promises.readFile(filePath);
-    if (isBinary(buffer)) return null;
-    return buffer.toString("utf8");
+    return {
+      text: isBinary(buffer) ? null : buffer.toString("utf8"),
+      bytes: buffer,
+    };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
@@ -2528,10 +2532,159 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
   };
 }
 
+const WINDOWS_RETRYABLE_FS_CODES = new Set(["EPERM", "EBUSY", "EACCES", "UNKNOWN"]);
+const WINDOWS_USER_MAPPED_SECTION_ERRNO = -4094;
+const WINDOWS_RENAME_RETRY_DELAYS_MS = [40, 80, 160, 320, 640] as const;
+
+function isWindowsLockError(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  const err = error as NodeJS.ErrnoException;
+  return (
+    (typeof err.code === "string" && WINDOWS_RETRYABLE_FS_CODES.has(err.code)) ||
+    err.errno === WINDOWS_USER_MAPPED_SECTION_ERRNO
+  );
+}
+
+function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortError());
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function verifyTargetUnchanged(
+  targetPath: string,
+  expectedOriginal: Buffer | string | null,
+): Promise<void> {
+  if (expectedOriginal === null) {
+    const exists = await fs.promises.stat(targetPath).then(
+      () => true,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return false;
+        throw error;
+      },
+    );
+    if (exists) {
+      throw new Error(
+        `Aborted retry for ${targetPath}: the file was created by another process while waiting for the lock.`,
+      );
+    }
+    return;
+  }
+  let current: Buffer;
+  try {
+    current = await fs.promises.readFile(targetPath);
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    if (err.code === "ENOENT") {
+      throw new Error(
+        `Aborted retry for ${targetPath}: the file was removed by another process while waiting for the lock.`,
+      );
+    }
+    throw error;
+  }
+  const expectedBytes = Buffer.isBuffer(expectedOriginal)
+    ? expectedOriginal
+    : Buffer.from(expectedOriginal, "utf8");
+  if (!current.equals(expectedBytes)) {
+    throw new Error(
+      `Aborted retry for ${targetPath}: the file was modified by another process while waiting for the lock.`,
+    );
+  }
+}
+
+export async function renameWithWindowsRetry(
+  sourcePath: string,
+  targetPath: string,
+  options: {
+    platform?: NodeJS.Platform;
+    retryDelaysMs?: readonly number[];
+    renameFn?: (from: string, to: string) => Promise<void>;
+    verifyUnchanged?: () => Promise<void>;
+    verifyBeforeFirstAttempt?: boolean;
+    signal?: AbortSignal;
+  } = {},
+): Promise<void> {
+  const platform = options.platform ?? process.platform;
+  const renameFn = options.renameFn ?? ((from, to) => fs.promises.rename(from, to));
+  const retryDelays = platform === "win32" ? (options.retryDelaysMs ?? WINDOWS_RENAME_RETRY_DELAYS_MS) : [];
+  let attempt = 0;
+  while (true) {
+    if (options.signal !== undefined) throwIfAborted(options.signal);
+    try {
+      if ((attempt > 0 || options.verifyBeforeFirstAttempt === true) && options.verifyUnchanged !== undefined) {
+        await options.verifyUnchanged();
+        if (options.signal !== undefined) throwIfAborted(options.signal);
+      }
+      await renameFn(sourcePath, targetPath);
+      return;
+    } catch (error) {
+      if (platform !== "win32" || !isWindowsLockError(error)) {
+        throw error;
+      }
+      if (attempt >= retryDelays.length) {
+        const err = error as NodeJS.ErrnoException;
+        const codeLabel = err.code ?? (err.errno !== undefined ? `errno ${err.errno}` : "unknown error");
+        const wrapped = new Error(
+          `Failed to replace ${targetPath} after ${attempt + 1} attempts (${codeLabel}: ${err.message}). On Windows this usually means another process (such as a test runner, typechecker, or antivirus) has the file open or memory-mapped.`,
+          { cause: error },
+        );
+        throw wrapped;
+      }
+      await sleepMs(retryDelays[attempt]!, options.signal);
+      attempt++;
+    }
+  }
+}
+
+class PartialRollbackError extends Error {
+  override readonly name = "PartialRollbackError";
+}
+
+async function verifyTargetStatUnchanged(
+  targetPath: string,
+  expected: { size: number; mtimeMs: number },
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal !== undefined) throwIfAborted(signal);
+  let current: fs.Stats;
+  try {
+    current = await fs.promises.stat(targetPath);
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    if (err.code === "ENOENT") {
+      throw new Error(
+        `Aborted retry for ${targetPath}: the file was removed by another process while waiting for the lock.`,
+      );
+    }
+    throw error;
+  }
+  if (current.size !== expected.size || current.mtimeMs !== expected.mtimeMs) {
+    throw new Error(
+      `Aborted retry for ${targetPath}: the file was modified by another process while waiting for the lock.`,
+    );
+  }
+}
+
 async function writeTextFileAtomic(
   filePath: string,
   content: string,
   existed: boolean,
+  signal?: AbortSignal,
+  expectedOriginal?: Buffer | string | null,
+  expectedStat?: { size: number; mtimeMs: number },
 ): Promise<void> {
   const directory = path.dirname(filePath);
   await fs.promises.mkdir(directory, { recursive: true });
@@ -2550,7 +2703,16 @@ async function writeTextFileAtomic(
       ...(existingMode === undefined ? {} : { mode: existingMode }),
     });
     if (existingMode !== undefined) await fs.promises.chmod(tempPath, existingMode);
-    await fs.promises.rename(tempPath, filePath);
+    const verifyUnchanged =
+      expectedOriginal !== undefined
+        ? () => verifyTargetUnchanged(filePath, expectedOriginal)
+        : expectedStat !== undefined
+          ? () => verifyTargetStatUnchanged(filePath, expectedStat, signal)
+          : undefined;
+    await renameWithWindowsRetry(tempPath, filePath, {
+      signal,
+      ...(verifyUnchanged === undefined ? {} : { verifyUnchanged }),
+    });
     renamed = true;
   } finally {
     if (!renamed) {
@@ -2565,6 +2727,378 @@ async function writeTextFileAtomic(
   }
 }
 
+function buildBigramCounts(text: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (let index = 0; index + 1 < text.length; index++) {
+    const bigram = text.slice(index, index + 2);
+    counts.set(bigram, (counts.get(bigram) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function diceSimilarity(left: string, right: string): number {
+  if (left === right) return 1;
+  if (left.length === 0 || right.length === 0) return 0;
+  if (left.length === 1 || right.length === 1) {
+    return left.includes(right) || right.includes(left) ? 0.5 : 0;
+  }
+  const leftBigrams = buildBigramCounts(left);
+  let overlap = 0;
+  for (let index = 0; index + 1 < right.length; index++) {
+    const bigram = right.slice(index, index + 2);
+    const remaining = leftBigrams.get(bigram) ?? 0;
+    if (remaining > 0) {
+      overlap++;
+      leftBigrams.set(bigram, remaining - 1);
+    }
+  }
+  return (2 * overlap) / (left.length - 1 + (right.length - 1));
+}
+
+function bigramContainment(needleBigrams: Map<string, number>, needleTotal: number, haystack: string): number {
+  if (needleTotal === 0 || haystack.length < 2) return 0;
+  const remaining = new Map(needleBigrams);
+  let overlap = 0;
+  for (let index = 0; index + 1 < haystack.length; index++) {
+    const bigram = haystack.slice(index, index + 2);
+    const count = remaining.get(bigram) ?? 0;
+    if (count > 0) {
+      overlap++;
+      remaining.set(bigram, count - 1);
+    }
+  }
+  return overlap / needleTotal;
+}
+
+function positionalMatchRatio(left: string, right: string): number {
+  const len = Math.max(left.length, right.length);
+  if (len === 0) return 1;
+  const minLen = Math.min(left.length, right.length);
+  let matches = 0;
+  for (let index = 0; index < minLen; index++) {
+    if (left[index] === right[index]) matches++;
+  }
+  return matches / len;
+}
+
+function windowSimilarity(needle: string, candidate: string): number {
+  return diceSimilarity(needle, candidate) * 0.7 + positionalMatchRatio(needle, candidate) * 0.3;
+}
+
+const MAX_HINT_FILE_CHARS = 2_000_000;
+const MAX_HINT_NEEDLE_CHARS = 20_000;
+const MAX_HINT_TIME_MS = 50;
+const MAX_HINT_SINGLE_LINE_CHARS = 16_000;
+const MAX_HINT_CANDIDATES = 24;
+
+function findBestSubstringWindow(
+  line: string,
+  needle: string,
+  deadline: number,
+): { start: number; score: number } {
+  if (needle.length >= line.length) {
+    return { start: 0, score: diceSimilarity(needle, line) };
+  }
+  const windowLen = needle.length;
+  const maxStart = line.length - windowLen;
+  const step = maxStart > 200 ? Math.max(1, Math.floor(windowLen / 4)) : 1;
+  let bestStart = 0;
+  let bestRank = -1;
+  let iterations = 0;
+  for (let start = 0; start <= maxStart; start += step) {
+    if ((++iterations & 31) === 0 && performance.now() > deadline) break;
+    const rank = windowSimilarity(needle, line.slice(start, start + windowLen));
+    if (rank > bestRank) {
+      bestRank = rank;
+      bestStart = start;
+    }
+  }
+  if (step > 1 && performance.now() <= deadline) {
+    const refineFrom = Math.max(0, bestStart - step);
+    const refineTo = Math.min(maxStart, bestStart + step);
+    for (let start = refineFrom; start <= refineTo; start++) {
+      if ((++iterations & 31) === 0 && performance.now() > deadline) break;
+      const rank = windowSimilarity(needle, line.slice(start, start + windowLen));
+      if (rank > bestRank) {
+        bestRank = rank;
+        bestStart = start;
+      }
+    }
+  }
+  return {
+    start: bestStart,
+    score: diceSimilarity(needle, line.slice(bestStart, bestStart + windowLen)),
+  };
+}
+
+function describeLineEndings(text: string): string {
+  const hasCrlf = text.includes("\r\n");
+  const hasLf = text.replace(/\r\n/gu, "").includes("\n");
+  if (hasCrlf && hasLf) return "mixed CRLF/LF";
+  if (hasCrlf) return "CRLF";
+  if (hasLf) return "LF";
+  return "no line breaks";
+}
+
+function sliceOriginalNormalizedRange(
+  rawText: string,
+  normalizedStart: number,
+  normalizedLength: number,
+): string {
+  let rawStart = 0;
+  let normIndex = 0;
+  while (normIndex < normalizedStart && rawStart < rawText.length) {
+    rawStart += rawText[rawStart] === "\r" && rawText[rawStart + 1] === "\n" ? 2 : 1;
+    normIndex += 1;
+  }
+  let rawEnd = rawStart;
+  let matched = 0;
+  while (matched < normalizedLength && rawEnd < rawText.length) {
+    rawEnd += rawText[rawEnd] === "\r" && rawText[rawEnd + 1] === "\n" ? 2 : 1;
+    matched += 1;
+  }
+  return rawText.slice(rawStart, rawEnd);
+}
+
+function clipDiffSnippet(text: string, diffOffset: number, maxChars = 72): string {
+  if (text.length <= maxChars) return JSON.stringify(text);
+  const half = Math.floor(maxChars / 2);
+  let start = Math.max(0, diffOffset - half);
+  let end = start + maxChars;
+  if (end > text.length) {
+    end = text.length;
+    start = Math.max(0, end - maxChars);
+  }
+  const prefix = start > 0 ? "..." : "";
+  const suffix = end < text.length ? "..." : "";
+  return `${prefix}${JSON.stringify(text.slice(start, end))}${suffix}`;
+}
+
+function scoreLinePair(expected: string, actual: string | undefined): number {
+  if (actual === undefined) return 0;
+  if (expected === actual) return 1;
+  if (expected.trim() === actual.trim()) return 0.92;
+  return diceSimilarity(expected.trim(), actual.trim());
+}
+
+function buildSampleIndices(length: number, maxSamples = 20): number[] {
+  if (length <= maxSamples) {
+    return Array.from({ length }, (_, index) => index);
+  }
+  const indices: number[] = [];
+  const seen = new Set<number>();
+  for (let step = 0; step < maxSamples; step++) {
+    const idx = Math.round((step * (length - 1)) / (maxSamples - 1));
+    if (!seen.has(idx)) {
+      seen.add(idx);
+      indices.push(idx);
+    }
+  }
+  return indices;
+}
+
+export function formatEditNotFoundHint(fileText: string, oldString: string): string | undefined {
+  if (
+    fileText.length === 0 ||
+    oldString.length === 0 ||
+    fileText.length > MAX_HINT_FILE_CHARS ||
+    oldString.length > MAX_HINT_NEEDLE_CHARS
+  ) {
+    return undefined;
+  }
+
+  const deadline = performance.now() + MAX_HINT_TIME_MS;
+
+  const normalizedFile = fileText.replace(/\r\n/gu, "\n");
+  const normalizedOld = oldString.replace(/\r\n/gu, "\n");
+  const normalizedPos = normalizedFile.indexOf(normalizedOld);
+  if (normalizedPos >= 0) {
+    const lineNumber = normalizedFile.slice(0, normalizedPos).split("\n").length;
+    const matchedRegion = sliceOriginalNormalizedRange(fileText, normalizedPos, normalizedOld.length);
+    const regionEndings = describeLineEndings(matchedRegion);
+    const oldEndings = describeLineEndings(oldString);
+    if (regionEndings === oldEndings) {
+      return `Nearest match at line ${lineNumber}: line endings differ within the matched region (both contain ${regionEndings}, but on different lines).`;
+    }
+    return `Nearest match at line ${lineNumber}: line endings differ (file region uses ${regionEndings}, old_string uses ${oldEndings}).`;
+  }
+
+  const fileLines = normalizedFile.split("\n");
+  const needleLines = normalizedOld.split("\n");
+  if (fileLines.length > 25_000) return undefined;
+
+  if (needleLines.length === 1) {
+    const needle = needleLines[0]!;
+    if (needle.trim().length < 3) return undefined;
+    const needleBigrams = buildBigramCounts(needle);
+    const needleTotal = Math.max(0, needle.length - 1);
+    const topCandidates: Array<{ index: number; preScore: number }> = [];
+    for (let index = 0; index < fileLines.length; index++) {
+      if ((index & 63) === 0 && performance.now() > deadline) break;
+      const candidate = fileLines[index]!;
+      if (candidate.length === 0 || candidate.length > MAX_HINT_SINGLE_LINE_CHARS) continue;
+      const preScore =
+        candidate.length > needle.length
+          ? bigramContainment(needleBigrams, needleTotal, candidate)
+          : diceSimilarity(needle, candidate);
+      if (preScore < 0.45) continue;
+      if (topCandidates.length < MAX_HINT_CANDIDATES) {
+        topCandidates.push({ index, preScore });
+        topCandidates.sort((a, b) => b.preScore - a.preScore);
+      } else if (preScore > topCandidates[topCandidates.length - 1]!.preScore) {
+        topCandidates[topCandidates.length - 1] = { index, preScore };
+        topCandidates.sort((a, b) => b.preScore - a.preScore);
+      }
+    }
+
+    let bestLineIndex = -1;
+    let bestStart = 0;
+    let bestScore = 0;
+    for (const { index } of topCandidates) {
+      if (performance.now() > deadline && bestLineIndex >= 0) break;
+      const candidate = fileLines[index]!;
+      if (candidate.length > needle.length) {
+        const window = findBestSubstringWindow(candidate, needle, deadline);
+        if (window.score > bestScore) {
+          bestScore = window.score;
+          bestLineIndex = index;
+          bestStart = window.start;
+        }
+      } else {
+        const score = diceSimilarity(needle, candidate);
+        if (score > bestScore) {
+          bestScore = score;
+          bestLineIndex = index;
+          bestStart = 0;
+        }
+      }
+    }
+    if (bestLineIndex < 0 || bestScore < 0.5) return undefined;
+    const matchedLine = fileLines[bestLineIndex]!;
+    const slice =
+      matchedLine.length > needle.length
+        ? matchedLine.slice(bestStart, bestStart + needle.length)
+        : matchedLine;
+    let diffOffset = 0;
+    const minLen = Math.min(needle.length, slice.length);
+    while (diffOffset < minLen && needle[diffOffset] === slice[diffOffset]) {
+      diffOffset++;
+    }
+    const col = bestStart + diffOffset + 1;
+    return `Nearest match at line ${bestLineIndex + 1}, col ${col}: expected ${clipDiffSnippet(needle, diffOffset)}, found ${clipDiffSnippet(slice, diffOffset)}.`;
+  }
+
+  const hasTrailingEmptyLine = needleLines[needleLines.length - 1] === "";
+  const effectiveNeedleCount = hasTrailingEmptyLine ? needleLines.length - 1 : needleLines.length;
+  if (effectiveNeedleCount === 0 || fileLines.length < effectiveNeedleCount) return undefined;
+
+  // Pick up to 3 distinct non-empty anchor lines (first, longest, last) so changing one line does not discard a match.
+  const anchorOffsets: number[] = [];
+  const addAnchor = (offset: number) => {
+    if (offset >= 0 && offset < effectiveNeedleCount && !anchorOffsets.includes(offset)) {
+      if (needleLines[offset]!.trim().length >= 2) anchorOffsets.push(offset);
+    }
+  };
+  for (let i = 0; i < effectiveNeedleCount; i++) {
+    if (needleLines[i]!.trim().length >= 2) {
+      addAnchor(i);
+      break;
+    }
+  }
+  let longestOffset = -1;
+  let longestLen = 1;
+  for (let i = 0; i < effectiveNeedleCount; i++) {
+    const trimmedLen = needleLines[i]!.trim().length;
+    if (trimmedLen > longestLen) {
+      longestLen = trimmedLen;
+      longestOffset = i;
+    }
+  }
+  addAnchor(longestOffset);
+  for (let i = effectiveNeedleCount - 1; i >= 0; i--) {
+    if (needleLines[i]!.trim().length >= 2) {
+      addAnchor(i);
+      break;
+    }
+  }
+  if (anchorOffsets.length === 0) return undefined;
+
+  const anchors = anchorOffsets.map((offset) => ({
+    offset,
+    trimmed: needleLines[offset]!.trim(),
+  }));
+  const sampleIndices = buildSampleIndices(needleLines.length, 20);
+  const maxWindowStart = fileLines.length - effectiveNeedleCount;
+  const topWindows: Array<{ start: number; sampleScore: number }> = [];
+
+  for (let start = 0; start <= maxWindowStart; start++) {
+    if ((start & 63) === 0 && performance.now() > deadline) break;
+    let anchorMatched = false;
+    for (const anchor of anchors) {
+      const actual = fileLines[start + anchor.offset];
+      if (actual !== undefined && diceSimilarity(anchor.trimmed, actual.trim()) >= 0.4) {
+        anchorMatched = true;
+        break;
+      }
+    }
+    if (!anchorMatched) continue;
+    let total = 0;
+    for (const offset of sampleIndices) {
+      total += scoreLinePair(needleLines[offset]!, fileLines[start + offset]);
+    }
+    const sampleScore = total / sampleIndices.length;
+    if (sampleScore < 0.45) continue;
+    if (topWindows.length < MAX_HINT_CANDIDATES) {
+      topWindows.push({ start, sampleScore });
+      topWindows.sort((a, b) => b.sampleScore - a.sampleScore);
+    } else if (sampleScore > topWindows[topWindows.length - 1]!.sampleScore) {
+      topWindows[topWindows.length - 1] = { start, sampleScore };
+      topWindows.sort((a, b) => b.sampleScore - a.sampleScore);
+    }
+  }
+
+  let bestWindowStart = -1;
+  let bestScore = 0;
+  for (const candidate of topWindows) {
+    if (performance.now() > deadline && bestWindowStart >= 0) break;
+    let fullScore: number;
+    if (sampleIndices.length === needleLines.length) {
+      fullScore = candidate.sampleScore;
+    } else {
+      let total = 0;
+      for (let offset = 0; offset < needleLines.length; offset++) {
+        total += scoreLinePair(needleLines[offset]!, fileLines[candidate.start + offset]);
+      }
+      fullScore = total / needleLines.length;
+    }
+    if (fullScore > bestScore) {
+      bestScore = fullScore;
+      bestWindowStart = candidate.start;
+    }
+  }
+  if (bestWindowStart < 0 || bestScore < 0.5) return undefined;
+
+  for (let offset = 0; offset < needleLines.length; offset++) {
+    const expected = needleLines[offset]!;
+    const actual = fileLines[bestWindowStart + offset];
+    if (actual === undefined) {
+      if (hasTrailingEmptyLine && offset === needleLines.length - 1) {
+        return `Nearest match at line ${bestWindowStart + 1}: old_string has an extra trailing newline not present at end of file.`;
+      }
+      return `Nearest match at line ${bestWindowStart + offset + 1}: file ends before expected ${clipDiffSnippet(expected, 0)}.`;
+    }
+    if (expected !== actual) {
+      let diffOffset = 0;
+      const minLen = Math.min(expected.length, actual.length);
+      while (diffOffset < minLen && expected[diffOffset] === actual[diffOffset]) {
+        diffOffset++;
+      }
+      return `Nearest match at line ${bestWindowStart + offset + 1}, col ${diffOffset + 1}: expected ${clipDiffSnippet(expected, diffOffset)}, found ${clipDiffSnippet(actual, diffOffset)}.`;
+    }
+  }
+  return undefined;
+}
+
 async function toolWriteFile(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
   const inputPath = requiredString(args, "path");
   const content = requiredString(args, "content");
@@ -2576,8 +3110,21 @@ async function toolWriteFile(args: Record<string, unknown>, context: ToolContext
     throw error;
   });
   if (existingStat?.isDirectory()) throw new Error(`${display} is a directory.`);
-  const oldText = existingStat === null ? null : await readTextFileIfPresent(filePath);
-  await writeTextFileAtomic(filePath, content, existingStat !== null);
+  const snapshot = existingStat === null ? null : await readExistingSnapshotIfPresent(filePath);
+  const oldText = snapshot?.text ?? null;
+  const expectedOriginal = existingStat === null ? null : snapshot?.bytes;
+  const expectedStat =
+    existingStat !== null && snapshot === null
+      ? { size: existingStat.size, mtimeMs: existingStat.mtimeMs }
+      : undefined;
+  await writeTextFileAtomic(
+    filePath,
+    content,
+    existingStat !== null,
+    context.signal,
+    expectedOriginal,
+    expectedStat,
+  );
   const bytes = Buffer.byteLength(content, "utf8");
   const diffContent = makeDiffContent(filePath, oldText, content);
   return {
@@ -2616,7 +3163,12 @@ async function toolEditFile(args: Record<string, unknown>, context: ToolContext)
     fromIndex = found + oldString.length;
   }
   if (positions.length === 0) {
-    throw new Error(`old_string was not found in ${display}.`);
+    const hint = formatEditNotFoundHint(oldText, oldString);
+    throw new Error(
+      hint === undefined
+        ? `old_string was not found in ${display}.`
+        : `old_string was not found in ${display}. ${hint}`,
+    );
   }
   if (positions.length > 1 && !replaceAll) {
     throw new Error(
@@ -2630,7 +3182,7 @@ async function toolEditFile(args: Record<string, unknown>, context: ToolContext)
     const at = positions[0]!;
     newText = `${oldText.slice(0, at)}${newString}${oldText.slice(at + oldString.length)}`;
   }
-  await writeTextFileAtomic(filePath, newText, true);
+  await writeTextFileAtomic(filePath, newText, true, context.signal, buffer);
   const replacements = replaceAll ? positions.length : 1;
   const diffContent = makeDiffContent(filePath, oldText, newText);
   return {
@@ -2869,13 +3421,17 @@ function applyPatchHunksToText(
 interface PendingFileWrite {
   filePath: string;
   original: string;
+  originalBytes?: Buffer;
   existed: boolean;
   text: string;
   deleted: boolean;
   replacements: number;
 }
 
-async function readExistingTextFile(filePath: string, displayPath: string): Promise<string> {
+async function readExistingTextFile(
+  filePath: string,
+  displayPath: string,
+): Promise<{ text: string; bytes: Buffer }> {
   let stat: fs.Stats;
   let buffer: Buffer;
   try {
@@ -2894,7 +3450,7 @@ async function readExistingTextFile(filePath: string, displayPath: string): Prom
     throw error;
   }
   if (isBinary(buffer)) throw new Error(`${displayPath} looks like a binary file.`);
-  return buffer.toString("utf8");
+  return { text: buffer.toString("utf8"), bytes: buffer };
 }
 
 function buildBatchResult(
@@ -2921,7 +3477,10 @@ function buildBatchResult(
   };
 }
 
-async function commitPendingWrites(pending: readonly PendingFileWrite[]): Promise<void> {
+async function commitPendingWrites(
+  pending: readonly PendingFileWrite[],
+  signal?: AbortSignal,
+): Promise<void> {
   interface StagedWrite {
     file: PendingFileWrite;
     tempPath?: string;
@@ -2974,7 +3533,13 @@ async function commitPendingWrites(pending: readonly PendingFileWrite[]): Promis
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
       } else {
-        await fs.promises.rename(entry.tempPath!, entry.file.filePath);
+        const expectedOriginal = entry.file.existed
+          ? (entry.file.originalBytes ?? entry.file.original)
+          : null;
+        await renameWithWindowsRetry(entry.tempPath!, entry.file.filePath, {
+          signal,
+          verifyUnchanged: () => verifyTargetUnchanged(entry.file.filePath, expectedOriginal),
+        });
         entry.tempPath = undefined;
       }
       committedCount += 1;
@@ -2989,28 +3554,81 @@ async function commitPendingWrites(pending: readonly PendingFileWrite[]): Promis
     }
     return;
   } catch (error) {
+    const preservedBackups = new Set<string>();
+    const rollbackFailures: string[] = [];
     for (let index = committedCount - 1; index >= 0; index--) {
       const entry = staged[index]!;
       if (entry.file.existed) {
         const backupPath = entry.backupPath;
         if (backupPath !== undefined) {
+          const expectedDuringRollback = entry.file.deleted ? null : entry.file.text;
+          const verifyRollbackTarget = () =>
+            verifyTargetUnchanged(entry.file.filePath, expectedDuringRollback);
           try {
-            await fs.promises.rename(backupPath, entry.file.filePath);
+            await renameWithWindowsRetry(backupPath, entry.file.filePath, {
+              verifyUnchanged: verifyRollbackTarget,
+              verifyBeforeFirstAttempt: true,
+            });
             entry.backupPath = undefined;
-          } catch {
-            try {
-              await fs.promises.copyFile(backupPath, entry.file.filePath);
-            } catch {
-              // Best-effort rollback; keep the original error below.
+          } catch (rollbackError) {
+            const concurrentChange =
+              rollbackError instanceof Error &&
+              rollbackError.message.startsWith("Aborted retry for ");
+            if (concurrentChange) {
+              preservedBackups.add(backupPath);
+              rollbackFailures.push(
+                `${entry.file.filePath} (skipped rollback because file changed concurrently; backup preserved at ${backupPath})`,
+              );
+            } else {
+              try {
+                await verifyRollbackTarget();
+                await fs.promises.copyFile(backupPath, entry.file.filePath);
+              } catch {
+                // Preserve the backup file so the original contents are not lost if rollback fails.
+                preservedBackups.add(backupPath);
+                rollbackFailures.push(
+                  `${entry.file.filePath} (rollback failed; backup preserved at ${backupPath})`,
+                );
+              }
             }
           }
         }
       } else {
         try {
-          await fs.promises.unlink(entry.file.filePath);
+          await renameWithWindowsRetry(entry.file.filePath, entry.file.filePath, {
+            verifyUnchanged: async () => {
+              let current: Buffer;
+              try {
+                current = await fs.promises.readFile(entry.file.filePath);
+              } catch (readErr) {
+                if ((readErr as NodeJS.ErrnoException).code === "ENOENT") return;
+                throw readErr;
+              }
+              if (!current.equals(Buffer.from(entry.file.text, "utf8"))) {
+                throw new Error(
+                  `Aborted retry for ${entry.file.filePath}: the file was modified by another process while waiting for the lock.`,
+                );
+              }
+            },
+            verifyBeforeFirstAttempt: true,
+            renameFn: async () => {
+              try {
+                await fs.promises.unlink(entry.file.filePath);
+              } catch (unlinkErr) {
+                if ((unlinkErr as NodeJS.ErrnoException).code !== "ENOENT") throw unlinkErr;
+              }
+            },
+          });
         } catch (unlinkError) {
-          if ((unlinkError as NodeJS.ErrnoException).code !== "ENOENT") {
-            // Best-effort rollback; keep the original error below.
+          const concurrentChange =
+            unlinkError instanceof Error &&
+            unlinkError.message.startsWith("Aborted retry for ");
+          if (concurrentChange) {
+            rollbackFailures.push(
+              `${entry.file.filePath} (skipped removing newly created file because it changed concurrently)`,
+            );
+          } else if ((unlinkError as NodeJS.ErrnoException).code !== "ENOENT") {
+            rollbackFailures.push(`${entry.file.filePath} (could not remove newly created file during rollback)`);
           }
         }
       }
@@ -3018,10 +3636,18 @@ async function commitPendingWrites(pending: readonly PendingFileWrite[]): Promis
     for (const entry of staged) {
       try {
         await removeIfPresent(entry.tempPath);
-        await removeIfPresent(entry.backupPath);
+        if (entry.backupPath === undefined || !preservedBackups.has(entry.backupPath)) {
+          await removeIfPresent(entry.backupPath);
+        }
       } catch {
         // Best-effort cleanup; keep the original error below.
       }
+    }
+    if (rollbackFailures.length > 0) {
+      throw new PartialRollbackError(
+        `${errorMessage(error)} Partial rollback warning — could not restore: ${rollbackFailures.join("; ")}.`,
+        { cause: error },
+      );
     }
     throw error;
   }
@@ -3037,10 +3663,11 @@ async function toolEditBatch(args: Record<string, unknown>, context: ToolContext
     const displayPath = context.workspace.display(filePath);
     let file = pending.get(filePath);
     if (file === undefined) {
-      const original = await readExistingTextFile(filePath, displayPath);
+      const { text: original, bytes: originalBytes } = await readExistingTextFile(filePath, displayPath);
       file = {
         filePath,
         original,
+        originalBytes,
         existed: true,
         text: original,
         deleted: false,
@@ -3057,8 +3684,11 @@ async function toolEditBatch(args: Record<string, unknown>, context: ToolContext
       fromIndex = found + edit.oldString.length;
     }
     if (positions.length === 0) {
+      const hint = formatEditNotFoundHint(file.text, edit.oldString);
       throw new Error(
-        `Edit ${index + 1} failed: old_string was not found in ${displayPath}.`,
+        hint === undefined
+          ? `Edit ${index + 1} failed: old_string was not found in ${displayPath}.`
+          : `Edit ${index + 1} failed: old_string was not found in ${displayPath}. ${hint}`,
       );
     }
     if (positions.length > 1 && !edit.replaceAll) {
@@ -3074,7 +3704,7 @@ async function toolEditBatch(args: Record<string, unknown>, context: ToolContext
     totalReplacements += replacements;
   }
   const files = [...pending.values()];
-  await commitPendingWrites(files);
+  await commitPendingWrites(files, context.signal);
   return buildBatchResult(
     context,
     files,
@@ -3119,13 +3749,16 @@ async function toolApplyPatch(args: Record<string, unknown>, context: ToolContex
     const creating = filePatch.oldPath === null;
     const deleting = filePatch.newPath === null;
     let original = "";
+    let originalBytes: Buffer | undefined;
     let existed = false;
     if (creating) {
       if (fs.existsSync(filePath)) {
         throw new Error(`Patch cannot create ${displayPath}: the file already exists.`);
       }
     } else {
-      original = await readExistingTextFile(filePath, displayPath);
+      const read = await readExistingTextFile(filePath, displayPath);
+      original = read.text;
+      originalBytes = read.bytes;
       existed = true;
     }
     let text = applyPatchHunksToText(displayPath, original, filePatch.hunks);
@@ -3138,6 +3771,7 @@ async function toolApplyPatch(args: Record<string, unknown>, context: ToolContex
     pending.set(filePath, {
       filePath,
       original,
+      ...(originalBytes === undefined ? {} : { originalBytes }),
       existed,
       text,
       deleted: deleting,
@@ -3145,7 +3779,7 @@ async function toolApplyPatch(args: Record<string, unknown>, context: ToolContex
     });
   }
   const fileList = [...pending.values()];
-  await commitPendingWrites(fileList);
+  await commitPendingWrites(fileList, context.signal);
   return buildBatchResult(
     context,
     fileList,
@@ -4874,7 +5508,12 @@ export async function executeTool(
         throw new ToolInputError(`Unknown tool "${name}".`);
     }
   } catch (error) {
-    if (context.signal.aborted) throw abortError();
+    if (context.signal.aborted) {
+      if (error instanceof PartialRollbackError) {
+        throw abortError(error.message);
+      }
+      throw abortError();
+    }
     return readError(errorMessage(error));
   }
 }

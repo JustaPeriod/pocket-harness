@@ -1,10 +1,10 @@
-export function abortError(): Error {
-  const error = new Error("Aborted");
+export function abortError(message = "Aborted"): Error {
+  const error = new Error(message);
   error.name = "AbortError";
   return error;
 }
 
-export function isAbortError(error: unknown): boolean {
+export function isAbortError(error: unknown): error is Error {
   return error instanceof Error && error.name === "AbortError";
 }
 

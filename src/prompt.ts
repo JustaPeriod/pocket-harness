@@ -6,6 +6,7 @@ import {
   discoverSkills,
   type SkillInfo,
 } from "./extensibility.js";
+import type { ShellInfo } from "./shell.js";
 import type { ClientSystemPrompt } from "./types.js";
 import { detectShell } from "./tools.js";
 import type { Workspace } from "./workspace.js";
@@ -175,6 +176,14 @@ function formatSkillIndex(skills: readonly SkillInfo[]): string[] {
   );
 }
 
+export function formatShellEnvironmentNote(shell: ShellInfo): string | undefined {
+  if (shell.kind !== "powershell") return undefined;
+  if (shell.label.includes("PowerShell 7")) {
+    return "PowerShell 7 notes: use PowerShell syntax (not bash heredocs or bash for-in loops; use foreach ($x in ...) and here-strings @' ... '@). Unix utilities like grep/sed/awk are not installed by default; prefer read_file/search_files/glob, or use cmd /c when needed. Avoid deeply nested quotes in inline commands.";
+  }
+  return "Windows PowerShell notes: use PowerShell syntax (no bash heredocs, no &&/|| operators; use foreach ($x in ...) and here-strings @' ... '@). Unix utilities like grep/sed/awk are not installed by default; prefer read_file/search_files/glob, or use cmd /c when needed. Avoid deeply nested quotes in inline commands.";
+}
+
 export function buildSystemPrompt(
   workspace: Workspace,
   clientPrompt?: ClientSystemPrompt,
@@ -182,6 +191,7 @@ export function buildSystemPrompt(
 ): string {
   const started = performance.now();
   const shell = detectShell();
+  const shellNote = formatShellEnvironmentNote(shell);
   options?.debug?.(`Performance: shell detection duration_ms=${Math.round(performance.now() - started)}`);
   const roots = workspace.roots.join(", ");
   const platform = `${process.platform} (${process.arch})`;
@@ -207,6 +217,7 @@ export function buildSystemPrompt(
     "- glob and search_files honor .gitignore rules.",
     "- Additional tools from connected T3 Code or MCP servers, when present, appear in the same tool list.",
     `- shell runs non-interactive commands in ${shell.label}, starting in ${workspace.cwd}. Pass timeout_ms for slow commands, or background: true for long-running or parallel commands (manage them with job_wait, job_output, job_kill, and job_list).`,
+    ...(shellNote === undefined ? [] : [`- ${shellNote}`]),
     ...(fullAccess
       ? [
           `- File tools have full access outside the workspace roots (default roots: ${roots}). Paths are absolute or relative to ${workspace.cwd}.`,
@@ -236,6 +247,7 @@ export function buildSystemPrompt(
           `Working directory: ${workspace.cwd}`,
           `Platform: ${platform}`,
           `Shell: ${shell.label}`,
+          ...(shellNote === undefined ? [] : [shellNote]),
           `Workspace roots: ${roots}`,
           ...(fullAccess
             ? ["Access mode: full access (file tools may access paths outside workspace roots without permission prompts)"]

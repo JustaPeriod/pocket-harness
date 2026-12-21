@@ -1804,8 +1804,12 @@ export class HarnessCore {
               return { output: error.output, images: [], cancelled: true };
             }
             if (callSignal.aborted) {
+              const detail =
+                isAbortError(error) && error.message.length > 0 && error.message !== "Aborted"
+                  ? ` ${error.message}`
+                  : "";
               return {
-                output: "Error: Cancelled by the user before this tool completed.",
+                output: `Error: Cancelled by the user before this tool completed.${detail}`,
                 images: [],
                 cancelled: true,
               };
@@ -3883,13 +3887,15 @@ export class HarnessCore {
         : output;
     } catch (error) {
       if (signal.aborted) {
+        const detailedAbort =
+          isAbortError(error) && error.message.length > 0 && error.message !== "Aborted";
         await host.emit({
           type: "tool_call_update",
           toolCallId: call.id,
           status: "failed",
-          content: textUpdate("Cancelled."),
+          content: textUpdate(detailedAbort ? `Cancelled. ${error.message}` : "Cancelled."),
         });
-        throw abortError();
+        throw abortError(detailedAbort ? error.message : "Aborted");
       }
       const message = errorMessage(error);
       await host.emit({
@@ -4784,13 +4790,15 @@ export class HarnessCore {
       });
     } catch (error) {
       if (signal.aborted) {
+        const detailedAbort =
+          isAbortError(error) && error.message.length > 0 && error.message !== "Aborted";
         await host.emit({
           type: "tool_call_update",
           toolCallId: call.id,
           status: "failed",
-          content: textUpdate("Cancelled."),
+          content: textUpdate(detailedAbort ? `Cancelled. ${error.message}` : "Cancelled."),
         });
-        throw abortError();
+        throw abortError(detailedAbort ? error.message : "Aborted");
       }
       return { output: `Error: Subagent failed: ${errorMessage(error)}`, status: "failed" };
     }
@@ -4847,13 +4855,15 @@ export class HarnessCore {
       timedOut = waitResult.timedOut;
     } catch (error) {
       if (signal.aborted) {
+        const detailedAbort =
+          isAbortError(error) && error.message.length > 0 && error.message !== "Aborted";
         await host.emit({
           type: "tool_call_update",
           toolCallId: call.id,
           status: "failed",
-          content: textUpdate("Cancelled."),
+          content: textUpdate(detailedAbort ? `Cancelled. ${error.message}` : "Cancelled."),
         });
-        throw abortError();
+        throw abortError(detailedAbort ? error.message : "Aborted");
       }
       return { output: `Error: ${errorMessage(error)}`, status: "failed" };
     }
@@ -4904,13 +4914,15 @@ export class HarnessCore {
       });
     } catch (error) {
       if (signal.aborted) {
+        const detailedAbort =
+          isAbortError(error) && error.message.length > 0 && error.message !== "Aborted";
         await host.emit({
           type: "tool_call_update",
           toolCallId: call.id,
           status: "failed",
-          content: textUpdate("Cancelled."),
+          content: textUpdate(detailedAbort ? `Cancelled. ${error.message}` : "Cancelled."),
         });
-        throw abortError();
+        throw abortError(detailedAbort ? error.message : "Aborted");
       }
       return { output: `Error: Subagent follow-up failed: ${errorMessage(error)}`, status: "failed" };
     }
@@ -5118,13 +5130,15 @@ export class HarnessCore {
       };
     } catch (error) {
       if (signal.aborted) {
+        const detailedAbort =
+          isAbortError(error) && error.message.length > 0 && error.message !== "Aborted";
         await host.emit({
           type: "tool_call_update",
           toolCallId: call.id,
           status: "failed",
-          content: textUpdate("Cancelled."),
+          content: textUpdate(detailedAbort ? `Cancelled. ${error.message}` : "Cancelled."),
         });
-        throw abortError();
+        throw abortError(detailedAbort ? error.message : "Aborted");
       }
       const message = errorMessage(error);
       return { output: `Error: ${message}`, status: "failed" };
@@ -5433,13 +5447,15 @@ export class HarnessCore {
     } catch (error) {
       await pendingOutput;
       if (signal.aborted) {
+        const detailedAbort =
+          isAbortError(error) && error.message.length > 0 && error.message !== "Aborted";
         await host.emit({
           type: "tool_call_update",
           toolCallId: call.id,
           status: "failed",
-          content: textUpdate("Cancelled."),
+          content: textUpdate(detailedAbort ? `Cancelled. ${error.message}` : "Cancelled."),
         });
-        throw abortError();
+        throw abortError(detailedAbort ? error.message : "Aborted");
       }
       const message = errorMessage(error);
       await host.emit({
