@@ -528,6 +528,18 @@ test("run_snippet runs multi-line scripts outside the workspace, enforces permis
       () => describeToolCall("run_snippet", { language: "node", content: "   " }, workspace),
       ToolInputError,
     );
+    assert.throws(
+      () => describeToolCall("run_snippet", { language: "node" }, workspace),
+      ToolInputError,
+    );
+    assert.throws(
+      () => describeToolCall("run_snippet", { language: "node", content: "1", path: "a.js" }, workspace),
+      ToolInputError,
+    );
+    assert.throws(
+      () => describeToolCall("run_snippet", { language: "node", path: "  " }, workspace),
+      ToolInputError,
+    );
 
     // Node script with complex quotes, backslashes, and regexes; CWD is workspace; no workspace temp files
     const nodeResult = await executeTool(
@@ -675,14 +687,102 @@ test("run_snippet runs multi-line scripts outside the workspace, enforces permis
     setTimeout(() => controller.abort(), 150);
     await assert.rejects(abortedPromise, (error) => error?.name === "AbortError");
 
+    // Running a saved script file via path supports relative ESM imports and workspace confinement
+    const scriptsDir = path.join(root, "scripts");
+    fs.mkdirSync(scriptsDir, { recursive: true });
+    fs.writeFileSync(path.join(scriptsDir, "helper.mjs"), "export const value = 99;\n");
+    fs.writeFileSync(
+      path.join(scriptsDir, "main.mjs"),
+      'import { value } from "./helper.mjs";\nconsole.log(`saved:${value}`);\n',
+    );
+    const fileDescriptor = describeToolCall(
+      "run_snippet",
+      { language: "node", path: "scripts/main.mjs" },
+      workspace,
+    );
+    assert.equal(fileDescriptor.kind, "execute");
+    assert.equal(fileDescriptor.requiresPermission, true);
+    assert.equal(fileDescriptor.title, `Run node file ${path.join("scripts", "main.mjs")}`);
+    assert.equal(fileDescriptor.locations?.length, 1);
+
+    const fileResult = await executeTool(
+      "run_snippet",
+      { language: "node", path: "scripts/main.mjs" },
+      context,
+    );
+    assert.equal(fileResult.isError, false, fileResult.output);
+    assert.equal(fileResult.rawOutput.stdout.trim(), "saved:99");
+
+    const missingFileResult = await executeTool(
+      "run_snippet",
+      { language: "node", path: "scripts/missing.mjs" },
+      context,
+    );
+    assert.equal(missingFileResult.isError, true);
+    assert.match(missingFileResult.output, /File not found/);
+
+    const dirPathResult = await executeTool(
+      "run_snippet",
+      { language: "node", path: "scripts" },
+      context,
+    );
+    assert.equal(dirPathResult.isError, true);
+    assert.match(dirPathResult.output, /not a regular file/);
+
+    // Saved PowerShell file supports top-level syntax, $PSScriptRoot, UTF-8 output, and failure propagation
+    if (detectScriptRuntime("powershell") !== undefined) {
+      fs.writeFileSync(
+        path.join(scriptsDir, "check.ps1"),
+        [
+          "using namespace System.Text",
+          "$sb = [StringBuilder]::new()",
+          "[void]$sb.Append('root:')",
+          "[void]$sb.Append((Split-Path -Leaf $PSScriptRoot))",
+          "Write-Output $sb.ToString()",
+          "Write-Output 'café'",
+          "[pscustomobject]@{ key = 'flushed_obj'; num = 123 }",
+        ].join("\n"),
+      );
+      const psFileResult = await executeTool(
+        "run_snippet",
+        { language: "powershell", path: "scripts/check.ps1" },
+        context,
+      );
+      assert.equal(psFileResult.isError, false, psFileResult.output);
+      assert.match(psFileResult.output, /root:scripts/);
+      assert.match(psFileResult.output, /café/);
+      assert.match(psFileResult.output, /flushed_obj/);
+
+      fs.writeFileSync(
+        path.join(scriptsDir, "fail-native.ps1"),
+        `& "${process.execPath}" -e "process.exit(7)"\n`,
+      );
+      const psFileFail = await executeTool(
+        "run_snippet",
+        { language: "powershell", path: "scripts/fail-native.ps1" },
+        context,
+      );
+      assert.equal(psFileFail.isError, true, psFileFail.output);
+      assert.match(psFileFail.output, /exit code: 7/);
+
+      fs.writeFileSync(path.join(scriptsDir, "fail-error.ps1"), 'Write-Error "boom"\n');
+      const psWriteErr = await executeTool(
+        "run_snippet",
+        { language: "powershell", path: "scripts/fail-error.ps1" },
+        context,
+      );
+      assert.equal(psWriteErr.isError, true, psWriteErr.output);
+      assert.match(psWriteErr.output, /boom/);
+    }
+
     // System prompt mentions run_snippet, available languages, and reuse guidance unless disabled (both default and override)
     const promptWithTool = buildSystemPrompt(workspace);
     assert.match(promptWithTool, /run_snippet runs one-off multi-line code snippets/);
     assert.match(promptWithTool, /available languages:.*node/);
-    assert.match(promptWithTool, /write a normal file instead/);
+    assert.match(promptWithTool, /write a normal file and run it via path/);
     const overridePrompt = buildSystemPrompt(workspace, { mode: "override", text: "Custom base." });
-    assert.match(overridePrompt, /One-off snippet languages \(run_snippet\):.*node/);
-    assert.match(overridePrompt, /write a normal file instead/);
+    assert.match(overridePrompt, /One-off snippet or reusable script runner \(run_snippet\):.*node/);
+    assert.match(overridePrompt, /pass path for reusable scripts/);
     const promptWithoutTool = buildSystemPrompt(workspace, undefined, { disabledTools: ["run_snippet"] });
     assert.doesNotMatch(promptWithoutTool, /run_snippet runs one-off multi-line code snippets/);
   } finally {

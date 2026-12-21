@@ -394,18 +394,23 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "run_snippet",
       description:
-        "Run a one-off multi-line code snippet in the workspace cwd without shell quoting issues or leftover workspace files. For scripts you plan to reuse or iterate on, write a file in the workspace instead. Returns exit code, stdout, and stderr.",
+        "Run a one-off multi-line code snippet (via content) or an existing script file (via path) in the workspace cwd using a detected runtime. Avoids shell quoting and Windows runtime pitfalls. For scripts you plan to reuse or iterate on, write a file in the workspace and run it via path. Returns exit code, stdout, and stderr.",
       parameters: {
         type: "object",
         properties: {
           language: {
             type: "string",
             enum: [...SCRIPT_LANGUAGES],
-            description: "Snippet runtime language: node, powershell, bash, or python.",
+            description: "Runtime language: node, powershell, bash, or python.",
           },
           content: {
             type: "string",
-            description: "Full one-off code snippet to execute.",
+            description: "Full one-off code snippet to execute. Provide either content or path, not both.",
+          },
+          path: {
+            type: "string",
+            description:
+              "Path to an existing script file to execute (absolute or relative to the workspace cwd). Provide either content or path, not both.",
           },
           timeout_ms: {
             type: "integer",
@@ -415,7 +420,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
               "Timeout in milliseconds. Defaults to the harness shell timeout (min 1000, max 600000).",
           },
         },
-        required: ["language", "content"],
+        required: ["language"],
         additionalProperties: false,
       },
     },
@@ -1039,28 +1044,52 @@ export function describeToolCall(
     }
     case "run_snippet": {
       const language = parseScriptLanguageArg(args);
-      const content = requiredString(args, "content");
-      if (content.trim().length === 0) {
-        throw new ToolInputError('Argument "content" cannot be empty.');
-      }
-      if (content.length > MAX_SCRIPT_CONTENT_CHARS) {
-        throw new ToolInputError(
-          `Argument "content" exceeds maximum length of ${MAX_SCRIPT_CONTENT_CHARS} characters.`,
-        );
+      const content = stringArg(args, "content", { optional: true });
+      const inputPath = stringArg(args, "path", { optional: true });
+      if ((content === undefined) === (inputPath === undefined)) {
+        throw new ToolInputError('Provide either "content" or "path", not both.');
       }
       const timeoutMs = integerArg(args, "timeout_ms", {
         optional: true,
         min: 1000,
         max: 600_000,
       });
-      const lineCount = content.split(/\r?\n/u).length;
+      if (inputPath !== undefined) {
+        if (inputPath.trim().length === 0) {
+          throw new ToolInputError('Argument "path" cannot be empty.');
+        }
+        const filePath = workspace.resolve(inputPath, "read");
+        const display = workspace.display(filePath);
+        return {
+          name,
+          title: `Run ${language} file ${display}`,
+          kind: "execute",
+          rawInput: {
+            language,
+            path: filePath,
+            ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }),
+          },
+          locations: locationsFor(filePath),
+          requiresPermission: true,
+        };
+      }
+      const snippet = content!;
+      if (snippet.trim().length === 0) {
+        throw new ToolInputError('Argument "content" cannot be empty.');
+      }
+      if (snippet.length > MAX_SCRIPT_CONTENT_CHARS) {
+        throw new ToolInputError(
+          `Argument "content" exceeds maximum length of ${MAX_SCRIPT_CONTENT_CHARS} characters.`,
+        );
+      }
+      const lineCount = snippet.split(/\r?\n/u).length;
       return {
         name,
-        title: `Run ${language} snippet (${lineCount} ${lineCount === 1 ? "line" : "lines"}): ${quotedPreview(content)}`,
+        title: `Run ${language} snippet (${lineCount} ${lineCount === 1 ? "line" : "lines"}): ${quotedPreview(snippet)}`,
         kind: "execute",
         rawInput: {
           language,
-          content,
+          content: snippet,
           ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }),
         },
         requiresPermission: true,
@@ -4488,7 +4517,7 @@ function isPathInsideAnyRoot(candidate: string, roots: readonly string[]): boole
   return false;
 }
 
-async function resolveScriptTempParent(workspace: Workspace): Promise<string> {
+async function createScriptTempDir(workspace: Workspace): Promise<string> {
   const candidates: string[] = [os.tmpdir()];
   if (process.platform === "win32") {
     const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
@@ -4505,16 +4534,49 @@ async function resolveScriptTempParent(workspace: Workspace): Promise<string> {
     if (isPathInsideAnyRoot(candidate, workspace.roots)) continue;
     try {
       await fs.promises.mkdir(candidate, { recursive: true, mode: 0o700 });
-      if (!isPathInsideAnyRoot(candidate, workspace.roots)) {
-        return candidate;
+      if (isPathInsideAnyRoot(candidate, workspace.roots)) continue;
+      const created = await fs.promises.mkdtemp(path.join(candidate, "pocket-harness-script-"));
+      if (!isPathInsideAnyRoot(created, workspace.roots)) {
+        return created;
       }
+      await fs.promises.rm(created, { recursive: true, force: true }).catch(() => {});
     } catch {
       // Try next candidate directory.
     }
   }
   throw new Error(
-    "Could not find a temporary directory outside the workspace roots for run_snippet.",
+    "Could not find a writable temporary directory outside the workspace roots for run_snippet.",
   );
+}
+
+function buildPowerShellFileRunner(): string {
+  return [
+    "try {",
+    "  [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    "  $OutputEncoding = [Console]::OutputEncoding",
+    "} catch {}",
+    "$script:__ph_path = $env:__PH_SCRIPT_PATH",
+    "Remove-Item Env:__PH_SCRIPT_PATH -ErrorAction SilentlyContinue",
+    "$ErrorActionPreference = 'Continue'",
+    "$global:LASTEXITCODE = 0",
+    "$script:__ph_ps_err = $false",
+    "try {",
+    "  & $script:__ph_path 2>&1 | ForEach-Object {",
+    "    if ($_ -is [System.Management.Automation.ErrorRecord]) {",
+    "      if ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') { $script:__ph_ps_err = $true }",
+    "      [Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
+    "    } else {",
+    "      $_",
+    "    }",
+    "  } | Out-Default",
+    "} catch {",
+    "  [Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
+    "  exit 1",
+    "}",
+    "if ($global:LASTEXITCODE -is [int] -and $global:LASTEXITCODE -ne 0) { exit $global:LASTEXITCODE }",
+    "if ($script:__ph_ps_err) { exit 1 }",
+    "exit 0",
+  ].join("\n");
 }
 
 function buildPowerShellScriptRunner(content: string): string {
@@ -4538,7 +4600,7 @@ function buildPowerShellScriptRunner(content: string): string {
     "    } else {",
     "      $_",
     "    }",
-    "  }",
+    "  } | Out-Default",
     "} catch {",
     "  [Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
     "  exit 1",
@@ -4572,14 +4634,10 @@ function buildScriptExtraEnv(language: ScriptLanguage, workspaceCwd: string): No
 
 async function toolRunScript(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
   const language = parseScriptLanguageArg(args);
-  const content = requiredString(args, "content");
-  if (content.trim().length === 0) {
-    throw new ToolInputError('Argument "content" cannot be empty.');
-  }
-  if (content.length > MAX_SCRIPT_CONTENT_CHARS) {
-    throw new ToolInputError(
-      `Argument "content" exceeds maximum length of ${MAX_SCRIPT_CONTENT_CHARS} characters.`,
-    );
+  const content = stringArg(args, "content", { optional: true });
+  const inputPath = stringArg(args, "path", { optional: true });
+  if ((content === undefined) === (inputPath === undefined)) {
+    throw new ToolInputError('Provide either "content" or "path", not both.');
   }
   const timeoutMs =
     integerArg(args, "timeout_ms", {
@@ -4597,11 +4655,83 @@ async function toolRunScript(args: Record<string, unknown>, context: ToolContext
     );
   }
 
-  const tempParent = await resolveScriptTempParent(context.workspace);
-  const tempDir = await fs.promises.mkdtemp(path.join(tempParent, "pocket-harness-script-"));
+  if (inputPath !== undefined) {
+    if (inputPath.trim().length === 0) {
+      throw new ToolInputError('Argument "path" cannot be empty.');
+    }
+    const filePath = context.workspace.resolve(inputPath, "read");
+    const display = context.workspace.display(filePath);
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new Error(`File not found: ${display}.`);
+      }
+      throw error;
+    }
+    if (!stat.isFile()) {
+      throw new Error(`${display} is not a regular file.`);
+    }
+    throwIfAborted(context.signal);
+    const execArgs =
+      language === "powershell"
+        ? process.platform === "win32"
+          ? [
+              "-NoLogo",
+              "-NoProfile",
+              "-NonInteractive",
+              "-ExecutionPolicy",
+              "Bypass",
+              "-Command",
+              buildPowerShellFileRunner(),
+            ]
+          : ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", buildPowerShellFileRunner()]
+        : runtime.argsForFile(filePath);
+    const baseExtraEnv = buildScriptExtraEnv(language, context.workspace.cwd);
+    const extraEnv =
+      language === "powershell"
+        ? { ...baseExtraEnv, __PH_SCRIPT_PATH: filePath }
+        : baseExtraEnv;
+    const { result } = await runChildProcess(
+      runtime.executable,
+      execArgs,
+      timeoutMs,
+      context,
+      runtime.label,
+      extraEnv,
+    );
+    throwIfAborted(context.signal);
+    const rawOutput =
+      result.rawOutput !== null && typeof result.rawOutput === "object" && !Array.isArray(result.rawOutput)
+        ? {
+            ...(result.rawOutput as Record<string, unknown>),
+            language: runtime.language,
+            runtime: runtime.label,
+            path: filePath,
+          }
+        : { language: runtime.language, runtime: runtime.label, path: filePath };
+    return {
+      ...result,
+      rawOutput,
+      ...(result.acpContent === undefined ? { acpContent: textContent(result.output) } : {}),
+    };
+  }
+
+  const snippet = content!;
+  if (snippet.trim().length === 0) {
+    throw new ToolInputError('Argument "content" cannot be empty.');
+  }
+  if (snippet.length > MAX_SCRIPT_CONTENT_CHARS) {
+    throw new ToolInputError(
+      `Argument "content" exceeds maximum length of ${MAX_SCRIPT_CONTENT_CHARS} characters.`,
+    );
+  }
+
+  const tempDir = await createScriptTempDir(context.workspace);
   const scriptPath = path.join(tempDir, `script${runtime.extension}`);
   try {
-    const normalizedContent = language === "bash" ? content.replace(/\r\n/gu, "\n") : content;
+    const normalizedContent = language === "bash" ? snippet.replace(/\r\n/gu, "\n") : snippet;
     const rawBody =
       language === "powershell" ? buildPowerShellScriptRunner(normalizedContent) : normalizedContent;
     const payload = runtime.utf8Bom ? `\uFEFF${rawBody}` : rawBody;

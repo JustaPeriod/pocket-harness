@@ -5381,7 +5381,27 @@ export class HarnessCore {
     let pendingOutput: Promise<void> = Promise.resolve();
     try {
       throwIfAborted(signal);
-      let result = await executeTool(descriptor.name, args, {
+      let executionArgs = args;
+      if (
+        descriptor.name === "run_snippet" &&
+        descriptor.rawInput !== null &&
+        typeof descriptor.rawInput === "object" &&
+        typeof (descriptor.rawInput as { path?: unknown }).path === "string"
+      ) {
+        const approvedPath = (descriptor.rawInput as { path: string }).path;
+        const currentResolved = session.workspace.resolve(approvedPath, "read");
+        const same =
+          process.platform === "win32"
+            ? currentResolved.toLowerCase() === approvedPath.toLowerCase()
+            : currentResolved === approvedPath;
+        if (!same) {
+          throw new Error(
+            `Aborted run_snippet: approved path ${approvedPath} now resolves to a different location.`,
+          );
+        }
+        executionArgs = { ...args, path: approvedPath };
+      }
+      let result = await executeTool(descriptor.name, executionArgs, {
         workspace: session.workspace,
         config: this.config,
         signal,

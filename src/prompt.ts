@@ -221,7 +221,7 @@ export function buildSystemPrompt(
     ...(shellNote === undefined ? [] : [`- ${shellNote}`]),
     ...(scriptLanguages.length > 0
       ? [
-          `- run_snippet runs one-off multi-line code snippets outside the workspace (available languages: ${scriptLanguages.join(", ")}), avoiding shell quoting issues. For scripts you plan to reuse or iterate on, write a normal file instead.`,
+          `- run_snippet runs one-off multi-line code snippets (via content) or saved script files (via path) using a detected runtime (available languages: ${scriptLanguages.join(", ")}), avoiding shell quoting issues. For scripts you plan to reuse or iterate on, write a normal file and run it via path.`,
         ]
       : []),
     ...(fullAccess
@@ -256,7 +256,7 @@ export function buildSystemPrompt(
           ...(shellNote === undefined ? [] : [shellNote]),
           ...(scriptLanguages.length > 0
             ? [
-                `One-off snippet languages (run_snippet): ${scriptLanguages.join(", ")} (write a normal file instead for scripts you plan to reuse)`,
+                `One-off snippet or reusable script runner (run_snippet): ${scriptLanguages.join(", ")} (pass content for one-off snippets, or write a normal file and pass path for reusable scripts)`,
               ]
             : []),
           `Workspace roots: ${roots}`,
