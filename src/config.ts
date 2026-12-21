@@ -114,6 +114,7 @@ export interface HarnessConfig {
   debug: boolean;
   sessionId?: string;
   previousResponseId?: string;
+  sendPromptCacheKey?: boolean;
   sessionIdHeaders: string[];
   extraHeaders: Record<string, string>;
   extraBody: Record<string, unknown>;

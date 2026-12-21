@@ -140,20 +140,45 @@ export function isExplicitPreviousResponseIdError(error: unknown): boolean {
   return false;
 }
 
-export function isTrailingSystemRejectionError(error: unknown): boolean {
+export function isExplicitTrailingSystemRejectionError(error: unknown): boolean {
   if (!(error instanceof LlmError)) return false;
   if (isContextOverflowError(error) || isOutputLimitError(error) || isModelUnavailableError(error)) {
     return false;
   }
   if (error.status !== 400 && error.status !== 422) return false;
   const text = `${error.code ?? ""} ${error.message}`.toLowerCase();
-  if (
-    /(?:system|developer)\s+(?:message|role|prompt)|role\s*['"`]?(?:system|developer)['"`]?|must be (?:at the )?(?:beginning|first|start)|roles?\s+must\s+alternate|unexpected\s+role|invalid\s+role|after\s+['"`]?tool['"`]?/u.test(
-      text,
-    )
-  ) {
-    return true;
+  return /(?:system|developer)\s+(?:message|role|prompt)|role\s*['"`]?(?:system|developer)['"`]?|must be (?:at the )?(?:beginning|first|start)|roles?\s+must\s+alternate|unexpected\s+role|invalid\s+role|after\s+['"`]?tool['"`]?/u.test(
+    text,
+  );
+}
+
+export function isTrailingSystemRejectionError(error: unknown): boolean {
+  if (isExplicitTrailingSystemRejectionError(error)) return true;
+  if (!(error instanceof LlmError)) return false;
+  if (isContextOverflowError(error) || isOutputLimitError(error) || isModelUnavailableError(error)) {
+    return false;
   }
+  if (error.status !== 400 && error.status !== 422) return false;
+  return isGenericProviderRejectionError(error, error.code ?? "");
+}
+
+export function isExplicitPromptCacheKeyRejectionError(error: unknown): boolean {
+  if (!(error instanceof LlmError)) return false;
+  if (isContextOverflowError(error) || isOutputLimitError(error) || isModelUnavailableError(error)) {
+    return false;
+  }
+  if (error.status !== undefined && error.status !== 400 && error.status !== 422) return false;
+  const text = `${error.code ?? ""} ${errorClassificationMessage(error)}`;
+  return /\bprompt[_ -]?cache[_ -]?key\b/iu.test(text);
+}
+
+export function isPromptCacheKeyRejectionError(error: unknown): boolean {
+  if (isExplicitPromptCacheKeyRejectionError(error)) return true;
+  if (!(error instanceof LlmError)) return false;
+  if (isContextOverflowError(error) || isOutputLimitError(error) || isModelUnavailableError(error)) {
+    return false;
+  }
+  if (error.status !== undefined && error.status !== 400 && error.status !== 422) return false;
   return isGenericProviderRejectionError(error, error.code ?? "");
 }
 
@@ -789,6 +814,13 @@ function applyProviderFields(
   config: HarnessConfig,
 ): void {
   const context = { sessionId: config.sessionId, model: config.model };
+  if (
+    config.sendPromptCacheKey !== false &&
+    typeof config.sessionId === "string" &&
+    config.sessionId.trim().length > 0
+  ) {
+    body.prompt_cache_key = config.sessionId;
+  }
   if (config.serviceTier !== undefined) body.service_tier = config.serviceTier;
   if (config.providerRouting !== undefined) {
     body.provider = templateValue(config.providerRouting, context);

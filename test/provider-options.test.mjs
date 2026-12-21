@@ -1668,3 +1668,137 @@ test("large error bodies past 4000 characters still parse structured codes and p
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("automatic session prompt_cache_key is sent by default, respects overrides, and falls back if rejected", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-cache-key-ws-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-cache-key-data-"));
+  let rejectCacheKey = false;
+  const server = await startRecordingServer((request, response) => {
+    if (rejectCacheKey && request.body.prompt_cache_key !== undefined) {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          error: {
+            type: "invalid_request_error",
+            message: "Unknown parameter: 'prompt_cache_key'.",
+          },
+        }),
+      );
+      return;
+    }
+    sendChatOk(response, "ok");
+  });
+  try {
+    const config = makeConfig(server.baseUrl, dataDir, {
+      apiStyle: "chat",
+      model: "model-a",
+      extraBody: {},
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir));
+    const session = core.newSession(workspace);
+    const host = {
+      async emit() {},
+      async requestPermission() {
+        return "allow";
+      },
+      debug() {},
+    };
+    const signal = new AbortController().signal;
+
+    // Sent automatically using the session id.
+    assert.equal(await core.prompt(session, { text: "First" }, host, signal), "end_turn");
+    assert.equal(server.requests.at(-1).body.prompt_cache_key, session.id);
+
+    // Explicit extraBody override wins over the automatic session id.
+    await streamChatCompletion(
+      { ...config, sessionId: session.id, extraBody: { prompt_cache_key: "custom-key" } },
+      [{ role: "user", content: "Override check" }],
+      [],
+      signal,
+      () => {},
+    );
+    assert.equal(server.requests.at(-1).body.prompt_cache_key, "custom-key");
+
+    // When a strict provider rejects prompt_cache_key, retry without it and remember for the session.
+    rejectCacheKey = true;
+    const beforeReject = server.requests.length;
+    assert.equal(await core.prompt(session, { text: "Second" }, host, signal), "end_turn");
+    assert.equal(server.requests.length - beforeReject, 2);
+    assert.equal(server.requests[beforeReject].body.prompt_cache_key, session.id);
+    assert.equal(server.requests[beforeReject + 1].body.prompt_cache_key, undefined);
+    assert.equal(session.promptCacheKeyDisabled, true);
+
+    // Subsequent turns do not trigger another 400.
+    const beforeThird = server.requests.length;
+    assert.equal(await core.prompt(session, { text: "Third" }, host, signal), "end_turn");
+    assert.equal(server.requests.length - beforeThird, 1);
+    assert.equal(server.requests[beforeThird].body.prompt_cache_key, undefined);
+
+    // Switching models re-enables automatic prompt_cache_key for the new model.
+    rejectCacheKey = false;
+    core.setSessionModel(session, "model-b");
+    assert.equal(session.promptCacheKeyDisabled, false);
+    assert.equal(await core.prompt(session, { text: "Fourth" }, host, signal), "end_turn");
+    assert.equal(server.requests.at(-1).body.prompt_cache_key, session.id);
+
+    // Non-rejection errors (like 401 unauthorized) must not trigger a retry or disable prompt_cache_key.
+    const authServer = await startRecordingServer((_request, response) => {
+      response.writeHead(401, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { message: "Invalid API key." } }));
+    });
+    try {
+      const authCore = new HarnessCore(
+        makeConfig(authServer.baseUrl, dataDir, { apiStyle: "chat", model: "model-c", extraBody: {} }),
+        new SessionStore(dataDir),
+      );
+      const authSession = authCore.newSession(workspace);
+      await assert.rejects(
+        () => authCore.prompt(authSession, { text: "Auth fail" }, host, signal),
+        /HTTP 401/,
+      );
+      assert.equal(authServer.requests.length, 1);
+      assert.equal(authSession.promptCacheKeyDisabled, undefined);
+    } finally {
+      await authServer.close();
+    }
+
+    // Generic rejection caused by trailing system message must not permanently disable a supported prompt_cache_key.
+    const genericTrailingServer = await startRecordingServer((request, response) => {
+      const hasTrailingSystem = request.body.messages.slice(1).some((m) => m.role === "system");
+      if (hasTrailingSystem) {
+        response.writeHead(400, { "Content-Type": "application/json" });
+        response.end(
+          JSON.stringify({
+            error: {
+              type: "invalid_request_error",
+              message: "The provider rejected this request (type: invalid_request_error).",
+            },
+          }),
+        );
+        return;
+      }
+      sendChatOk(response, "ok");
+    });
+    try {
+      const genericCore = new HarnessCore(
+        makeConfig(genericTrailingServer.baseUrl, dataDir, { apiStyle: "chat", model: "model-d", extraBody: {} }),
+        new SessionStore(dataDir),
+      );
+      const genericSession = genericCore.newSession(workspace);
+      genericSession.historySummary = "Earlier summary.";
+      genericSession.todos = [{ content: "Generic check", status: "in_progress", priority: "high" }];
+      assert.equal(await genericCore.prompt(genericSession, { text: "Turn 1" }, host, signal), "end_turn");
+      assert.equal(genericSession.trailingSystemDisabled, true);
+      assert.notEqual(genericSession.promptCacheKeyDisabled, true);
+      // Next turn should still send the supported prompt_cache_key.
+      assert.equal(await genericCore.prompt(genericSession, { text: "Turn 2" }, host, signal), "end_turn");
+      assert.equal(genericTrailingServer.requests.at(-1).body.prompt_cache_key, genericSession.id);
+    } finally {
+      await genericTrailingServer.close();
+    }
+  } finally {
+    await server.close();
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});

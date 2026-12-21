@@ -316,12 +316,13 @@ test("post-compaction system prompt re-injects live todos and background shell j
   }
 });
 
-test("chat provider rejecting trailing system message falls back to opening system prompt", async () => {
+test("chat provider rejecting trailing system message attaches live state to the tail message without mutating opening system prompt", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-trailing-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-trailing-data-"));
   const sockets = new Set();
   const calls = [];
   let rejectedCount = 0;
+  let emitToolCallOnce = false;
   const server = http.createServer(async (request, response) => {
     const body = await readRequestBody(request);
     calls.push(body);
@@ -333,6 +334,32 @@ test("chat provider rejecting trailing system message falls back to opening syst
       return;
     }
     response.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (emitToolCallOnce) {
+      emitToolCallOnce = false;
+      response.write(
+        sse({
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_list_dir_1",
+                    type: "function",
+                    function: { name: "list_dir", arguments: "{}" },
+                  },
+                ],
+              },
+              finish_reason: "tool_calls",
+            },
+          ],
+        }),
+      );
+      response.write(sse({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105 } }));
+      response.end("data: [DONE]\n\n");
+      return;
+    }
     response.write(sse({ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] }));
     response.write(sse({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105 } }));
     response.end("data: [DONE]\n\n");
@@ -377,13 +404,49 @@ test("chat provider rejecting trailing system message falls back to opening syst
     assert.equal(await core.prompt(session, { text: "First turn" }, host, signal), "end_turn");
     assert.equal(rejectedCount, 1);
     assert.equal(session.trailingSystemDisabled, true);
-    assert.match(calls.at(-1).messages[0].content, /Check strict provider/);
-    assert.equal(calls.at(-1).messages.slice(1).some((m) => m.role === "system"), false);
+    const firstAccepted = calls.at(-1);
+    assert.doesNotMatch(firstAccepted.messages[0].content, /Check strict provider/);
+    assert.equal(firstAccepted.messages.slice(1).some((m) => m.role === "system"), false);
+    assert.equal(firstAccepted.messages.at(-1).role, "user");
+    assert.match(firstAccepted.messages.at(-1).content, /First turn/);
+    assert.match(firstAccepted.messages.at(-1).content, /Check strict provider/);
 
-    // Next turn should not hit 400 again.
-    assert.equal(await core.prompt(session, { text: "Second turn" }, host, signal), "end_turn");
+    // Updating live state on the next turn must keep opening system prompt and earlier messages untouched.
+    session.todos = [{ content: "Updated strict task", status: "completed", priority: "high" }];
+    assert.equal(
+      await core.prompt(
+        session,
+        {
+          text: "Second turn with image",
+          images: [{ mimeType: "image/png", data: "iVBORw0KGgo=" }],
+        },
+        host,
+        signal,
+      ),
+      "end_turn",
+    );
     assert.equal(rejectedCount, 1);
-    assert.match(calls.at(-1).messages[0].content, /Check strict provider/);
+    const secondAccepted = calls.at(-1);
+    assert.equal(secondAccepted.messages[0].content, firstAccepted.messages[0].content);
+    assert.equal(secondAccepted.messages[1].content, "First turn");
+    assert.equal(secondAccepted.messages.slice(1).some((m) => m.role === "system"), false);
+    const lastContent = secondAccepted.messages.at(-1).content;
+    assert.ok(Array.isArray(lastContent));
+    assert.ok(
+      lastContent.some((part) => part.type === "text" && part.text.includes("Updated strict task")),
+    );
+    // Stored session history must remain clean (no ephemeral live-state note persisted into user messages).
+    assert.equal(session.messages[0].content, "First turn");
+
+    // During a tool-call continuation, tool results must remain unmodified and live state follows as a trailing user note.
+    emitToolCallOnce = true;
+    assert.equal(await core.prompt(session, { text: "Third turn with tool" }, host, signal), "end_turn");
+    const afterToolCall = calls.at(-1);
+    assert.equal(afterToolCall.messages[0].content, firstAccepted.messages[0].content);
+    assert.equal(afterToolCall.messages.at(-2).role, "tool");
+    assert.doesNotMatch(afterToolCall.messages.at(-2).content, /Updated strict task/);
+    assert.equal(afterToolCall.messages.at(-1).role, "user");
+    assert.match(afterToolCall.messages.at(-1).content, /Updated strict task/);
   } finally {
     for (const socket of sockets) socket.destroy();
     await new Promise((resolve) => server.close(resolve));

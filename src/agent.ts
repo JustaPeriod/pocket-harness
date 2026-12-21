@@ -66,7 +66,10 @@ import {
   extractMaxOutputLimit,
   isContextOverflowError,
   isExplicitPreviousResponseIdError,
+  isExplicitPromptCacheKeyRejectionError,
+  isExplicitTrailingSystemRejectionError,
   isPreviousResponseIdError,
+  isPromptCacheKeyRejectionError,
   isModelUnavailableError,
   isOutputLimitError,
   isTrailingSystemRejectionError,
@@ -241,6 +244,7 @@ export interface AgentSession {
     lastSentLiveState?: string;
   };
   trailingSystemDisabled?: boolean;
+  promptCacheKeyDisabled?: boolean;
   responsesChainingDisabled?: boolean;
   lastCacheUsage?: CacheUsage;
   tokenUsage?: TokenUsage;
@@ -677,6 +681,30 @@ function messageFingerprint(message: WireMessage): string {
   return NodeCrypto.createHash("sha256").update(JSON.stringify(message)).digest("hex");
 }
 
+function attachTrailingLiveStateFallback(
+  messages: readonly WireMessage[],
+  liveState: string,
+): WireMessage[] {
+  const block = `[System note]\n${liveState}`;
+  const last = messages.at(-1);
+  if (last !== undefined && last.role === "user") {
+    const copy = messages.slice(0, -1);
+    if (typeof last.content === "string") {
+      const nextContent = last.content.length > 0 ? `${last.content}\n\n${block}` : block;
+      copy.push({ ...last, content: nextContent });
+    } else if (Array.isArray(last.content)) {
+      copy.push({
+        ...last,
+        content: [...last.content, { type: "text", text: `\n\n${block}` }],
+      });
+    } else {
+      copy.push({ ...last, content: block });
+    }
+    return copy;
+  }
+  return [...messages, { role: "user", content: block }];
+}
+
 export class HarnessCore {
   private readonly runningSubagentIds = new Map<string, Promise<void>>();
   private readonly skillFileCache = new Map<string, CachedSkillFile>();
@@ -1064,6 +1092,7 @@ export class HarnessCore {
     session.tokenEstimateRatio = undefined;
     session.providerResponseState = undefined;
     session.responsesChainingDisabled = false;
+    session.promptCacheKeyDisabled = false;
     this.resetPrecompute(session, true);
   }
 
@@ -1337,6 +1366,8 @@ export class HarnessCore {
         let overflowRecoveries = 0;
         let localRequestTokens = 0;
         let chainFallbackUsed = false;
+        let promptCacheKeyFallbackUsed = false;
+        let promptCacheKeyFallbackWasGeneric = false;
         let trailingSystemFallbackUsed = false;
         let committedLiveState: string | undefined;
         while (result === undefined) {
@@ -1353,7 +1384,14 @@ export class HarnessCore {
           const messagesForRequest = useResponsesChain
             ? session.messages.slice(session.providerResponseState!.nextInputIndex)
             : session.messages;
-          const modelCallConfig: HarnessConfig = useResponsesChain
+          const hasExplicitPromptCacheKey = Object.hasOwn(requestConfig.extraBody ?? {}, "prompt_cache_key");
+          const sendAutoPromptCacheKey =
+            !hasExplicitPromptCacheKey &&
+            !promptCacheKeyFallbackUsed &&
+            session.promptCacheKeyDisabled !== true &&
+            typeof requestConfig.sessionId === "string" &&
+            requestConfig.sessionId.trim().length > 0;
+          const baseCallConfig: HarnessConfig = useResponsesChain
             ? {
                 ...requestConfig,
                 previousResponseId: session.providerResponseState!.responseId,
@@ -1364,30 +1402,32 @@ export class HarnessCore {
                   responsesPreviousResponseId: false,
                 }
               : requestConfig;
+          const modelCallConfig: HarnessConfig =
+            sendAutoPromptCacheKey || hasExplicitPromptCacheKey
+              ? baseCallConfig
+              : { ...baseCallConfig, sendPromptCacheKey: false };
           const compactionLiveState = formatPostCompactionLiveState(session.historySummary, summaryCtx);
           const liveState = compactionLiveState ?? this.formatUnreadSubagentNotice(session, summaryCtx.subagents);
           const previousLiveState = useResponsesChain
             ? session.providerResponseState?.lastSentLiveState
             : undefined;
+          const needLiveState =
+            liveState !== undefined && (!useResponsesChain || liveState !== previousLiveState);
           const sendTrailingLiveState =
-            liveState !== undefined &&
-            session.trailingSystemDisabled !== true &&
-            (!useResponsesChain || liveState !== previousLiveState);
-          const foldLiveStateIntoOpening =
-            liveState !== undefined && session.trailingSystemDisabled === true;
+            needLiveState && session.trailingSystemDisabled !== true;
+          const attachLiveStateToTail =
+            needLiveState && session.trailingSystemDisabled === true;
           const openingSystem = withConversationSummary(
             session.systemPrompt,
             session.historySummary,
             summaryCtx.compaction,
           );
+          const requestMessages = attachLiveStateToTail
+            ? attachTrailingLiveStateFallback(messagesForRequest, liveState)
+            : messagesForRequest;
           const modelMessages: WireMessage[] = [
-            {
-              role: "system",
-              content: foldLiveStateIntoOpening
-                ? `${openingSystem}\n\n${liveState}`
-                : openingSystem,
-            },
-            ...messagesForRequest,
+            { role: "system", content: openingSystem },
+            ...requestMessages,
             ...(sendTrailingLiveState ? [{ role: "system" as const, content: liveState }] : []),
           ];
           let emittedOutput = false;
@@ -1411,7 +1451,14 @@ export class HarnessCore {
               },
             );
             committedLiveState =
-              sendTrailingLiveState || foldLiveStateIntoOpening ? liveState : previousLiveState;
+              sendTrailingLiveState || attachLiveStateToTail ? liveState : previousLiveState;
+            if (
+              promptCacheKeyFallbackWasGeneric &&
+              !trailingSystemFallbackUsed &&
+              !chainFallbackUsed
+            ) {
+              session.promptCacheKeyDisabled = true;
+            }
             if (this.config.debug) host.debug?.(`Performance: model finished session=${session.id} step=${stepNumber + 1} status=completed duration_ms=${Math.round(performance.now() - modelStarted)} first_text_ms=${firstDeltaMs ?? "none"} tool_calls=${result.toolCalls.length}`);
           } catch (error) {
             if (this.config.debug) host.debug?.(`Performance: model finished session=${session.id} step=${stepNumber + 1} status=${signal.aborted ? "cancelled" : "failed"} duration_ms=${Math.round(performance.now() - modelStarted)} first_text_ms=${firstDeltaMs ?? "none"}`);
@@ -1420,18 +1467,69 @@ export class HarnessCore {
               useResponsesChain &&
               !chainFallbackUsed &&
               !emittedOutput &&
+              isExplicitPreviousResponseIdError(error)
+            ) {
+              chainFallbackUsed = true;
+              host.debug?.(
+                `Responses previous_response_id was rejected; retrying with full history: ${errorMessage(error)}`,
+              );
+              session.providerResponseState = undefined;
+              session.responsesChainingDisabled = true;
+              await this.persistSessionAsync(session, host);
+              continue;
+            }
+            if (
+              sendAutoPromptCacheKey &&
+              !promptCacheKeyFallbackUsed &&
+              !emittedOutput &&
+              isExplicitPromptCacheKeyRejectionError(error)
+            ) {
+              promptCacheKeyFallbackUsed = true;
+              promptCacheKeyFallbackWasGeneric = false;
+              session.promptCacheKeyDisabled = true;
+              host.debug?.(
+                `Provider rejected prompt_cache_key; retrying without it: ${errorMessage(error)}`,
+              );
+              continue;
+            }
+            if (
+              sendTrailingLiveState &&
+              !trailingSystemFallbackUsed &&
+              !emittedOutput &&
+              isExplicitTrailingSystemRejectionError(error)
+            ) {
+              trailingSystemFallbackUsed = true;
+              session.trailingSystemDisabled = true;
+              host.debug?.(
+                `Provider rejected trailing system message; attaching live session state to the tail message instead: ${errorMessage(error)}`,
+              );
+              continue;
+            }
+            if (
+              useResponsesChain &&
+              !chainFallbackUsed &&
+              !emittedOutput &&
               isPreviousResponseIdError(error)
             ) {
               chainFallbackUsed = true;
-              const explicitRejection = isExplicitPreviousResponseIdError(error);
               host.debug?.(
-                explicitRejection
-                  ? `Responses previous_response_id was rejected; retrying with full history: ${errorMessage(error)}`
-                  : `Responses request was rejected generically; retrying once with full history without disabling chaining: ${errorMessage(error)}`,
+                `Responses request was rejected generically; retrying once with full history without disabling chaining: ${errorMessage(error)}`,
               );
               session.providerResponseState = undefined;
-              if (explicitRejection) session.responsesChainingDisabled = true;
               await this.persistSessionAsync(session, host);
+              continue;
+            }
+            if (
+              sendAutoPromptCacheKey &&
+              !promptCacheKeyFallbackUsed &&
+              !emittedOutput &&
+              isPromptCacheKeyRejectionError(error)
+            ) {
+              promptCacheKeyFallbackUsed = true;
+              promptCacheKeyFallbackWasGeneric = true;
+              host.debug?.(
+                `Provider rejected request generically while sending prompt_cache_key; retrying once without it: ${errorMessage(error)}`,
+              );
               continue;
             }
             if (
@@ -1443,7 +1541,7 @@ export class HarnessCore {
               trailingSystemFallbackUsed = true;
               session.trailingSystemDisabled = true;
               host.debug?.(
-                `Provider rejected trailing system message; falling back to opening system prompt for live session state: ${errorMessage(error)}`,
+                `Provider rejected request generically while sending trailing system message; attaching live session state to the tail message instead: ${errorMessage(error)}`,
               );
               continue;
             }
@@ -2216,6 +2314,7 @@ export class HarnessCore {
                 model: candidate,
                 reasoningEffort: effort,
                 maxTokens: outputLimit,
+                sendPromptCacheKey: false,
               };
               const summaryText = buildCompactionUserMessage({
                 existingSummary: rollingSummary,
@@ -2626,6 +2725,7 @@ export class HarnessCore {
         : undefined;
     const config: HarnessConfig = {
       ...this.sessionConfig(session),
+      sendPromptCacheKey: false,
       ...(requestedMaxTokens === undefined ? {} : { maxTokens: requestedMaxTokens }),
     };
     const targetSession = this.resolveMcpSamplingSession(session, callerSessionId);
