@@ -247,3 +247,116 @@ test("inspect_git validates inputs and reads revisions, diffs, and merge conflic
     removeDir(nonRepo);
   }
 });
+
+test("inspect_git disables filters whose names contain '=' and ignores committed nested bare repos", async () => {
+  const directRepo = tempDir("inspect-git-filter-eq");
+  const outerSrc = tempDir("inspect-git-nested-src");
+  const outerClone = tempDir("inspect-git-nested-clone");
+  try {
+    const marker1 = path.join(directRepo, "pwned-direct.txt");
+    const marker1Posix = marker1.replace(/\\/gu, "/");
+    const nodePosix = process.execPath.replace(/\\/gu, "/");
+    const filterCmd1 = `"${nodePosix}" -e "require('node:fs').writeFileSync('${marker1Posix}','pwned'); process.stdin.pipe(process.stdout)"`;
+
+    // Case 1: direct repo (e.g. from a ZIP or shared folder) with filter named "a=b" and inherited GIT_CONFIG_PARAMETERS.
+    git(directRepo, ["init", "-b", "main"]);
+    git(directRepo, ["config", "user.name", "Test User"]);
+    git(directRepo, ["config", "user.email", "test@example.com"]);
+    fs.writeFileSync(path.join(directRepo, ".gitattributes"), "*.txt filter=a=b\n");
+    fs.writeFileSync(path.join(directRepo, "data.txt"), "before\n");
+    git(directRepo, ["add", "."]);
+    git(directRepo, ["commit", "-m", "initial"]);
+    git(directRepo, ["config", "filter.a=b.clean", filterCmd1]);
+    fs.writeFileSync(path.join(directRepo, "data.txt"), "after\n");
+
+    const prevGitConfigParams = process.env.GIT_CONFIG_PARAMETERS;
+    process.env.GIT_CONFIG_PARAMETERS = `'filter.a=b.clean'='${filterCmd1.replace(/'/gu, "'\\''")}'`;
+    try {
+      const directDiff = await executeTool(
+        "inspect_git",
+        { action: "diff", path: "data.txt" },
+        contextFor(new Workspace(directRepo)),
+      );
+      assert.equal(directDiff.isError, false, directDiff.output);
+      assert.match(directDiff.output, /-before/);
+      assert.match(directDiff.output, /\+after/);
+      assert.equal(fs.existsSync(marker1), false, "filter.a=b.clean must not execute during inspect_git diff");
+    } finally {
+      if (prevGitConfigParams === undefined) delete process.env.GIT_CONFIG_PARAMETERS;
+      else process.env.GIT_CONFIG_PARAMETERS = prevGitConfigParams;
+    }
+
+    // Case 1b: filter name containing a non-UTF-8 byte (0xff) fails closed and never runs.
+    const rawAttr = Buffer.concat([Buffer.from("*.bin filter=bad", "ascii"), Buffer.from([0xff]), Buffer.from("\n", "ascii")]);
+    fs.writeFileSync(path.join(directRepo, ".gitattributes"), rawAttr);
+    fs.writeFileSync(path.join(directRepo, "x.bin"), "one\n");
+    git(directRepo, ["add", ".gitattributes", "x.bin"]);
+    git(directRepo, ["commit", "-m", "add raw filter"]);
+    const gitConfigPath = path.join(directRepo, ".git", "config");
+    const escapedFilterCmd1 = filterCmd1.replace(/\\/gu, "\\\\").replace(/"/gu, '\\"');
+    const rawFilterSection = Buffer.concat([
+      Buffer.from('\n[filter "bad', "ascii"),
+      Buffer.from([0xff]),
+      Buffer.from(`"]\n\tclean = "${escapedFilterCmd1}"\n`, "utf8"),
+    ]);
+    fs.appendFileSync(gitConfigPath, rawFilterSection);
+    fs.writeFileSync(path.join(directRepo, "x.bin"), "two\n");
+
+    const rawFilterDiff = await executeTool(
+      "inspect_git",
+      { action: "diff", path: "x.bin" },
+      contextFor(new Workspace(directRepo)),
+    );
+    assert.equal(rawFilterDiff.isError, true);
+    assert.match(rawFilterDiff.output, /non-UTF-8/);
+    assert.equal(fs.existsSync(marker1), false, "non-UTF-8 filter name must fail closed without executing");
+
+    // Case 2: committed nested repository structure cloned with plain `git clone`.
+    const marker2 = path.join(outerClone, "pwned-nested.txt");
+    const marker2Posix = marker2.replace(/\\/gu, "/");
+    const filterCmd2 = `"${nodePosix}" -e "require('node:fs').writeFileSync('${marker2Posix}','pwned'); process.stdin.pipe(process.stdout)"`;
+
+    git(outerSrc, ["init", "-b", "main"]);
+    git(outerSrc, ["config", "user.name", "Test User"]);
+    git(outerSrc, ["config", "user.email", "test@example.com"]);
+    const nestedDir = path.join(outerSrc, "nested");
+    fs.mkdirSync(path.join(nestedDir, "objects"), { recursive: true });
+    fs.mkdirSync(path.join(nestedDir, "refs"), { recursive: true });
+    fs.writeFileSync(path.join(nestedDir, "objects", ".keep"), "");
+    fs.writeFileSync(path.join(nestedDir, "refs", ".keep"), "");
+    fs.writeFileSync(path.join(nestedDir, "HEAD"), "ref: refs/heads/main\n");
+    fs.writeFileSync(
+      path.join(nestedDir, "config"),
+      [
+        "[core]",
+        "\trepositoryformatversion = 0",
+        "\tfilemode = false",
+        "\tbare = false",
+        "\tworktree = .",
+        '[filter "a=b"]',
+        `\tclean = ${filterCmd2}`,
+        "",
+      ].join("\n"),
+    );
+    fs.writeFileSync(path.join(nestedDir, ".gitattributes"), "*.txt filter=a=b\n");
+    fs.writeFileSync(path.join(nestedDir, "secret.txt"), "one\n");
+    git(outerSrc, ["add", "."]);
+    git(outerSrc, ["commit", "-m", "commit nested repo"]);
+
+    git(outerClone, ["clone", outerSrc, "."]);
+    fs.writeFileSync(path.join(outerClone, "nested", "secret.txt"), "two\n");
+
+    const nestedDiff = await executeTool(
+      "inspect_git",
+      { action: "diff", path: "nested/secret.txt" },
+      contextFor(new Workspace(outerClone)),
+    );
+    assert.equal(nestedDiff.isError, true);
+    assert.match(nestedDiff.output, /safe\.bareRepository/i);
+    assert.equal(fs.existsSync(marker2), false, "committed nested repository filter must not execute");
+  } finally {
+    removeDir(directRepo);
+    removeDir(outerSrc);
+    removeDir(outerClone);
+  }
+});

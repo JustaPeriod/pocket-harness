@@ -9,6 +9,10 @@ import type { SessionSummary } from "./sessionStore.js";
 import type { PromptContent, WireImage } from "./types.js";
 import { APP_TITLE, VERSION } from "./version.js";
 
+if (process.platform === "win32") {
+  process.env.NoDefaultCurrentDirectoryInExePath = "1";
+}
+
 class CliError extends Error {
   override readonly name = "CliError";
 }

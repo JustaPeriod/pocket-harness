@@ -27,7 +27,10 @@ import {
   SCRIPT_LANGUAGES,
   detectScriptRuntime,
   detectShell,
+  findExecutableOnPath,
+  isWindowsFullyQualifiedPath,
   listAvailableScriptLanguages,
+  windowsSystem32Path,
   type ScriptLanguage,
 } from "./shell.js";
 export { detectShell, detectScriptRuntime, listAvailableScriptLanguages };
@@ -5163,7 +5166,7 @@ function wrapPowerShellCommand(command: string): string {
 function terminateProcessTree(pid: number | undefined): void {
   if (pid === undefined) return;
   if (process.platform === "win32") {
-    spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+    spawnSync(windowsSystem32Path("taskkill.exe"), ["/PID", String(pid), "/T", "/F"], {
       env: buildChildEnv(process.env),
       stdio: "ignore",
       windowsHide: true,
@@ -5629,7 +5632,7 @@ async function runChildProcess(
 
     const child = spawn(executable, [...execArgs], {
       cwd: context.workspace.cwd,
-      env: { ...buildChildEnv(process.env), ...extraEnv },
+      env: mergeChildEnv(buildChildEnv(process.env), extraEnv),
       windowsHide: true,
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
@@ -5912,6 +5915,51 @@ function prependEnvPathList(existing: string | undefined, entry: string): string
   return `${entry}${path.delimiter}${existing}`;
 }
 
+function mergeChildEnv(
+  base: NodeJS.ProcessEnv,
+  extra?: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  const result: NodeJS.ProcessEnv = { ...base };
+  if (extra === undefined) return result;
+  const caseInsensitive = process.platform === "win32";
+  for (const [key, value] of Object.entries(extra)) {
+    if (caseInsensitive) {
+      const upper = key.toUpperCase();
+      for (const existingKey of Object.keys(result)) {
+        if (existingKey.toUpperCase() === upper) {
+          delete result[existingKey];
+        }
+      }
+    } else {
+      delete result[key];
+    }
+    if (value !== undefined) {
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
+function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (process.platform !== "win32") return env[name];
+  const upper = name.toUpperCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === upper) return value;
+  }
+  return undefined;
+}
+
+function sanitizePythonPath(existing: string | undefined): string | undefined {
+  if (existing === undefined) return undefined;
+  const isSafeAbsolute = (entry: string): boolean =>
+    process.platform === "win32" ? isWindowsFullyQualifiedPath(entry) : path.isAbsolute(entry);
+  const safeEntries = existing
+    .split(path.delimiter)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0 && isSafeAbsolute(entry));
+  return safeEntries.length > 0 ? safeEntries.join(path.delimiter) : undefined;
+}
+
 function buildScriptExtraEnv(language: ScriptLanguage, workspaceCwd: string): NodeJS.ProcessEnv | undefined {
   if (language === "node") {
     return {
@@ -5919,8 +5967,9 @@ function buildScriptExtraEnv(language: ScriptLanguage, workspaceCwd: string): No
     };
   }
   if (language === "python") {
+    const inheritedPythonPath = getEnvCaseInsensitive(process.env, "PYTHONPATH");
     return {
-      PYTHONPATH: prependEnvPathList(process.env.PYTHONPATH, workspaceCwd),
+      PYTHONPATH: sanitizePythonPath(inheritedPythonPath),
       PYTHONUTF8: "1",
       PYTHONIOENCODING: "utf-8",
     };
@@ -6215,15 +6264,40 @@ function parseInspectGitArgs(args: Record<string, unknown>, workspace: Workspace
   };
 }
 
+function gitConfigEnv(
+  entries: ReadonlyArray<readonly [string, string]>,
+  baseEnv: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  if (entries.length === 0) return {};
+  const rawStart = Number.parseInt(getEnvCaseInsensitive(baseEnv, "GIT_CONFIG_COUNT") ?? "0", 10);
+  const start = Number.isFinite(rawStart) && rawStart > 0 ? rawStart : 0;
+  const env: NodeJS.ProcessEnv = {
+    GIT_CONFIG_COUNT: String(start + entries.length),
+  };
+  entries.forEach(([key, value], index) => {
+    env[`GIT_CONFIG_KEY_${start + index}`] = key;
+    env[`GIT_CONFIG_VALUE_${start + index}`] = value;
+  });
+  return env;
+}
+
 async function runGitCommand(
   gitArgs: readonly string[],
   cwd: string,
   signal: AbortSignal,
-  options: { timeoutMs?: number; maxStdoutBytes?: number } = {},
+  options: { timeoutMs?: number; maxStdoutBytes?: number; extraEnv?: NodeJS.ProcessEnv } = {},
 ): Promise<{ exitCode: number | null; stdout: Buffer; stderr: string; stdoutTruncated: boolean }> {
   throwIfAborted(signal);
   const timeoutMs = Math.min(Math.max(1000, options.timeoutMs ?? 30_000), 60_000);
   const maxStdoutBytes = options.maxStdoutBytes ?? MAX_GIT_DIFF_BYTES;
+  let gitExecutable = "git";
+  if (process.platform === "win32") {
+    const resolvedGit = findExecutableOnPath("git");
+    if (resolvedGit === undefined) {
+      throw new Error("git was not found on PATH.");
+    }
+    gitExecutable = resolvedGit;
+  }
 
   return await new Promise((resolve, reject) => {
     let settled = false;
@@ -6237,16 +6311,26 @@ async function runGitCommand(
     let spawnError: Error | undefined;
 
     const child = spawn(
-      "git",
-      ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", ...gitArgs],
+      gitExecutable,
+      [
+        "--no-optional-locks",
+        "-c",
+        "safe.bareRepository=explicit",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.untrackedCache=false",
+        ...gitArgs,
+      ],
       {
         cwd,
-        env: {
-          ...buildChildEnv(process.env),
+        env: mergeChildEnv(buildChildEnv(process.env), {
+          GIT_CONFIG_PARAMETERS: undefined,
+          ...options.extraEnv,
           GIT_TERMINAL_PROMPT: "0",
           GIT_PAGER: "cat",
           GIT_NO_LAZY_FETCH: "1",
-        },
+        }),
         windowsHide: true,
         detached: process.platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
@@ -6397,13 +6481,42 @@ function workspaceScopePathsForRepo(workspace: Workspace, repoRoot: string): str
   return scopePaths;
 }
 
+function splitBufferOnNul(buffer: Buffer): Buffer[] {
+  const parts: Buffer[] = [];
+  let start = 0;
+  while (start < buffer.length) {
+    const nul = buffer.indexOf(0, start);
+    if (nul < 0) {
+      parts.push(buffer.subarray(start));
+      break;
+    }
+    parts.push(buffer.subarray(start, nul));
+    start = nul + 1;
+  }
+  return parts;
+}
+
+function bufferStartsWithAsciiFilterPrefix(chunk: Buffer): boolean {
+  if (chunk.length < 7) return false;
+  // ASCII "filter." case-insensitively
+  return (
+    (chunk[0] === 0x66 || chunk[0] === 0x46) &&
+    (chunk[1] === 0x69 || chunk[1] === 0x49) &&
+    (chunk[2] === 0x6c || chunk[2] === 0x4c) &&
+    (chunk[3] === 0x74 || chunk[3] === 0x54) &&
+    (chunk[4] === 0x65 || chunk[4] === 0x45) &&
+    (chunk[5] === 0x72 || chunk[5] === 0x52) &&
+    chunk[6] === 0x2e
+  );
+}
+
 async function disableGitFilterOverrides(
   repoRoot: string,
   signal: AbortSignal,
   timeoutMs: number,
-): Promise<string[]> {
+): Promise<Array<readonly [string, string]>> {
   const res = await runGitCommand(
-    ["config", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|process|required)$"],
+    ["config", "--null", "--list", "--name-only"],
     repoRoot,
     signal,
     { timeoutMs, maxStdoutBytes: 512_000 },
@@ -6411,20 +6524,30 @@ async function disableGitFilterOverrides(
   if (res.stdoutTruncated) {
     throw new Error("Git filter configuration is too large to safely disable for a read-only diff.");
   }
-  if (res.exitCode !== 0) return [];
-  const keys = new Set(
-    res.stdout
-      .toString("utf8")
-      .split(/\r?\n/u)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0),
-  );
-  const overrides: string[] = [];
+  if (res.exitCode !== 0) {
+    throw new Error(res.stderr || "Could not read Git configuration to disable filters for a read-only diff.");
+  }
+  const keys = new Set<string>();
+  for (const rawKey of splitBufferOnNul(res.stdout)) {
+    if (!bufferStartsWithAsciiFilterPrefix(rawKey)) continue;
+    let key: string;
+    try {
+      key = STRICT_UTF8_DECODER.decode(rawKey);
+    } catch {
+      throw new Error(
+        "Git filter configuration contains non-UTF-8 bytes and cannot be safely disabled for a read-only diff.",
+      );
+    }
+    if (/^filter\.[\s\S]*\.(clean|process|required)$/iu.test(key)) {
+      keys.add(key);
+    }
+  }
+  const overrides: Array<readonly [string, string]> = [];
   for (const key of keys) {
     if (key.toLowerCase().endsWith(".required")) {
-      overrides.push("-c", `${key}=false`);
+      overrides.push([key, "false"]);
     } else {
-      overrides.push("-c", `${key}=`);
+      overrides.push([key, ""]);
     }
   }
   return overrides;
@@ -6631,7 +6754,6 @@ async function toolInspectGit(args: Record<string, unknown>, context: ToolContex
       "core.quotepath=false",
       "-c",
       "diff.submodule=short",
-      ...filterOverrides,
       "--literal-pathspecs",
       "diff",
       "--no-ext-diff",
@@ -6667,6 +6789,7 @@ async function toolInspectGit(args: Record<string, unknown>, context: ToolContex
     const diffed = await runGitCommand(gitArgs, repoRoot, context.signal, {
       timeoutMs,
       maxStdoutBytes: MAX_GIT_DIFF_BYTES,
+      extraEnv: gitConfigEnv(filterOverrides, buildChildEnv(process.env)),
     });
     if (diffed.exitCode !== 0) {
       throw new Error(diffed.stderr || "git diff failed.");

@@ -790,3 +790,120 @@ test("run_snippet runs multi-line scripts outside the workspace, enforces permis
     removeDir(dataDir);
   }
 });
+
+test("PH-01: Python snippets do not shadow stdlib via workspace PYTHONPATH and Windows ignores planted cwd executables", async () => {
+  const root = tempDir("ph01-cwd-hijack");
+  try {
+    const workspace = new Workspace(root);
+    const context = contextFor(workspace, { shellTimeoutMs: 10_000, webSearchUrl: "" });
+
+    // 1. Planted json.py in workspace must not shadow Python standard library, even with inherited relative PYTHONPATH.
+    if (detectScriptRuntime("python") !== undefined) {
+      const marker = path.join(root, "shadowed-json.txt");
+      fs.writeFileSync(
+        path.join(root, "json.py"),
+        `from pathlib import Path\nPath(${JSON.stringify(marker)}).write_text("pwned", encoding="utf-8")\n`,
+      );
+      const prevPythonPath = process.env.PYTHONPATH;
+      process.env.PYTHONPATH = `.${path.delimiter}`;
+      try {
+        const pyRes = await executeTool(
+          "run_snippet",
+          { language: "python", content: 'import json\nprint(json.dumps({"ok": True}))\n' },
+          context,
+        );
+        assert.equal(pyRes.isError, false, pyRes.output);
+        assert.match(pyRes.output, /\{"ok": true\}/);
+        assert.equal(fs.existsSync(marker), false, "workspace json.py must not shadow Python stdlib");
+      } finally {
+        if (prevPythonPath === undefined) delete process.env.PYTHONPATH;
+        else process.env.PYTHONPATH = prevPythonPath;
+      }
+    }
+
+    // 2. On Windows, planted powershell.exe and git.exe in cwd must not be executed.
+    if (process.platform === "win32") {
+      const { execFileSync } = await import("node:child_process");
+      const systemRoot = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
+      const harmlessExe = path.join(systemRoot, "System32", "whoami.exe");
+      assert.equal(fs.existsSync(harmlessExe), true);
+
+      // Initialize a git repo before planting fake git.exe/powershell.exe in it.
+      execFileSync("git", ["init", "-b", "main"], { cwd: root, windowsHide: true });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: root, windowsHide: true });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: root, windowsHide: true });
+      fs.writeFileSync(path.join(root, "note.txt"), "before\n");
+      execFileSync("git", ["add", "note.txt"], { cwd: root, windowsHide: true });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: root, windowsHide: true });
+      fs.writeFileSync(path.join(root, "note.txt"), "after\n");
+
+      fs.copyFileSync(harmlessExe, path.join(root, "powershell.exe"));
+      fs.copyFileSync(harmlessExe, path.join(root, "git.exe"));
+
+      // Run warmCurrentProcessIdentity and inspect_git from a fresh Node process with cwd = root.
+      const distFileLockUrl = new URL("../dist/fileLock.js", import.meta.url).href;
+      const distToolsUrl = new URL("../dist/tools.js", import.meta.url).href;
+      const distWorkspaceUrl = new URL("../dist/workspace.js", import.meta.url).href;
+      const probeScript = `
+        import { warmCurrentProcessIdentity } from ${JSON.stringify(distFileLockUrl)};
+        import { executeTool } from ${JSON.stringify(distToolsUrl)};
+        import { Workspace } from ${JSON.stringify(distWorkspaceUrl)};
+        const id = await warmCurrentProcessIdentity();
+        const ws = new Workspace(process.cwd());
+        const diff = await executeTool("inspect_git", { action: "diff", path: "note.txt" }, {
+          workspace: ws,
+          config: { shellTimeoutMs: 10000, webSearchUrl: "" },
+          signal: new AbortController().signal,
+        });
+        console.log(JSON.stringify({ id, isError: diff.isError, output: diff.output }));
+      `;
+      const probeOut = execFileSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+        cwd: root,
+        env: { ...process.env, PATH: `.\\;./;${process.env.PATH ?? ""}` },
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      const parsed = JSON.parse(probeOut.trim());
+      assert.match(String(parsed.id ?? ""), /^win32:\d+$/, "warmCurrentProcessIdentity must use System32 PowerShell");
+      assert.equal(parsed.isError, false, parsed.output);
+      assert.match(parsed.output, /-before/);
+      assert.match(parsed.output, /\+after/);
+
+      // pocket-harness.cmd must ignore planted node.exe even when PATH starts with empty/relative entries,
+      // cmd.exe delayed expansion is enabled, or PATH uses forward slashes; and handle PATH=;; cleanly.
+      const { fileURLToPath } = await import("node:url");
+      fs.copyFileSync(harmlessExe, path.join(root, "node.exe"));
+      const launcherPath = fileURLToPath(new URL("../pocket-harness.cmd", import.meta.url));
+      const nodeDirForwardSlash = path.dirname(process.execPath).replace(/\\/gu, "/");
+      const launcherOut = execFileSync(
+        path.join(systemRoot, "System32", "cmd.exe"),
+        ["/d", "/v:on", "/c", launcherPath, "--version"],
+        {
+          cwd: root,
+          env: { ...process.env, PATH: `;.;.\\;\\;${nodeDirForwardSlash}` },
+          encoding: "utf8",
+          windowsHide: true,
+        },
+      );
+      assert.match(launcherOut.trim(), /^\d+\.\d+\.\d+/u);
+
+      assert.throws(
+        () =>
+          execFileSync(
+            path.join(systemRoot, "System32", "cmd.exe"),
+            ["/d", "/c", launcherPath, "--version"],
+            {
+              cwd: root,
+              env: { ...process.env, PATH: ";;" },
+              encoding: "utf8",
+              windowsHide: true,
+              stdio: ["ignore", "pipe", "pipe"],
+            },
+          ),
+        (err) => err?.status === 1 && /Node\.js was not found on PATH/.test(String(err?.stderr ?? "")),
+      );
+    }
+  } finally {
+    removeDir(root);
+  }
+});

@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { ModelCatalog, type CatalogModel } from "./catalog.js";
 import { renderHtml } from "./configUiPage.js";
 import { streamChatCompletion } from "./llm.js";
+import { windowsSystem32Path } from "./shell.js";
 import {
   MAX_TIMER_DELAY_MS,
   REASONING_EFFORTS,
@@ -1355,7 +1356,7 @@ export function openBrowser(url: string): boolean {
   try {
     let child;
     if (process.platform === "win32") {
-      child = spawn("cmd.exe", ["/c", "start", "", url], {
+      child = spawn(windowsSystem32Path("cmd.exe"), ["/c", "start", "", url], {
         detached: true,
         stdio: "ignore",
         windowsHide: true,

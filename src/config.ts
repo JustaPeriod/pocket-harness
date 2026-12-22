@@ -149,10 +149,19 @@ function parseBoolean(value: string): boolean | undefined {
 
 export function buildChildEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const result: NodeJS.ProcessEnv = {};
+  let hasNoDefaultCwd = false;
   for (const [key, value] of Object.entries(source)) {
     if (value === undefined) continue;
-    if (key.toUpperCase().startsWith("POCKET_HARNESS_")) continue;
+    const upper = key.toUpperCase();
+    if (upper.startsWith("POCKET_HARNESS_")) continue;
+    if (upper === "NODEFAULTCURRENTDIRECTORYINEXEPATH") {
+      if (value.trim().length === 0) continue;
+      hasNoDefaultCwd = true;
+    }
     result[key] = value;
+  }
+  if (process.platform === "win32" && !hasNoDefaultCwd) {
+    result.NoDefaultCurrentDirectoryInExePath = "1";
   }
   return result;
 }

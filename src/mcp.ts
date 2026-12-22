@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { abortError } from "./abort.js";
 import { buildChildEnv } from "./config.js";
 import { isValidAttachmentData } from "./sessionStore.js";
+import { isWindowsFullyQualifiedPath, windowsSystem32Path } from "./shell.js";
 import { TOOL_DEFINITIONS, truncateMiddle } from "./tools.js";
 import type {
   ElicitationRequest,
@@ -203,17 +204,25 @@ function parseRemotePrompt(value: unknown): McpRemotePrompt | undefined {
   };
 }
 
-function resolveWindowsExecutable(command: string): string {
+function envLookupCaseInsensitive(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  const upper = name.toUpperCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === upper) return value;
+  }
+  return undefined;
+}
+
+function resolveWindowsExecutable(command: string, env: NodeJS.ProcessEnv = process.env): string {
   if (process.platform !== "win32") return command;
-  if (path.isAbsolute(command) || command.includes("\\") || command.includes("/")) return command;
-  const extensions = (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
+  if (isWindowsFullyQualifiedPath(command) || command.includes("\\") || command.includes("/")) return command;
+  const extensions = (envLookupCaseInsensitive(env, "PATHEXT") ?? ".EXE;.CMD;.BAT;.COM")
     .split(";")
     .map((entry) => entry.trim())
     .filter(Boolean);
   const extensionsToTry = path.extname(command).length > 0 ? [""] : extensions;
-  for (const directory of (process.env.PATH ?? "").split(path.delimiter)) {
+  for (const directory of (envLookupCaseInsensitive(env, "PATH") ?? "").split(path.delimiter)) {
     const cleanDir = directory.trim().replace(/^"(.*)"$/u, "$1");
-    if (cleanDir.length === 0) continue;
+    if (cleanDir.length === 0 || !isWindowsFullyQualifiedPath(cleanDir)) continue;
     for (const extension of extensionsToTry) {
       const candidate = path.join(cleanDir, command + extension);
       try {
@@ -223,7 +232,7 @@ function resolveWindowsExecutable(command: string): string {
       }
     }
   }
-  return command;
+  throw new Error(`MCP server command "${command}" was not found on PATH.`);
 }
 
 const CMD_META_CHARS = /([()[\]%!^"`<>&|;, =*?\t])/gu;
@@ -251,7 +260,7 @@ function quoteCmdArgument(argument: string): string {
 function terminateProcessTree(pid: number | undefined): void {
   if (pid === undefined) return;
   if (process.platform === "win32") {
-    spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+    spawnSync(windowsSystem32Path("taskkill.exe"), ["/PID", String(pid), "/T", "/F"], {
       env: buildChildEnv(process.env),
       stdio: "ignore",
       windowsHide: true,
@@ -275,6 +284,14 @@ function spawnMcpProcess(
 ): ChildProcessWithoutNullStreams {
   const environment: NodeJS.ProcessEnv = buildChildEnv(process.env);
   for (const entry of spec.env) {
+    if (process.platform === "win32") {
+      const upper = entry.name.toUpperCase();
+      for (const existingKey of Object.keys(environment)) {
+        if (existingKey.toUpperCase() === upper) {
+          delete environment[existingKey];
+        }
+      }
+    }
     environment[entry.name] = entry.value;
   }
   const options = {
@@ -285,10 +302,13 @@ function spawnMcpProcess(
     stdio: ["pipe", "pipe", "pipe"] as ["pipe", "pipe", "pipe"],
   };
   if (process.platform === "win32") {
-    const executable = resolveWindowsExecutable(spec.command);
+    const executable = resolveWindowsExecutable(spec.command, environment);
     if (/\.(cmd|bat)$/iu.test(executable)) {
       const commandLine = `"${[escapeCmdCommand(executable), ...spec.args.map(quoteCmdArgument)].join(" ")}"`;
-      return spawn(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", commandLine], {
+      const comSpec = process.env.ComSpec && isWindowsFullyQualifiedPath(process.env.ComSpec)
+        ? process.env.ComSpec
+        : windowsSystem32Path("cmd.exe");
+      return spawn(comSpec, ["/d", "/s", "/c", commandLine], {
         ...options,
         windowsVerbatimArguments: true,
       });
@@ -2357,11 +2377,15 @@ export class McpManager {
   ): Promise<McpToolBinding[]> {
     this.closeSession(sessionId);
     const entries: SessionConnectionEntry[] = [];
-    try {
-      for (const spec of servers) entries.push({ connection: createConnection(spec, cwd, this.log, options), tools: [] });
-    } catch (error) {
-      for (const entry of entries) entry.connection.close();
-      throw error;
+    for (const spec of servers) {
+      try {
+        entries.push({ connection: createConnection(spec, cwd, this.log, options), tools: [] });
+      } catch (error) {
+        options.onConnectionFailure?.(spec.name);
+        this.log?.(
+          `Could not connect MCP server "${spec.name}": ${errorMessage(error)}`,
+        );
+      }
     }
     const state: SessionMcpState = {
       sessionId,

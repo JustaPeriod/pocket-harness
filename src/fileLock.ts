@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { buildChildEnv } from "./config.js";
+import { windowsSystem32Path } from "./shell.js";
 
 export interface LockMetadata {
   pid?: number;
@@ -42,7 +43,7 @@ function readProcessIdentity(pid: number): string | undefined {
   try {
     if (process.platform === "win32") {
       const out = NodeChildProcess.execFileSync(
-        "powershell.exe",
+        windowsSystem32Path("WindowsPowerShell", "v1.0", "powershell.exe"),
         [
           "-NoProfile",
           "-NonInteractive",
@@ -111,7 +112,7 @@ export function warmCurrentProcessIdentity(): Promise<string | undefined> {
     };
     try {
       child = NodeChildProcess.execFile(
-        "powershell.exe",
+        windowsSystem32Path("WindowsPowerShell", "v1.0", "powershell.exe"),
         [
           "-NoProfile",
           "-NonInteractive",
