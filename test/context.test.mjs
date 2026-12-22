@@ -279,9 +279,9 @@ test("post-compaction system prompt re-injects live todos and background shell j
     assert.match(openingSystem, /automatic compaction #1/);
     assert.ok(!openingSystem.includes("Current todo list"), "live todos should not mutate opening system prompt");
     assert.equal(trailingLiveState.role, "system");
-    assert.match(trailingLiveState.content, /Current todo list \(authoritative session state\):/);
+    assert.match(trailingLiveState.content, /Current todo list:/);
     assert.match(trailingLiveState.content, /- \[in_progress\] \(high\) Finish merge/);
-    assert.match(trailingLiveState.content, /Background shell jobs \(authoritative session state\):/);
+    assert.match(trailingLiveState.content, /Background shell jobs:/);
     assert.match(trailingLiveState.content, new RegExp(`- ${startedJob.id} \\[completed, exit 0\\]:`));
 
     session.todos = [{ content: "Finish merge", status: "completed", priority: "high" }];
@@ -585,7 +585,10 @@ test("loaded skills are tracked, re-injected after compaction, persisted, and sh
       afterCompactTrailing.content,
       /Repository instructions reminder: continue following the AGENTS\.md instructions from the opening system prompt \(AGENTS\.md\)\./,
     );
-    assert.match(afterCompactTrailing.content, /Active loaded skills \(authoritative session state\):/);
+    assert.match(
+      afterCompactTrailing.content,
+      /Active loaded skills \(re-read before your next step — do not rely on memory\):/,
+    );
     assert.match(afterCompactTrailing.content, /### Skill demo-skill/);
     assert.match(afterCompactTrailing.content, /Updated strict rule\./);
 

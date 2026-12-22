@@ -2454,7 +2454,12 @@ export class HarnessCore {
         skills = session.loadedSkills.map((ref) => {
           const loaded = byPath.get(ref.path);
           if (loaded === undefined) return { id: ref.id, path: ref.path };
-          return { id: loaded.id, path: loaded.path, body: loaded.body };
+          return {
+            id: loaded.id,
+            ...(loaded.description.trim().length > 0 ? { description: loaded.description } : {}),
+            path: loaded.path,
+            body: loaded.body,
+          };
         });
       }
     }
@@ -2467,10 +2472,18 @@ export class HarnessCore {
       ...(job.finishedAt === undefined ? {} : { finishedAt: job.finishedAt }),
       ...(job.unread ? { unread: true, stdoutBytes: job.stdoutBytes, stderrBytes: job.stderrBytes } : {}),
     }));
+    const sessionCfg = this.configForSession(session);
     return {
       compaction: session.lastCompaction,
       todos: session.todos,
       jobs,
+      contextWindow: this.effectiveWindow(session),
+      ...(sessionCfg.summarySkillsTotalTokens === undefined
+        ? {}
+        : { summarySkillsTotalTokens: sessionCfg.summarySkillsTotalTokens }),
+      ...(sessionCfg.summarySkillMaxTokens === undefined
+        ? {}
+        : { summarySkillMaxTokens: sessionCfg.summarySkillMaxTokens }),
       ...(subagents.length === 0 ? {} : { subagents }),
       ...(skills === undefined ? {} : { skills }),
       ...(session.instructionPaths === undefined || session.instructionPaths.length === 0

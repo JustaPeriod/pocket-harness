@@ -10,7 +10,11 @@ import { fileURLToPath } from "node:url";
 import { HarnessCore } from "../dist/agent.js";
 import { ModelCatalog } from "../dist/catalog.js";
 import { loadConfig } from "../dist/config.js";
-import { resolveKeepRecentTokens, resolveSummaryMaxTokens } from "../dist/context.js";
+import {
+  resolveKeepRecentTokens,
+  resolveSummaryMaxTokens,
+  resolveSummarySkillBudgets,
+} from "../dist/context.js";
 import { registerRunningAgent } from "../dist/runningAgents.js";
 import { SessionStore } from "../dist/sessionStore.js";
 import { startConfigUiServer } from "../dist/configUi.js";
@@ -179,6 +183,8 @@ test("config UI saves settings, preserves unknown keys, and validates hostile in
           compactBuffer: "20%",
           keepRecentTokens: "10%",
           summaryMaxTokens: "3%",
+          summarySkillsTotalTokens: "12%",
+          summarySkillMaxTokens: "5%",
           maxSteps: 45,
           requestRetries: "5",
           compactionModel: "fast-a, fast-b",
@@ -199,8 +205,14 @@ test("config UI saves settings, preserves unknown keys, and validates hostile in
     assert.equal(onDisk.compactBuffer, "20%");
     assert.equal(onDisk.keepRecentTokens, "10%");
     assert.equal(onDisk.summaryMaxTokens, "3%");
+    assert.equal(onDisk.summarySkillsTotalTokens, "12%");
+    assert.equal(onDisk.summarySkillMaxTokens, "5%");
     assert.equal(resolveKeepRecentTokens(200000, onDisk.keepRecentTokens), 20000);
     assert.equal(resolveSummaryMaxTokens(200000, 20000, onDisk.summaryMaxTokens), 6000);
+    assert.deepEqual(
+      resolveSummarySkillBudgets(200000, onDisk.summarySkillsTotalTokens, onDisk.summarySkillMaxTokens),
+      { perSkillChars: 40000, totalChars: 96000 },
+    );
     assert.equal(onDisk.maxSteps, 45);
     assert.equal(onDisk.requestRetries, 5);
     assert.deepEqual(onDisk.compactionModel, ["fast-a", "fast-b"]);

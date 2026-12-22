@@ -102,6 +102,8 @@ export interface HarnessConfig {
   archivedMessageLimit: number;
   keepRecentTokens: CompactBuffer | undefined;
   summaryMaxTokens: CompactBuffer | undefined;
+  summarySkillsTotalTokens?: CompactBuffer | undefined;
+  summarySkillMaxTokens?: CompactBuffer | undefined;
   maxSteps?: number;
   maxTokens: number | undefined;
   temperature: number | undefined;
@@ -738,6 +740,14 @@ export function loadConfig(options?: LoadConfigOptions): LoadedConfig {
       minTokens: 1,
       minPercent: 1,
     }),
+    summarySkillsTotalTokens: pickTokenOrPercent("summarySkillsTotalTokens", raw, issues, {
+      minTokens: 0,
+      minPercent: 0,
+    }),
+    summarySkillMaxTokens: pickTokenOrPercent("summarySkillMaxTokens", raw, issues, {
+      minTokens: 0,
+      minPercent: 0,
+    }),
     ...(maxSteps === undefined ? {} : { maxSteps }),
     maxTokens: pickNumber("maxTokens", raw, issues, { integer: true, min: 1 }),
     temperature: pickNumber("temperature", raw, issues, { min: 0, max: 2 }),
@@ -831,6 +841,8 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `archivedMessageLimit: ${config.archivedMessageLimit}`,
     `keepRecentTokens:   ${config.keepRecentTokens ?? "(1/16 of window, 65536 at 1048576)"}`,
     `summaryMaxTokens:   ${config.summaryMaxTokens ?? "(50% of kept tail, or window/32 if tail is 0)"}`,
+    `summarySkillsTotalTokens: ${config.summarySkillsTotalTokens ?? "(8% of window)"}`,
+    `summarySkillMaxTokens: ${config.summarySkillMaxTokens ?? "(4% of window)"}`,
     `maxSteps:           ${config.maxSteps ?? "(unlimited)"}`,
     `maxTokens:          ${config.maxTokens ?? "(provider default)"}`,
     `temperature:        ${config.temperature ?? "(provider default)"}`,

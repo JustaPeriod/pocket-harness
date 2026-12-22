@@ -106,6 +106,7 @@ export interface LoadedSkillRef {
 
 export interface CompactionSkillSummary {
   id: string;
+  description?: string;
   path?: string;
   body?: string;
 }
@@ -116,6 +117,9 @@ export interface PostCompactionLiveState {
   subagents?: readonly CompactionSubagentSummary[];
   skills?: readonly CompactionSkillSummary[];
   instructionPaths?: readonly string[];
+  contextWindow?: number;
+  summarySkillsTotalTokens?: CompactBuffer;
+  summarySkillMaxTokens?: CompactBuffer;
 }
 
 export interface ConversationSummaryContext extends PostCompactionLiveState {
@@ -269,9 +273,39 @@ export function estimateMessageTokens(message: WireMessage, tokenScale = 1): num
 
 const MAX_SUMMARY_JOBS = 20;
 const MAX_SUMMARY_JOB_COMMAND_CHARS = 200;
-const MAX_SUMMARY_SKILL_CHARS = 8_000;
-const MAX_SUMMARY_SKILLS_TOTAL_CHARS = 24_000;
+export const SUMMARY_SKILLS_TOTAL_SHARE = 0.08;
+export const SUMMARY_SKILL_PER_SKILL_SHARE = 0.04;
 const MAX_SUMMARY_INSTRUCTION_PATHS = 10;
+
+export function resolveSummarySkillBudgets(
+  contextWindow?: number,
+  configuredTotal?: CompactBuffer,
+  configuredPerSkill?: CompactBuffer,
+): {
+  perSkillChars: number;
+  totalChars: number;
+} {
+  const effectiveWindow =
+    typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0
+      ? Math.floor(contextWindow)
+      : DEFAULT_CONTEXT_WINDOW;
+  const resolveTokens = (configured: CompactBuffer | undefined, defaultShare: number): number => {
+    if (typeof configured === "number") {
+      return Math.max(0, Math.floor(configured));
+    }
+    if (typeof configured === "string") {
+      const percent = Number(configured.replace(/%$/u, ""));
+      if (Number.isFinite(percent)) {
+        return Math.max(0, Math.floor((effectiveWindow * percent) / 100));
+      }
+    }
+    return Math.floor(effectiveWindow * defaultShare);
+  };
+  return {
+    perSkillChars: resolveTokens(configuredPerSkill, SUMMARY_SKILL_PER_SKILL_SHARE) * 4,
+    totalChars: resolveTokens(configuredTotal, SUMMARY_SKILLS_TOTAL_SHARE) * 4,
+  };
+}
 
 function formatCompactionTrigger(trigger: CompactionTrigger): string {
   if (trigger === "manual") return "manual";
@@ -285,14 +319,14 @@ function pluralize(count: number, singular: string, plural = `${singular}s`): st
 
 function formatSummaryTodos(todos: readonly PlanItem[] | undefined): string | undefined {
   if (todos === undefined) return undefined;
-  if (todos.length === 0) return "Current todo list (authoritative session state):\n(none)";
+  if (todos.length === 0) return "Current todo list:\n(none)";
   const lines = todos.map((todo) => `- [${todo.status}] (${todo.priority}) ${todo.content}`);
-  return `Current todo list (authoritative session state):\n${lines.join("\n")}`;
+  return `Current todo list:\n${lines.join("\n")}`;
 }
 
 function formatSummaryJobs(jobs: readonly CompactionJobSummary[] | undefined): string | undefined {
   if (jobs === undefined) return undefined;
-  if (jobs.length === 0) return "Background shell jobs (authoritative session state):\n(none)";
+  if (jobs.length === 0) return "Background shell jobs:\n(none)";
   const running = jobs.filter((job) => job.status === "running");
   const sortFinished = (items: readonly CompactionJobSummary[]) =>
     items
@@ -331,14 +365,14 @@ function formatSummaryJobs(jobs: readonly CompactionJobSummary[] | undefined): s
         : "";
     return `- ${job.id} [${statusLabel}${unreadTag}]: ${command}${streamNote}`;
   });
-  let header = "Background shell jobs (authoritative session state):";
+  let header = "Background shell jobs:";
   if (omittedRunning > 0 || omittedUnread > 0 || omittedRead > 0) {
     const omittedParts: string[] = [];
     if (omittedRunning > 0) omittedParts.push(`${omittedRunning} running`);
     if (omittedUnread > 0) omittedParts.push(`${omittedUnread} unread`);
     if (omittedRead > 0) omittedParts.push(`${omittedRead} older finished`);
     const suffix = omittedUnread > 0 ? "; call job_list to view all" : "";
-    header = `Background shell jobs (authoritative session state; showing ${selected.length} of ${jobs.length}, ${omittedParts.join(" and ")} omitted${suffix}):`;
+    header = `Background shell jobs (showing ${selected.length} of ${jobs.length}, ${omittedParts.join(" and ")} omitted${suffix}):`;
   }
   return `${header}\n${lines.join("\n")}`;
 }
@@ -371,42 +405,53 @@ function formatSummarySubagents(
         : "";
     return `- ${item.id} [${item.status}${unreadTag}, turns=${item.turns}]: ${title}${preview}`;
   });
-  let header = "Subagents (authoritative session state):";
+  let header = "Subagents:";
   if (omittedRunning > 0 || omittedUnread > 0 || omittedRead > 0) {
     const omittedParts: string[] = [];
     if (omittedRunning > 0) omittedParts.push(`${omittedRunning} running`);
     if (omittedUnread > 0) omittedParts.push(`${omittedUnread} unread`);
     if (omittedRead > 0) omittedParts.push(`${omittedRead} older finished`);
     const suffix = omittedUnread > 0 ? "; call subagent_list to view all" : "";
-    header = `Subagents (authoritative session state; showing ${selected.length} of ${subagents.length}, ${omittedParts.join(" and ")} omitted${suffix}):`;
+    header = `Subagents (showing ${selected.length} of ${subagents.length}, ${omittedParts.join(" and ")} omitted${suffix}):`;
   }
   return `${header}\n${lines.join("\n")}`;
 }
 
 function formatSummarySkills(
   skills: readonly CompactionSkillSummary[] | undefined,
+  contextWindow?: number,
+  configuredTotal?: CompactBuffer,
+  configuredPerSkill?: CompactBuffer,
 ): string | undefined {
-  if (skills === undefined) return undefined;
-  if (skills.length === 0) return "Active loaded skills (authoritative session state):\n(none)";
-  let remainingChars = MAX_SUMMARY_SKILLS_TOTAL_CHARS;
+  if (skills === undefined || skills.length === 0) return undefined;
+  const { perSkillChars, totalChars } = resolveSummarySkillBudgets(
+    contextWindow,
+    configuredTotal,
+    configuredPerSkill,
+  );
+  let remainingChars = totalChars;
   const entries: string[] = [];
-  for (const skill of skills) {
+  for (let index = skills.length - 1; index >= 0; index--) {
+    const skill = skills[index]!;
     const body = skill.body?.trim();
+    const description = skill.description?.trim();
+    const descriptionPart =
+      description !== undefined && description.length > 0 ? ` — ${description}` : "";
     const location = skill.path === undefined ? "" : ` (${skill.path})`;
     if (body === undefined || body.length === 0) {
       entries.push(`- ${skill.id}${location}: (skill no longer available on disk; reload if restored)`);
       continue;
     }
-    if (body.length <= MAX_SUMMARY_SKILL_CHARS && body.length <= remainingChars) {
+    if (body.length <= perSkillChars && body.length <= remainingChars) {
       remainingChars -= body.length;
       entries.push(`### Skill ${skill.id}${location}\n${body}`);
     } else {
       entries.push(
-        `- ${skill.id}${location}: (omitted to stay within budget; reload with the skill tool if needed)`,
+        `- ${skill.id}${descriptionPart}${location}: Full text was cut for space. Call the skill tool with id "${skill.id}" before your next step if you are still on the same task or working on the same files/topic.`,
       );
     }
   }
-  return `Active loaded skills (authoritative session state):\n${entries.join("\n\n")}`;
+  return `Active loaded skills (re-read before your next step — do not rely on memory):\n${entries.join("\n\n")}`;
 }
 
 function formatSummaryInstructionReminder(
@@ -434,10 +479,15 @@ export function formatPostCompactionLiveState(
   if (jobsSection !== undefined) sections.push(jobsSection);
   const subagentsSection = formatSummarySubagents(state.subagents);
   if (subagentsSection !== undefined) sections.push(subagentsSection);
-  const skillsSection = formatSummarySkills(state.skills);
+  const skillsSection = formatSummarySkills(
+    state.skills,
+    state.contextWindow,
+    state.summarySkillsTotalTokens,
+    state.summarySkillMaxTokens,
+  );
   if (skillsSection !== undefined) sections.push(skillsSection);
   if (sections.length === 0) return undefined;
-  return `Latest authoritative session state (supersedes any earlier session state block in this conversation):\n\n${sections.join("\n\n")}`;
+  return `Current session state (overrides any earlier session state in this conversation):\n\n${sections.join("\n\n")}`;
 }
 
 export function withConversationSummary(

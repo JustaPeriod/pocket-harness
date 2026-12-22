@@ -17,6 +17,7 @@ import {
   resolveCompactionReserve,
   resolveKeepRecentTokens,
   resolveSummaryMaxTokens,
+  resolveSummarySkillBudgets,
   selectCompactionTranscript,
   serializeTranscriptLevel,
   splitCompletedHistory,
@@ -374,14 +375,14 @@ test("withConversationSummary stays cache-stable while formatPostCompactionLiveS
   });
   assert.match(
     liveState,
-    /^Latest authoritative session state \(supersedes any earlier session state block in this conversation\):/,
+    /^Current session state \(overrides any earlier session state in this conversation\):/,
   );
-  assert.match(liveState, /Current todo list \(authoritative session state\):/);
+  assert.match(liveState, /Current todo list:/);
   assert.match(liveState, /- \[in_progress\] \(high\) Resolve conflicts/);
   assert.match(liveState, /- \[pending\] \(medium\) Run test suite/);
   assert.match(
     liveState,
-    /Background shell jobs \(authoritative session state; showing 20 of 26, 6 older finished omitted\):/,
+    /Background shell jobs \(showing 20 of 26, 6 older finished omitted\):/,
   );
   assert.match(liveState, /- job_running \[running\]: /);
   assert.match(liveState, /chars omitted/);
@@ -405,7 +406,7 @@ test("withConversationSummary stays cache-stable while formatPostCompactionLiveS
   });
   assert.match(
     overCapState,
-    /Background shell jobs \(authoritative session state; showing 20 of 24, 3 running and 1 older finished omitted\):/,
+    /Background shell jobs \(showing 20 of 24, 3 running and 1 older finished omitted\):/,
   );
   assert.equal(overCapState.split("\n").filter((line) => line.startsWith("- job_")).length, 20);
 
@@ -414,15 +415,20 @@ test("withConversationSummary stays cache-stable while formatPostCompactionLiveS
     jobs: [],
     skills: [],
   });
-  assert.match(emptyState, /Current todo list \(authoritative session state\):\n\(none\)/);
-  assert.match(emptyState, /Background shell jobs \(authoritative session state\):\n\(none\)/);
-  assert.match(emptyState, /Active loaded skills \(authoritative session state\):\n\(none\)/);
+  assert.match(emptyState, /Current todo list:\n\(none\)/);
+  assert.match(emptyState, /Background shell jobs:\n\(none\)/);
+  assert.ok(!emptyState.includes("Active loaded skills"));
 
   const skillState = formatPostCompactionLiveState("summary", {
     instructionPaths: ["AGENTS.md", "packages/app/AGENTS.md"],
     skills: [
       { id: "normal-skill", path: "/repo/.pocket-harness/skills/normal-skill/SKILL.md", body: "Always verify builds." },
-      { id: "huge-skill", path: "/repo/.pocket-harness/skills/huge-skill/SKILL.md", body: "h".repeat(9_000) },
+      {
+        id: "huge-skill",
+        description: "Checks required before deploying",
+        path: "/repo/.pocket-harness/skills/huge-skill/SKILL.md",
+        body: "h".repeat(25_000),
+      },
       { id: "deleted-skill" },
     ],
   });
@@ -430,10 +436,81 @@ test("withConversationSummary stays cache-stable while formatPostCompactionLiveS
     skillState,
     /Repository instructions reminder: continue following the AGENTS\.md instructions from the opening system prompt \(AGENTS\.md, packages\/app\/AGENTS\.md\)\./,
   );
+  assert.match(
+    skillState,
+    /Active loaded skills \(re-read before your next step — do not rely on memory\):/,
+  );
   assert.match(skillState, /### Skill normal-skill \(\/repo\/\.pocket-harness\/skills\/normal-skill\/SKILL\.md\)\nAlways verify builds\./);
-  assert.match(skillState, /- huge-skill .*: \(omitted to stay within budget; reload with the skill tool if needed\)/);
+  assert.match(
+    skillState,
+    /- huge-skill — Checks required before deploying \(\/repo\/\.pocket-harness\/skills\/huge-skill\/SKILL\.md\): Full text was cut for space\. Call the skill tool with id "huge-skill" before your next step if you are still on the same task or working on the same files\/topic\./,
+  );
   assert.match(skillState, /- deleted-skill: \(skill no longer available on disk; reload if restored\)/);
   assert.ok(!emptyState.includes("Repository instructions reminder"));
+});
+
+test("post-compaction skills scale 8% total / 4% per skill with no cap and prioritize last to first", () => {
+  assert.deepEqual(resolveSummarySkillBudgets(32_000), {
+    perSkillChars: 5_120,
+    totalChars: 10_240,
+  });
+  assert.deepEqual(resolveSummarySkillBudgets(undefined), {
+    perSkillChars: 20_480,
+    totalChars: 40_960,
+  });
+  assert.deepEqual(resolveSummarySkillBudgets(1_000_000), {
+    perSkillChars: 160_000,
+    totalChars: 320_000,
+  });
+  assert.deepEqual(resolveSummarySkillBudgets(2_000_000), {
+    perSkillChars: 320_000,
+    totalChars: 640_000,
+  });
+
+  // On a 1M window (320k total, 160k per skill), three 140k-char skills exceed total (420k > 320k),
+  // so the last two (newest) are kept in last-to-first order and the first (oldest) is omitted.
+  const oneMillionState = formatPostCompactionLiveState("summary", {
+    contextWindow: 1_000_000,
+    skills: [
+      { id: "oldest-skill", path: "/skills/oldest/SKILL.md", body: "a".repeat(140_000) },
+      { id: "middle-skill", path: "/skills/middle/SKILL.md", body: "b".repeat(140_000) },
+      { id: "newest-skill", path: "/skills/newest/SKILL.md", body: "c".repeat(140_000) },
+    ],
+  });
+  assert.match(oneMillionState, /### Skill newest-skill \(\/skills\/newest\/SKILL\.md\)\nc{140000}/);
+  assert.match(oneMillionState, /### Skill middle-skill \(\/skills\/middle\/SKILL\.md\)\nb{140000}/);
+  assert.match(
+    oneMillionState,
+    /- oldest-skill \(\/skills\/oldest\/SKILL\.md\): Full text was cut for space\. Call the skill tool with id "oldest-skill" before your next step if you are still on the same task or working on the same files\/topic\./,
+  );
+  assert.ok(
+    oneMillionState.indexOf("newest-skill") < oneMillionState.indexOf("middle-skill") &&
+      oneMillionState.indexOf("middle-skill") < oneMillionState.indexOf("oldest-skill"),
+  );
+
+  // No upper cap: a 250k-char skill fits on a 2M window (320k per-skill budget) but not on a 1M window.
+  const twoMillionState = formatPostCompactionLiveState("summary", {
+    contextWindow: 2_000_000,
+    skills: [{ id: "giant-skill", path: "/skills/giant/SKILL.md", body: "g".repeat(250_000) }],
+  });
+  assert.match(twoMillionState, /### Skill giant-skill \(\/skills\/giant\/SKILL\.md\)\ng{250000}/);
+
+  // Custom percent and token overrides.
+  assert.deepEqual(resolveSummarySkillBudgets(1_000_000, "12%", "6%"), {
+    perSkillChars: 240_000,
+    totalChars: 480_000,
+  });
+  assert.deepEqual(resolveSummarySkillBudgets(1_000_000, 10_000, 3_000), {
+    perSkillChars: 12_000,
+    totalChars: 40_000,
+  });
+  const customOverrideState = formatPostCompactionLiveState("summary", {
+    contextWindow: 100_000,
+    summarySkillsTotalTokens: "10%",
+    summarySkillMaxTokens: "5%",
+    skills: [{ id: "custom-skill", path: "/skills/custom/SKILL.md", body: "x".repeat(18_000) }],
+  });
+  assert.match(customOverrideState, /### Skill custom-skill \(\/skills\/custom\/SKILL\.md\)\nx{18000}/);
 });
 
 test("tool pruning protects loaded skill outputs while pruning other older tool outputs", () => {

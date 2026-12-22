@@ -519,7 +519,7 @@ test("post-compaction live state includes running, unread with preview, and caps
     ],
   });
   assert.ok(block);
-  assert.match(block, /Subagents \(authoritative session state; showing 7 of 9, 2 older finished omitted\):/);
+  assert.match(block, /Subagents \(showing 7 of 9, 2 older finished omitted\):/);
   assert.match(block, /ph_sub1 \[running, turns=1\]: Audit auth/);
   assert.match(block, /ph_sub2 \[completed, unread, turns=2\]: Write docs — Updated README sections/);
   assert.doesNotMatch(block, /ph_old_0/);

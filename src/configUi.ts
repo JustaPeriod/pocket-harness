@@ -548,6 +548,8 @@ const ALL_CONFIG_KEYS = [
   "compactBuffer",
   "keepRecentTokens",
   "summaryMaxTokens",
+  "summarySkillsTotalTokens",
+  "summarySkillMaxTokens",
   "archivedMessageLimit",
   "compactionEffort",
   "compactionModel",
@@ -1100,6 +1102,8 @@ function validateAndSanitizePatch(
   checkNumber("contextWindow", { integer: true, min: 256 });
   checkTokenOrPercent("keepRecentTokens", "Keep recent history", { minTokens: 0, minPercent: 0 });
   checkTokenOrPercent("summaryMaxTokens", "Maximum summary size", { minTokens: 1, minPercent: 1 });
+  checkTokenOrPercent("summarySkillsTotalTokens", "Post-compaction skills total budget", { minTokens: 0, minPercent: 0 });
+  checkTokenOrPercent("summarySkillMaxTokens", "Post-compaction per-skill limit", { minTokens: 0, minPercent: 0 });
   checkNumber("archivedMessageLimit", { integer: true, min: 1, max: 100_000 });
   checkStringList("compactionModel");
   checkModelRefMap("compactionModels");
@@ -1313,6 +1317,8 @@ function buildTestConfig(draft: Record<string, unknown>): { config?: HarnessConf
       typeof sanitized.archivedMessageLimit === "number" ? sanitized.archivedMessageLimit : 200,
     keepRecentTokens: sanitized.keepRecentTokens as HarnessConfig["keepRecentTokens"],
     summaryMaxTokens: sanitized.summaryMaxTokens as HarnessConfig["summaryMaxTokens"],
+    summarySkillsTotalTokens: sanitized.summarySkillsTotalTokens as HarnessConfig["summarySkillsTotalTokens"],
+    summarySkillMaxTokens: sanitized.summarySkillMaxTokens as HarnessConfig["summarySkillMaxTokens"],
     maxTokens: typeof sanitized.maxTokens === "number" ? sanitized.maxTokens : undefined,
     temperature: typeof sanitized.temperature === "number" ? sanitized.temperature : undefined,
     requestTimeoutMs: typeof sanitized.requestTimeoutMs === "number" ? sanitized.requestTimeoutMs : 180_000,
