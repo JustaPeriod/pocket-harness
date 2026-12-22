@@ -907,3 +907,83 @@ test("PH-01: Python snippets do not shadow stdlib via workspace PYTHONPATH and W
     removeDir(root);
   }
 });
+
+test("PH-06: Workspace rejects foreign Windows network paths before touching the filesystem", { skip: process.platform !== "win32" }, async () => {
+  const root = tempDir("ph06-unc");
+  try {
+    const workspace = new Workspace(root);
+    const context = contextFor(workspace, { shellTimeoutMs: 5_000, webSearchUrl: "" });
+    const foreignPaths = [
+      "\\\\192.0.2.1\\nosuchshare\\x.txt",
+      "//192.0.2.1/nosuchshare/x.txt",
+      "\\\\?\\UNC\\192.0.2.1\\nosuchshare\\x.txt",
+      "\\\\.\\UNC\\192.0.2.1\\nosuchshare\\x.txt",
+    ];
+    const started = performance.now();
+    for (const target of foreignPaths) {
+      assert.throws(
+        () => workspace.resolve(target, "read"),
+        /Path is outside the workspace roots \(read\)/,
+      );
+      const readRes = await executeTool("read_file", { path: target }, context);
+      assert.equal(readRes.isError, true);
+      assert.match(readRes.output, /Path is outside the workspace roots/);
+      const writeRes = await executeTool("write_file", { path: target, content: "x" }, context);
+      assert.equal(writeRes.isError, true);
+      assert.match(writeRes.output, /Path is outside the workspace roots/);
+    }
+    const elapsedMs = performance.now() - started;
+    assert.ok(elapsedMs < 2000, `Expected immediate text-only rejection without network I/O, took ${elapsedMs}ms`);
+
+    // Valid extended-length local drive paths inside the workspace must still work.
+    fs.writeFileSync(path.join(root, "local.txt"), "hello\n");
+    const extendedLocal = `\\\\?\\${path.join(root, "local.txt")}`;
+    const resolvedExtended = workspace.resolve(extendedLocal, "read");
+    assert.equal(resolvedExtended.toLowerCase(), path.join(workspace.cwd, "local.txt").toLowerCase());
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("PH-10: Running-agent probe server survives abrupt client disconnects without crashing", async () => {
+  const root = tempDir("ph10-probe");
+  const runningDir = path.join(root, "running");
+  const { registerRunningAgent } = await import("../dist/runningAgents.js");
+  const net = await import("node:net");
+  let release;
+  try {
+    release = await registerRunningAgent("acp", root, runningDir);
+    const markerFile = fs.readdirSync(runningDir).find((name) => name.endsWith(".json"));
+    assert.ok(markerFile);
+    const marker = JSON.parse(fs.readFileSync(path.join(runningDir, markerFile), "utf8"));
+    assert.ok(marker.port > 0);
+
+    // Connect and forcibly reset the socket without reading the reply.
+    for (let i = 0; i < 5; i++) {
+      await new Promise((resolve) => {
+        const sock = net.createConnection({ host: "127.0.0.1", port: marker.port });
+        sock.on("error", () => {});
+        sock.once("connect", () => {
+          setTimeout(() => {
+            sock.resetAndDestroy();
+            resolve();
+          }, 15);
+        });
+      });
+    }
+
+    // Probe server must still be alive and return the nonce to a normal reader.
+    const reply = await new Promise((resolve, reject) => {
+      const sock = net.createConnection({ host: "127.0.0.1", port: marker.port });
+      let data = "";
+      sock.setEncoding("utf8");
+      sock.on("data", (chunk) => { data += chunk; });
+      sock.once("error", reject);
+      sock.once("end", () => resolve(data.trim()));
+    });
+    assert.equal(reply, marker.nonce);
+  } finally {
+    release?.();
+    removeDir(root);
+  }
+});

@@ -1245,6 +1245,56 @@ export function createAcpApp(
     });
   };
 
+  const pendingMcpRetries = new WeakMap<AgentSession, McpServerSpec[]>();
+
+  const buildMcpConnectOptions = (
+    session: AgentSession,
+    client: acp.AgentContext,
+    onFailure: (name: string, index?: number) => void,
+    timeoutMs?: number,
+  ) => {
+    const roots: McpRoot[] = session.workspace.roots.map((root) => ({
+      uri: pathToFileURL(root).href,
+      name: NodePath.basename(root),
+    }));
+    return {
+      elicitation: clientSupportsElicitationForm,
+      elicitationUrl: clientSupportsElicitationUrl,
+      roots,
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      acpTransport: {
+        request: (method: string, params: unknown, signal: AbortSignal) =>
+          measureAcp(config, `MCP request session=${session.id} method=${method}`, () => client.request(method, params, { cancellationSignal: signal, stopWaitingOnCancel: true })),
+        notify: (method: string, params: unknown) => client.notify(method, params),
+        allowLegacyT3: clientIsLegacyT3,
+      },
+      onConnectionFailure: onFailure,
+      sampling: (request: Parameters<typeof core.sampleMcp>[1], signal: AbortSignal, callerSessionId?: string) => {
+        const activePrompt = activePrompts.get(session.id);
+        return core.sampleMcp(session, request, signal, async (result, meta) => {
+          const usage = toTokenUsage(result.usage);
+          if (usage !== undefined && !meta.background && activePrompt?.session === session) {
+            activePrompt.recordTurnUsage(usage);
+          }
+          if (clientSupportsTokenUsage && usage !== undefined) {
+            const event = { usage, ...(result.model === undefined ? {} : { model: result.model }) };
+            if (sessions.get(session.id) === session && mcpActiveSessions.has(session.id)) {
+              await sendSamplingUsage(session.id, client, event);
+            } else {
+              const pending = pendingSamplingUsage.get(session) ?? [];
+              pending.push(event);
+              pendingSamplingUsage.set(session, pending);
+            }
+          }
+        }, callerSessionId);
+      },
+      onToolsChanged: (bindings: AgentSession["mcpTools"]) => {
+        session.mcpTools = bindings;
+        core.rebindPluginTools(session);
+      },
+    };
+  };
+
   const connectMcpForSession = async (
     session: AgentSession,
     rawServers: readonly acp.McpServer[] | null | undefined,
@@ -1252,54 +1302,68 @@ export function createAcpApp(
     connectionId = session.id,
   ): Promise<void> => {
     const servers = mcpServerSpecs(rawServers);
-    const failedServers: string[] = [];
-    const roots: McpRoot[] = session.workspace.roots.map((root) => ({
-      uri: pathToFileURL(root).href,
-      name: NodePath.basename(root),
-    }));
+    const failedIndices = new Set<number>();
     session.mcpTools = await mcpManager.connectSession(
       connectionId,
       servers,
       session.workspace.cwd,
-      {
-        elicitation: clientSupportsElicitationForm,
-        elicitationUrl: clientSupportsElicitationUrl,
-        roots,
-        acpTransport: {
-          request: (method: string, params: unknown, signal: AbortSignal) =>
-            measureAcp(config, `MCP request session=${session.id} method=${method}`, () => client.request(method, params, { cancellationSignal: signal, stopWaitingOnCancel: true })),
-          notify: (method: string, params: unknown) => client.notify(method, params),
-          allowLegacyT3: clientIsLegacyT3,
-        },
-        onConnectionFailure: (name) => { failedServers.push(name); },
-        sampling: (request, signal, callerSessionId) => {
-          const activePrompt = activePrompts.get(session.id);
-          return core.sampleMcp(session, request, signal, async (result, meta) => {
-            const usage = toTokenUsage(result.usage);
-            if (usage !== undefined && !meta.background && activePrompt?.session === session) {
-              activePrompt.recordTurnUsage(usage);
-            }
-            if (clientSupportsTokenUsage && usage !== undefined) {
-              const event = { usage, ...(result.model === undefined ? {} : { model: result.model }) };
-              if (sessions.get(session.id) === session && mcpActiveSessions.has(session.id)) {
-                await sendSamplingUsage(session.id, client, event);
-              } else {
-                const pending = pendingSamplingUsage.get(session) ?? [];
-                pending.push(event);
-                pendingSamplingUsage.set(session, pending);
-              }
-            }
-          }, callerSessionId);
-        },
-        onToolsChanged: (bindings) => {
-          session.mcpTools = bindings;
-          core.rebindPluginTools(session);
-        },
-      },
+      buildMcpConnectOptions(session, client, (_name, index) => {
+        if (index !== undefined) failedIndices.add(index);
+      }),
     );
-    if (failedServers.length > 0) {
-      mcpManager.closeSession(connectionId);
-      throw new acp.RequestError(-32603, `Could not connect MCP server(s): ${failedServers.join(", ")}. Check their configuration and logs.`);
+    const failedSpecs = servers.filter((_spec, index) => failedIndices.has(index));
+    if (failedSpecs.length > 0) {
+      pendingMcpRetries.set(session, failedSpecs);
+      debugLog(
+        config,
+        `MCP server(s) unavailable for session ${session.id}: ${failedSpecs.map((spec) => spec.name).join(", ")}. Continuing with healthy servers.`,
+      );
+    } else {
+      pendingMcpRetries.delete(session);
+    }
+  };
+
+  const retryMissingMcpForSession = async (
+    session: AgentSession,
+    client: acp.AgentContext,
+    signal: AbortSignal,
+  ): Promise<void> => {
+    const failedSpecs = pendingMcpRetries.get(session);
+    if (failedSpecs === undefined || failedSpecs.length === 0) return;
+    const stillFailedIndices = new Set<number>();
+    const updatedBindings = await mcpManager.connectAdditionalServers(
+      session.id,
+      failedSpecs,
+      session.workspace.cwd,
+      buildMcpConnectOptions(session, client, (_name, index) => {
+        if (index !== undefined) stillFailedIndices.add(index);
+      }, 3_000),
+      signal,
+    );
+    if (signal.aborted) return;
+    if (updatedBindings !== undefined) {
+      session.mcpTools = updatedBindings;
+      core.rebindPluginTools(session);
+    }
+    const stillFailedSpecs = failedSpecs.filter((_spec, index) => stillFailedIndices.has(index));
+    if (stillFailedSpecs.length > 0) {
+      pendingMcpRetries.set(session, stillFailedSpecs);
+      const names = [...new Set(stillFailedSpecs.map((spec) => spec.name))];
+      const noticeId = `mcp_notice_${NodeCrypto.randomUUID()}`;
+      const noticeText = `MCP notice: Could not connect to ${names.join(", ")}. Continuing without their tools.\n\n`;
+      await client.notify("session/update", {
+        sessionId: session.id,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          messageId: noticeId,
+          content: {
+            type: "text",
+            text: noticeText,
+          },
+        },
+      });
+    } else {
+      pendingMcpRetries.delete(session);
     }
   };
 
@@ -2035,6 +2099,12 @@ export function createAcpApp(
             onTurnUsage: recordTurnUsage,
           }, session);
         timingHost = host;
+        await retryMissingMcpForSession(session, context.client, controller.signal);
+        if (controller.signal.aborted) {
+          promptActive = false;
+          const usage = toPromptResponseUsage(turnUsage);
+          return { stopReason: "cancelled" as const, ...(usage === undefined ? {} : { usage }) };
+        }
         const stopReason = await core.prompt(session, content, host, controller.signal);
         promptActive = false;
         if (stopReason === "end_turn" && !controller.signal.aborted) {

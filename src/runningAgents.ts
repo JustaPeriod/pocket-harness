@@ -121,6 +121,7 @@ export async function registerRunningAgent(
   const tempPath = path.join(runningDir, `pid-${process.pid}-${nonce.slice(0, 8)}.tmp`);
 
   const probeServer = net.createServer((socket) => {
+    socket.on("error", () => {});
     socket.end(`${nonce}\n`);
   });
 
@@ -128,6 +129,7 @@ export async function registerRunningAgent(
     probeServer.once("error", reject);
     probeServer.listen(0, "127.0.0.1", () => {
       probeServer.off("error", reject);
+      probeServer.on("error", () => {});
       resolve();
     });
   });

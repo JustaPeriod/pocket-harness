@@ -132,6 +132,41 @@ export class Workspace {
     this.allowOutsideRoots = options?.allowOutsideRoots === true;
   }
 
+  private isForeignNetworkPath(candidate: string): boolean {
+    if (process.platform !== "win32") return false;
+    const normalized = candidate.replace(/\//gu, "\\");
+    // Allow extended-length local drive paths (\\?\C:\... and \\.\C:\...) through to normal containment.
+    if (/^\\\\[?.]\\[a-zA-Z]:(?:\\|$)/u.test(normalized)) return false;
+
+    const toCanonicalUnc = (value: string): string | undefined => {
+      const norm = value.replace(/\//gu, "\\");
+      const uncExtended = /^\\\\[?.]\\UNC\\([^\\]+)\\([^\\]+)(.*)$/iu.exec(norm);
+      if (uncExtended !== null) {
+        const rest = uncExtended[3] ?? "";
+        // Raw \\?\UNC\ paths do not collapse ".." segments in Windows; refuse traversal lexically.
+        if (rest.split("\\").includes("..")) return "__TRAVERSAL__";
+        return path.win32.normalize(`\\\\${uncExtended[1]!}\\${uncExtended[2]!}${rest}`).toLowerCase();
+      }
+      const unc = /^\\\\([^\\?.][^\\]*)\\([^\\]+)(.*)$/u.exec(norm);
+      if (unc !== null) {
+        return path.win32.normalize(`\\\\${unc[1]!}\\${unc[2]!}${unc[3] ?? ""}`).toLowerCase();
+      }
+      return undefined;
+    };
+
+    const uncCandidate = toCanonicalUnc(normalized);
+    if (uncCandidate === "__TRAVERSAL__") return true;
+    if (uncCandidate === undefined) {
+      // Reject bare \\server, //server, or non-drive device prefixes like \\?\Volume...
+      return normalized.startsWith("\\\\");
+    }
+    return !this.roots.some((root) => {
+      const uncRoot = toCanonicalUnc(root);
+      if (uncRoot === undefined || uncRoot === "__TRAVERSAL__") return false;
+      return pathIsWithinRoot(uncCandidate, uncRoot);
+    });
+  }
+
   resolve(inputPath: string, mode: "read" | "write" = "read"): string {
     if (typeof inputPath !== "string" || inputPath.trim().length === 0) {
       throw new WorkspaceError("Path is required.");
@@ -142,6 +177,11 @@ export class Workspace {
     const candidate = path.isAbsolute(inputPath)
       ? inputPath
       : path.resolve(this.cwd, inputPath);
+    if (!this.allowOutsideRoots && this.isForeignNetworkPath(candidate)) {
+      throw new WorkspaceError(
+        `Path is outside the workspace roots (${mode}): ${inputPath}`,
+      );
+    }
     let canonical: string;
     try {
       canonical = canonicalizeForContainment(candidate);

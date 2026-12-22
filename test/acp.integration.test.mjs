@@ -1744,11 +1744,24 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
     assert.deepEqual(initialized.agentCapabilities.mcpCapabilities, { http: true, sse: true, acp: true });
     assert.equal(initialized.agentCapabilities.promptCapabilities.embeddedContext, true);
 
-    await assert.rejects(client.request("session/new", {
+    const partialSession = await client.request("session/new", {
       cwd: workspace,
-      mcpServers: [{ type: "http", name: "unreachable", url: "http://127.0.0.1:1/mcp", headers: [] }],
-    }), (error) => error.code === -32603 && /unreachable/.test(error.message));
+      mcpServers: [
+        ...mcpServers,
+        { type: "http", name: "unreachable", url: "http://127.0.0.1:1/mcp", headers: [] },
+      ],
+    });
+    assert.match(partialSession.sessionId, /^ph_[a-z0-9]+$/u);
+    const partialStart = client.notifications.length;
+    const partialPrompt = await client.request("session/prompt", {
+      sessionId: partialSession.sessionId,
+      prompt: [{ type: "text", text: "Hello!" }],
+    });
+    assert.equal(partialPrompt.stopReason, "end_turn");
+    assert.match(assistantTextSince(client, partialStart), /Could not connect to unreachable/);
+    await client.request("session/delete", { sessionId: partialSession.sessionId });
     assert.equal((await client.request("session/list", { cwd: workspace })).sessions.length, 0);
+    client.notifications.length = 0;
 
     const newSession = await client.request("session/new", {
       cwd: workspace,
@@ -2345,18 +2358,44 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
     });
     const sessionId = newSession.sessionId;
 
-    const failingServers = [{ type: "http", name: "unreachable", url: "http://127.0.0.1:1/mcp", headers: [] }];
-    const sessionStore = new SessionStore(dataDir);
-    const original = sessionStore.load(sessionId);
-    for (const method of ["session/load", "session/resume", "session/fork"]) {
-      await assert.rejects(client.request(method, {
-        sessionId, cwd: workspace, additionalDirectories: [], mcpServers: failingServers,
-      }), (error) => error.code === -32603 && /unreachable/.test(error.message));
-      const saved = sessionStore.load(sessionId);
-      assert.deepEqual(saved.additionalDirectories, [canonicalExtra]);
-      assert.deepEqual(saved.childSessionIds ?? [], original.childSessionIds ?? []);
-      assert.equal(sessionStore.list().length, 1);
+    const failingServers = [
+      ...mcpServers,
+      { type: "http", name: "unreachable", url: "http://127.0.0.1:1/mcp", headers: [] },
+    ];
+    for (const method of ["session/load", "session/resume"]) {
+      const res = await client.request(method, {
+        sessionId, cwd: workspace, additionalDirectories: [extraDir], mcpServers: failingServers,
+      });
+      assert.ok(res);
     }
+    const forkedWithMissing = await client.request("session/fork", {
+      sessionId, cwd: workspace, additionalDirectories: [extraDir], mcpServers: failingServers,
+    });
+    assert.ok(forkedWithMissing.sessionId);
+    const forkedStart = client.notifications.length;
+    const forkedPrompt = await client.request("session/prompt", {
+      sessionId: forkedWithMissing.sessionId,
+      prompt: [{ type: "text", text: "Use image tool" }],
+    });
+    assert.equal(forkedPrompt.stopReason, "end_turn");
+    assert.match(assistantTextSince(client, forkedStart), /Could not connect to unreachable/);
+    assert.match(assistantTextSince(client, forkedStart), /Saw image\./);
+    const completedForkedTool = client.notifications
+      .slice(forkedStart)
+      .find(
+        (message) =>
+          message.method === "session/update" &&
+          message.params.update.sessionUpdate === "tool_call_update" &&
+          message.params.update.toolCallId === "call_image_tool" &&
+          message.params.update.status === "completed",
+      );
+    assert.ok(completedForkedTool, "expected healthy MCP tool to actually succeed despite unreachable sibling");
+    await client.request("session/delete", { sessionId: forkedWithMissing.sessionId });
+
+    // Reconnect sessionId cleanly without the unreachable server for the rest of the test.
+    await client.request("session/resume", {
+      sessionId, cwd: workspace, additionalDirectories: [extraDir], mcpServers,
+    });
 
     const imageStart = client.notifications.length;
     const imageResult = await client.request("session/prompt", {

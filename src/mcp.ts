@@ -101,7 +101,8 @@ export interface McpConnectionOptions {
 
 export interface McpConnectOptions extends McpConnectionOptions {
   onToolsChanged?: (bindings: McpToolBinding[]) => void;
-  onConnectionFailure?: (name: string) => void;
+  onConnectionFailure?: (name: string, index?: number) => void;
+  timeoutMs?: number;
 }
 
 interface McpRemoteTool {
@@ -756,7 +757,7 @@ abstract class McpConnectionBase {
     return Object.hasOwn(this.serverCapabilities, "prompts");
   }
 
-  async initialize(): Promise<void> {
+  async initialize(timeoutMs = HANDSHAKE_TIMEOUT_MS, signal?: AbortSignal): Promise<void> {
     const result = await this.request(
       "initialize",
       {
@@ -764,7 +765,7 @@ abstract class McpConnectionBase {
         capabilities: this.clientCapabilities,
         clientInfo: { name: APP_NAME, version: VERSION },
       },
-      { timeoutMs: HANDSHAKE_TIMEOUT_MS },
+      { timeoutMs, ...(signal === undefined ? {} : { signal }) },
     );
     this.serverCapabilities =
       isRecord(result) && isRecord(result.capabilities) ? result.capabilities : {};
@@ -1006,20 +1007,24 @@ class McpAcpConnection extends McpConnectionBase {
   }
 
   protected closeTransport(): void {
+    this.closeController.abort();
     if (this.legacyConnectionId === undefined) return;
     const connectionId = this.legacyConnectionId;
     this.legacyConnectionId = undefined;
     void this.transport.request("mcp/disconnect", { connectionId }, AbortSignal.timeout(5_000)).catch(() => {});
   }
 
-  override async initialize(): Promise<void> {
+  override async initialize(timeoutMs = HANDSHAKE_TIMEOUT_MS, signal?: AbortSignal): Promise<void> {
+    const signals: AbortSignal[] = [AbortSignal.timeout(timeoutMs), this.closeController.signal];
+    if (signal !== undefined) signals.push(signal);
+    const combinedSignal = AbortSignal.any(signals);
     if (this.transport.allowLegacyT3) {
       // T3's deployed connection-oriented bridge reports an internal error for
       // the newer envelope, so detect that bridge by trying its connect method.
       let connected: unknown;
       let hasLegacyBridge = true;
       try {
-        connected = await this.transport.request("mcp/connect", { serverId: this.serverId }, AbortSignal.timeout(HANDSHAKE_TIMEOUT_MS));
+        connected = await this.transport.request("mcp/connect", { serverId: this.serverId }, combinedSignal);
       } catch (error) {
         const code = isRecord(error) ? error.code : undefined;
         if (code !== -32601 && code !== -32602) throw error;
@@ -1029,16 +1034,22 @@ class McpAcpConnection extends McpConnectionBase {
         if (!isRecord(connected) || typeof connected.connectionId !== "string") {
           throw new Error(`MCP server "${this.name}" returned an invalid connection ID.`);
         }
+        if (this.closeController.signal.aborted || combinedSignal.aborted) {
+          void this.transport
+            .request("mcp/disconnect", { connectionId: connected.connectionId }, AbortSignal.timeout(5_000))
+            .catch(() => {});
+          throw abortError();
+        }
         this.legacyConnectionId = connected.connectionId;
         // The old bridge cannot forward server-initiated requests back to us.
         delete this.clientCapabilities.roots;
         delete this.clientCapabilities.elicitation;
         delete this.clientCapabilities.sampling;
-        await super.initialize();
+        await super.initialize(timeoutMs, combinedSignal);
         return;
       }
     }
-    const result = await this.request("server/discover", {}, { timeoutMs: HANDSHAKE_TIMEOUT_MS });
+    const result = await this.request("server/discover", {}, { timeoutMs, signal: combinedSignal });
     if (!isRecord(result) || !Array.isArray(result.supportedVersions) || !result.supportedVersions.includes("2026-07-28")) {
       throw new Error(`MCP server "${this.name}" does not support the required stateless protocol version.`);
     }
@@ -2376,12 +2387,13 @@ export class McpManager {
     options: McpConnectOptions = {},
   ): Promise<McpToolBinding[]> {
     this.closeSession(sessionId);
-    const entries: SessionConnectionEntry[] = [];
-    for (const spec of servers) {
+    const entries: Array<{ entry: SessionConnectionEntry; index: number }> = [];
+    for (let index = 0; index < servers.length; index++) {
+      const spec = servers[index]!;
       try {
-        entries.push({ connection: createConnection(spec, cwd, this.log, options), tools: [] });
+        entries.push({ entry: { connection: createConnection(spec, cwd, this.log, options), tools: [] }, index });
       } catch (error) {
-        options.onConnectionFailure?.(spec.name);
+        options.onConnectionFailure?.(spec.name, index);
         this.log?.(
           `Could not connect MCP server "${spec.name}": ${errorMessage(error)}`,
         );
@@ -2389,12 +2401,12 @@ export class McpManager {
     }
     const state: SessionMcpState = {
       sessionId,
-      connections: entries,
+      connections: entries.map((item) => item.entry),
       roots: [...(options.roots ?? [])],
       ...(options.onToolsChanged === undefined ? {} : { onToolsChanged: options.onToolsChanged }),
       rebuildChain: Promise.resolve(),
     };
-    for (const entry of entries) {
+    for (const { entry } of entries) {
       entry.connection.setToolsChangedListener(() => {
         state.rebuildChain = state.rebuildChain
           .then(() => this.refreshTools(state, entry))
@@ -2403,11 +2415,12 @@ export class McpManager {
           });
       });
     }
+    const connectTimeoutMs = options.timeoutMs ?? HANDSHAKE_TIMEOUT_MS;
     const results = await Promise.all(
-      entries.map(async (entry) => {
+      entries.map(async ({ entry, index }) => {
         const started = performance.now();
         try {
-          await entry.connection.initialize();
+          await entry.connection.initialize(connectTimeoutMs);
           entry.tools = entry.connection.supportsTools() ? await entry.connection.listTools() : [];
           this.log?.(
             `Connected MCP server "${entry.connection.name}" with ${entry.tools.length} tool(s).`,
@@ -2416,7 +2429,7 @@ export class McpManager {
           return true;
         } catch (error) {
           entry.connection.close();
-          options.onConnectionFailure?.(entry.connection.name);
+          options.onConnectionFailure?.(entry.connection.name, index);
           this.log?.(
             `Could not connect MCP server "${entry.connection.name}": ${errorMessage(error)}`,
           );
@@ -2425,9 +2438,107 @@ export class McpManager {
         }
       }),
     );
-    state.connections = entries.filter((_entry, index) => results[index] === true);
+    state.connections = entries.filter((_item, i) => results[i] === true).map((item) => item.entry);
     this.sessions.set(sessionId, state);
     return this.buildSessionBindings(state);
+  }
+
+  async connectAdditionalServers(
+    sessionId: string,
+    servers: readonly McpServerSpec[],
+    cwd: string,
+    options: McpConnectOptions = {},
+    signal?: AbortSignal,
+  ): Promise<McpToolBinding[] | undefined> {
+    const state = this.sessions.get(sessionId);
+    if (state === undefined || servers.length === 0) return undefined;
+    if (signal?.aborted) return undefined;
+
+    const entries: Array<{ entry: SessionConnectionEntry; index: number; toolsDirty: boolean }> = [];
+    for (let index = 0; index < servers.length; index++) {
+      const spec = servers[index]!;
+      try {
+        const entry: SessionConnectionEntry = {
+          connection: createConnection(spec, cwd, this.log, options),
+          tools: [],
+        };
+        const record = { entry, index, toolsDirty: false };
+        entry.connection.setToolsChangedListener(() => {
+          if (!state.connections.includes(entry)) {
+            record.toolsDirty = true;
+            return;
+          }
+          state.rebuildChain = state.rebuildChain
+            .then(() => this.refreshTools(state, entry))
+            .catch(() => {
+              // refreshTools logs its own errors.
+            });
+        });
+        entries.push(record);
+      } catch (error) {
+        options.onConnectionFailure?.(spec.name, index);
+        this.log?.(
+          `Could not connect MCP server "${spec.name}": ${errorMessage(error)}`,
+        );
+      }
+    }
+    const addedEntries = new Set(entries.map((item) => item.entry));
+    const cleanupAdded = (): void => {
+      state.connections = state.connections.filter((existing) => !addedEntries.has(existing));
+      for (const { entry } of entries) entry.connection.close();
+    };
+    if (signal !== undefined) {
+      if (signal.aborted) {
+        cleanupAdded();
+        return undefined;
+      }
+      signal.addEventListener("abort", cleanupAdded, { once: true });
+    }
+    const retryTimeoutMs = options.timeoutMs ?? 3_000;
+    try {
+      await Promise.all(
+        entries.map(async (record) => {
+          const { entry, index } = record;
+          const started = performance.now();
+          const attemptSignal = signal === undefined
+            ? AbortSignal.timeout(retryTimeoutMs)
+            : AbortSignal.any([signal, AbortSignal.timeout(retryTimeoutMs)]);
+          try {
+            await entry.connection.initialize(retryTimeoutMs, attemptSignal);
+            entry.tools = entry.connection.supportsTools() ? await entry.connection.listTools(attemptSignal) : [];
+            while (record.toolsDirty && entry.connection.supportsTools()) {
+              record.toolsDirty = false;
+              entry.tools = await entry.connection.listTools(attemptSignal);
+            }
+            if (signal?.aborted || this.sessions.get(sessionId) !== state) {
+              entry.connection.close();
+              return false;
+            }
+            state.connections.push(entry);
+            this.log?.(
+              `Connected MCP server "${entry.connection.name}" with ${entry.tools.length} tool(s).`,
+            );
+            this.log?.(`Performance: MCP reconnect server=${entry.connection.name} session=${sessionId} status=completed duration_ms=${Math.round(performance.now() - started)}`);
+            return true;
+          } catch (error) {
+            entry.connection.close();
+            options.onConnectionFailure?.(entry.connection.name, index);
+            this.log?.(
+              `Could not connect MCP server "${entry.connection.name}": ${errorMessage(error)}`,
+            );
+            this.log?.(`Performance: MCP reconnect server=${entry.connection.name} session=${sessionId} status=failed duration_ms=${Math.round(performance.now() - started)}`);
+            return false;
+          }
+        }),
+      );
+      if (signal?.aborted || this.sessions.get(sessionId) !== state) {
+        cleanupAdded();
+        return undefined;
+      }
+      return this.buildSessionBindings(state);
+    } finally {
+      signal?.removeEventListener("abort", cleanupAdded);
+    }
   }
 
   replaceSession(stagedId: string, sessionId: string): void {
