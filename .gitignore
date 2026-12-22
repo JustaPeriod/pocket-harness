@@ -5,3 +5,4 @@ build/
 /config.json
 /README.md
 *.log
+*.lnk
