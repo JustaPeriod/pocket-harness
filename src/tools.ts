@@ -16,6 +16,12 @@ import { buildChildEnv } from "./config.js";
 import { loadSkill } from "./extensibility.js";
 import { compilePathGlob, extractGlobDirectoryPrefix, walkGitIgnoredFiles } from "./gitignore.js";
 import {
+  detectOutline,
+  findEnclosingSymbol,
+  languageForFile,
+  type OutlineEntry,
+} from "./outline.js";
+import {
   SCRIPT_LANGUAGES,
   detectScriptRuntime,
   detectShell,
@@ -93,6 +99,11 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
             minimum: 1,
             maximum: MAX_READ_LINES,
             description: `Maximum lines to return. Defaults to ${DEFAULT_READ_LINES}.`,
+          },
+          outline: {
+            type: "boolean",
+            description:
+              "Set to true to list structural declarations (functions, classes, headings, top-level keys) with line numbers instead of file contents. Cannot be combined with offset, limit, or cursor.",
           },
         },
         required: ["path"],
@@ -893,13 +904,14 @@ export function describeToolCall(
   switch (name) {
     case "read_file": {
       const inputPath = requiredString(args, "path");
+      const outline = booleanArg(args, "outline") === true;
       const filePath = workspace.resolve(inputPath, "read");
       const display = workspace.display(filePath);
       return {
         name,
-        title: `Read ${display}`,
+        title: outline ? `Outline ${display}` : `Read ${display}`,
         kind: "read",
-        rawInput: { path: filePath },
+        rawInput: outline ? { path: filePath, outline: true } : { path: filePath },
         locations: locationsFor(filePath),
         requiresPermission: false,
       };
@@ -1461,11 +1473,171 @@ function utf8PrefixWithinChars(bytes: Buffer, maxChars: number): number {
   return index;
 }
 
+async function readBoundedFileBuffer(
+  filePath: string,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<{ kind: "ok"; buffer: Buffer } | { kind: "too_large"; bytesRead: number }> {
+  const CHUNK_BYTES = 64 * 1024;
+  let handle: fs.promises.FileHandle | undefined;
+  try {
+    throwIfAborted(signal);
+    handle = await fs.promises.open(filePath, "r");
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    while (true) {
+      throwIfAborted(signal);
+      const remaining = maxBytes - totalBytes + 1;
+      const toRead = Math.min(CHUNK_BYTES, remaining);
+      const buf = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await handle.read(buf, 0, toRead, null);
+      throwIfAborted(signal);
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) {
+        return { kind: "too_large", bytesRead: totalBytes };
+      }
+      chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
+    }
+    return { kind: "ok", buffer: Buffer.concat(chunks, totalBytes) };
+  } finally {
+    if (handle !== undefined) {
+      try {
+        await handle.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+async function buildFileOutlineResult(
+  filePath: string,
+  display: string,
+  fileSize: number,
+  signal: AbortSignal,
+): Promise<ToolResult> {
+  const boundedDisplay = display.length > 400 ? `${display.slice(0, 397)}...` : display;
+  const language = languageForFile(filePath);
+  if (language === null) {
+    const ext = path.extname(filePath).toLowerCase() || "(no extension)";
+    return {
+      output: `Outline is not supported for ${ext} (${boundedDisplay}). Use search_files or read_file instead.`,
+      isError: false,
+      instructionTargets: [display],
+      rawOutput: { path: filePath, outline: true, supported: false, language: null, symbols: 0 },
+    };
+  }
+  const makeTooLargeResult = (sizeBytes: number): ToolResult => ({
+    output: `${boundedDisplay} is too large for outline (${sizeBytes} bytes; limit ${MAX_LINE_COUNT_FILE_BYTES} bytes). Use search_files or read_file with offset/limit.`,
+    isError: false,
+    instructionTargets: [display],
+    rawOutput: {
+      path: filePath,
+      outline: true,
+      supported: true,
+      language,
+      reason: "file_too_large",
+      symbols: 0,
+    },
+  });
+  if (fileSize > MAX_LINE_COUNT_FILE_BYTES) {
+    return makeTooLargeResult(fileSize);
+  }
+  const readRes = await readBoundedFileBuffer(filePath, MAX_LINE_COUNT_FILE_BYTES, signal);
+  if (readRes.kind === "too_large") {
+    return makeTooLargeResult(readRes.bytesRead);
+  }
+  const buffer = readRes.buffer;
+  if (isBinary(buffer)) {
+    throw new Error(`${display} appears to be a binary file and cannot be outlined.`);
+  }
+  const lines = splitSearchLines(buffer.toString("utf8"));
+  const outlineResult = detectOutline(filePath, lines);
+  const header = `${boundedDisplay} (${lines.length} ${lines.length === 1 ? "line" : "lines"}, ${outlineResult.language}):`;
+  if (outlineResult.entries.length === 0) {
+    return {
+      output: `${header}\n(no structural declarations found; use read_file or search_files)`,
+      isError: false,
+      instructionTargets: [display],
+      rawOutput: {
+        path: filePath,
+        outline: true,
+        supported: true,
+        language: outlineResult.language,
+        totalLines: lines.length,
+        symbols: 0,
+        totalSymbols: 0,
+        truncated: false,
+      },
+    };
+  }
+
+  const formattedEntries = outlineResult.entries.map((entry) => {
+    const indentPad = entry.indent > 0 ? "  ".repeat(Math.min(4, Math.floor(entry.indent / 2))) : "";
+    return `L${entry.line}: ${indentPad}${entry.signature}`;
+  });
+
+  const maxChars = MAX_SEARCH_OUTPUT_CHARS;
+  const fullBody = `${header}\n${formattedEntries.join("\n")}`;
+  if (fullBody.length <= maxChars) {
+    return {
+      output: fullBody,
+      isError: false,
+      instructionTargets: [display],
+      rawOutput: {
+        path: filePath,
+        outline: true,
+        supported: true,
+        language: outlineResult.language,
+        totalLines: lines.length,
+        symbols: formattedEntries.length,
+        totalSymbols: formattedEntries.length,
+        truncated: false,
+      },
+    };
+  }
+
+  const buildFooter = (shown: number): string =>
+    `... (showing ${shown} of ${formattedEntries.length} declarations; output limit reached — use search_files or read_file with offset/limit)`;
+  // Reserve space for the worst-case footer length.
+  const reservedFooterLen = 1 + buildFooter(formattedEntries.length).length;
+  const budget = Math.max(header.length, maxChars - reservedFooterLen);
+  const emitted: string[] = [];
+  let used = header.length;
+  for (const line of formattedEntries) {
+    if (used + 1 + line.length > budget) break;
+    emitted.push(line);
+    used += 1 + line.length;
+  }
+  const footer = buildFooter(emitted.length);
+  const output = emitted.length > 0 ? `${header}\n${emitted.join("\n")}\n${footer}` : `${header}\n${footer}`;
+  return {
+    output,
+    isError: false,
+    instructionTargets: [display],
+    rawOutput: {
+      path: filePath,
+      outline: true,
+      supported: true,
+      language: outlineResult.language,
+      totalLines: lines.length,
+      symbols: emitted.length,
+      totalSymbols: formattedEntries.length,
+      truncated: true,
+    },
+  };
+}
+
 async function toolReadFile(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
   const inputPath = requiredString(args, "path");
+  const outline = booleanArg(args, "outline") === true;
   const requestedOffset = integerArg(args, "offset", { optional: true, min: 1 });
   const requestedLimit = integerArg(args, "limit", { optional: true, min: 1, max: MAX_READ_LINES });
   const cursorArg = stringArg(args, "cursor", { optional: true });
+  if (outline && (requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined)) {
+    throw new ToolInputError('Argument "outline" cannot be combined with "offset", "limit", or "cursor".');
+  }
   if (requestedOffset !== undefined && !Number.isSafeInteger(requestedOffset)) {
     throw new ToolInputError('Argument "offset" must be a safe integer.');
   }
@@ -1474,6 +1646,13 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   throwIfAborted(context.signal);
   const stat = await fs.promises.stat(filePath);
   if (stat.isDirectory()) throw new Error(`${display} is a directory. Use list_dir instead.`);
+
+  if (outline) {
+    if (!stat.isFile()) {
+      throw new Error(`${display} is not a regular file and cannot be outlined.`);
+    }
+    return buildFileOutlineResult(filePath, display, stat.size, context.signal);
+  }
   const fileKey = NodeCrypto.createHash("sha256").update(JSON.stringify([filePath, stat.dev, stat.ino, stat.size, stat.mtimeMs])).digest("hex");
   let startPosition = 0;
   let completeLines = 0;
@@ -1873,6 +2052,7 @@ interface SearchFileMatches {
   lineCount: number;
   selectedIndices: number[];
   lineMap: Map<number, string>;
+  enclosingByIndex?: Map<number, OutlineEntry>;
   omittedInFile: number;
   omittedInFileInconclusive: boolean;
 }
@@ -1884,6 +2064,7 @@ function captureFileMatches(
   maxContextLines: number,
   omittedInFile: number,
   omittedInFileInconclusive: boolean,
+  enclosingByIndex?: Map<number, OutlineEntry>,
 ): SearchFileMatches {
   const lineMap = new Map<number, string>();
   for (const index of selectedIndices) {
@@ -1900,6 +2081,7 @@ function captureFileMatches(
     lineCount: lines.length,
     selectedIndices: [...selectedIndices],
     lineMap,
+    ...(enclosingByIndex !== undefined && enclosingByIndex.size > 0 ? { enclosingByIndex } : {}),
     omittedInFile,
     omittedInFileInconclusive,
   };
@@ -1909,7 +2091,7 @@ function buildContextBlocksFromMatches(
   entry: SearchFileMatches,
   contextLines: number,
 ): BudgetedBlock[] {
-  const { relative, lineCount, selectedIndices, lineMap, omittedInFile, omittedInFileInconclusive } = entry;
+  const { relative, lineCount, selectedIndices, lineMap, enclosingByIndex, omittedInFile, omittedInFileInconclusive } = entry;
   if (selectedIndices.length === 0) return [];
   let blocks: BudgetedBlock[];
   if (contextLines === 0) {
@@ -1920,7 +2102,7 @@ function buildContextBlocksFromMatches(
     }));
   } else {
     const selectedSet = new Set(selectedIndices);
-    const ranges: Array<{ start: number; end: number }> = [];
+    const ranges: Array<{ start: number; end: number; firstMatch: number }> = [];
     for (const index of selectedIndices) {
       const start = Math.max(0, index - contextLines);
       const end = Math.min(lineCount - 1, index + contextLines);
@@ -1928,13 +2110,18 @@ function buildContextBlocksFromMatches(
       if (previous !== undefined && start <= previous.end + 1) {
         previous.end = Math.max(previous.end, end);
       } else {
-        ranges.push({ start, end });
+        ranges.push({ start, end, firstMatch: index });
       }
     }
     blocks = ranges.map((range) => {
       const blockLines: string[] = [];
       const matchFlags: boolean[] = [];
       let matchCount = 0;
+      const enclosing = enclosingByIndex?.get(range.firstMatch);
+      if (enclosing !== undefined && (enclosing.line < range.start + 1 || enclosing.line > range.end + 1)) {
+        blockLines.push(`# in ${enclosing.signature} (L${enclosing.line})`);
+        matchFlags.push(false);
+      }
       for (let i = range.start; i <= range.end; i++) {
         const isMatch = selectedSet.has(i);
         const formatted = lineMap.get(i) ?? "";
@@ -2508,6 +2695,17 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     if (fileSelectedIndices.length > 0) {
       matchedFiles.push(relative);
       selectedCount += fileSelectedIndices.length;
+      let enclosingByIndex: Map<number, OutlineEntry> | undefined;
+      if (contextLines > 0 && languageForFile(filePath) !== null) {
+        const fileOutline = detectOutline(filePath, lines);
+        if (fileOutline.entries.length > 0) {
+          enclosingByIndex = new Map<number, OutlineEntry>();
+          for (const idx of fileSelectedIndices) {
+            const symbol = findEnclosingSymbol(fileOutline, idx, lines);
+            if (symbol !== undefined) enclosingByIndex.set(idx, symbol);
+          }
+        }
+      }
       contentEntries.push(
         captureFileMatches(
           relative,
@@ -2516,6 +2714,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           contextLines,
           omittedInFile,
           omittedInFileInconclusive,
+          enclosingByIndex,
         ),
       );
     }
