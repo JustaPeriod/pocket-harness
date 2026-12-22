@@ -457,8 +457,9 @@ function formatSummarySkills(
         `- ${skill.id}${descriptionPart}${location}: Already loaded in the recent messages above.`,
       );
     } else {
+      const selector = `id ${JSON.stringify(skill.id)}${skill.path === undefined ? "" : ` and path ${JSON.stringify(skill.path)}`}`;
       entries.push(
-        `- ${skill.id}${descriptionPart}${location}: Full text was cut for space. Call the skill tool with id "${skill.id}" before your next step if you are still on the same task or working on the same files/topic.`,
+        `- ${skill.id}${descriptionPart}${location}: Full text was cut for space. Call the skill tool with ${selector} before your next step if you are still on the same task or working on the same files/topic.`,
       );
     }
   }

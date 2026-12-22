@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 
 import { HarnessCore } from "../dist/agent.js";
 import {
@@ -443,7 +446,7 @@ test("withConversationSummary stays cache-stable while formatPostCompactionLiveS
   assert.match(skillState, /### Skill normal-skill \(\/repo\/\.pocket-harness\/skills\/normal-skill\/SKILL\.md\)\nAlways verify builds\./);
   assert.match(
     skillState,
-    /- huge-skill — Checks required before deploying \(\/repo\/\.pocket-harness\/skills\/huge-skill\/SKILL\.md\): Full text was cut for space\. Call the skill tool with id "huge-skill" before your next step if you are still on the same task or working on the same files\/topic\./,
+    /- huge-skill — Checks required before deploying \(\/repo\/\.pocket-harness\/skills\/huge-skill\/SKILL\.md\): Full text was cut for space\. Call the skill tool with id "huge-skill" and path "\/repo\/\.pocket-harness\/skills\/huge-skill\/SKILL\.md" before your next step if you are still on the same task or working on the same files\/topic\./,
   );
   assert.match(skillState, /- deleted-skill: \(skill no longer available on disk; reload if restored\)/);
   assert.ok(!emptyState.includes("Repository instructions reminder"));
@@ -481,7 +484,7 @@ test("post-compaction skills scale 8% total / 4% per skill with no cap and prior
   assert.match(oneMillionState, /### Skill middle-skill \(\/skills\/middle\/SKILL\.md\)\nb{140000}/);
   assert.match(
     oneMillionState,
-    /- oldest-skill \(\/skills\/oldest\/SKILL\.md\): Full text was cut for space\. Call the skill tool with id "oldest-skill" before your next step if you are still on the same task or working on the same files\/topic\./,
+    /- oldest-skill \(\/skills\/oldest\/SKILL\.md\): Full text was cut for space\. Call the skill tool with id "oldest-skill" and path "\/skills\/oldest\/SKILL\.md" before your next step if you are still on the same task or working on the same files\/topic\./,
   );
   assert.ok(
     oneMillionState.indexOf("newest-skill") < oneMillionState.indexOf("middle-skill") &&
@@ -533,6 +536,58 @@ test("post-compaction skills scale 8% total / 4% per skill with no cap and prior
   );
   assert.ok(!reloadedHugeState.includes("Call the skill tool"));
   assert.ok(reloadedHugeState.length < 1_000, "long description should be bounded");
+});
+
+test("edited oversized skills are not treated as already loaded in recent messages", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ph-skill-edit-"));
+  try {
+    const skillDir = path.join(root, ".pocket-harness", "skills", "big-skill");
+    const skillPath = path.join(skillDir, "SKILL.md");
+    fs.mkdirSync(skillDir, { recursive: true });
+    const v1Body = `v1 ${"A".repeat(25_000)}`;
+    fs.writeFileSync(skillPath, `---\nname: big-skill\ndescription: Big skill rules\n---\n${v1Body}\n`);
+
+    const core = new HarnessCore({ contextWindow: 100_000 }, {});
+    const session = {
+      workspace: { roots: [root] },
+      historySummary: "Earlier summary.",
+      loadedSkills: [{ id: "big-skill", path: skillPath }],
+      messages: [
+        { role: "user", content: "continue" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call_skill_1",
+              type: "function",
+              function: { name: "skill", arguments: JSON.stringify({ id: "big-skill" }) },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          tool_call_id: "call_skill_1",
+          content: `Skill big-skill (${skillPath}):\n\n${v1Body}`,
+        },
+      ],
+    };
+
+    const unchangedCtx = core.summaryContext(session);
+    assert.equal(unchangedCtx.skills[0].inRecentMessages, true);
+    const unchangedBlock = formatPostCompactionLiveState(session.historySummary, unchangedCtx);
+    assert.match(unchangedBlock, /Already loaded in the recent messages above\./);
+
+    // Edit the oversized skill on disk: old tool output no longer matches, so reload is requested.
+    const v2Body = `v2 ${"B".repeat(25_000)}`;
+    fs.writeFileSync(skillPath, `---\nname: big-skill\ndescription: Big skill rules\n---\n${v2Body}\n`);
+    const editedCtx = core.summaryContext(session);
+    assert.equal(editedCtx.skills[0].inRecentMessages, undefined);
+    const editedBlock = formatPostCompactionLiveState(session.historySummary, editedCtx);
+    assert.match(editedBlock, /Call the skill tool with id "big-skill"/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("tool pruning protects loaded skill outputs while pruning other older tool outputs", () => {

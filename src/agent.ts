@@ -183,6 +183,23 @@ interface HookOutcome {
   output: string;
 }
 
+interface ToolCallMetadata {
+  success?: boolean;
+  instructionTargets?: string[];
+  loadedInstructionPaths?: string[];
+  skillOutputLength?: number;
+  beforeEdit?: (descriptor: ToolDescriptor) => { text: string; paths: string[] };
+}
+
+interface ToolCallOutcome {
+  output: string;
+  images: WireImage[];
+  cancelled: boolean;
+  instructionTargets?: string[];
+  loadedInstructionPaths?: string[];
+  skillOutputLength?: number;
+}
+
 function isPrunedToolOutput(content: string): boolean {
   return (
     content.startsWith("[Earlier tool output omitted") ||
@@ -2111,7 +2128,7 @@ export class HarnessCore {
         const executeOneToolCall = async (
           call: LlmToolCall,
           callSignal: AbortSignal,
-        ): Promise<{ output: string; images: WireImage[]; cancelled: boolean; instructionTargets?: string[]; loadedInstructionPaths?: string[] }> => {
+        ): Promise<ToolCallOutcome> => {
           if (callSignal.aborted) {
             return {
               output: "Error: Cancelled by the user before this tool ran.",
@@ -2124,7 +2141,7 @@ export class HarnessCore {
           let toolOutcome = "returned";
           if (this.config.debug) host.debug?.(`Performance: tool started session=${session.id} tool=${call.name} call=${call.id}`);
           try {
-            const toolMetadata: { success?: boolean; instructionTargets?: string[]; loadedInstructionPaths?: string[]; beforeEdit?: (descriptor: ToolDescriptor) => { text: string; paths: string[] } } = {
+            const toolMetadata: ToolCallMetadata = {
               beforeEdit: (descriptor) => collectInstructions((descriptor.locations ?? []).map((location) => location.path), true),
             };
             const output = await this.runToolCall(
@@ -2137,7 +2154,14 @@ export class HarnessCore {
               stepBindings,
               toolMetadata,
             );
-            return { output, images: pendingImages, cancelled: false, ...(toolMetadata.success ? { instructionTargets: toolMetadata.instructionTargets ?? [] } : {}), ...(toolMetadata.loadedInstructionPaths === undefined ? {} : { loadedInstructionPaths: toolMetadata.loadedInstructionPaths }) };
+            return {
+              output,
+              images: pendingImages,
+              cancelled: false,
+              ...(toolMetadata.success ? { instructionTargets: toolMetadata.instructionTargets ?? [] } : {}),
+              ...(toolMetadata.loadedInstructionPaths === undefined ? {} : { loadedInstructionPaths: toolMetadata.loadedInstructionPaths }),
+              ...(toolMetadata.skillOutputLength === undefined ? {} : { skillOutputLength: toolMetadata.skillOutputLength }),
+            };
           } catch (error) {
             toolOutcome = callSignal.aborted || error instanceof CancelledWithOutputError ? "cancelled" : "failed";
             if (error instanceof CancelledWithOutputError) {
@@ -2180,7 +2204,7 @@ export class HarnessCore {
             break;
           }
 
-          let outcomes: Array<{ output: string; images: WireImage[]; cancelled: boolean; instructionTargets?: string[]; loadedInstructionPaths?: string[] }>;
+          let outcomes: ToolCallOutcome[];
           if (batch.kind !== "sequential" && batch.calls.length > 1) {
             outcomes = new Array(batch.calls.length);
             const batchController = new AbortController();
@@ -2246,6 +2270,7 @@ export class HarnessCore {
               tool_call_id: call.id,
               content: outcome.output,
               ...(outcome.loadedInstructionPaths === undefined ? {} : { loadedInstructionPaths: outcome.loadedInstructionPaths }),
+              ...(outcome.skillOutputLength === undefined ? {} : { skillOutputLength: outcome.skillOutputLength }),
             });
             if (outcome.images.length > 0) {
               returnedImages.push({ toolName: call.name, images: outcome.images });
@@ -2455,7 +2480,8 @@ export class HarnessCore {
         skills = session.loadedSkills.map((ref) => {
           const loaded = byPath.get(ref.path);
           if (loaded === undefined) return { id: ref.id, path: ref.path };
-          const inRecentMessages = recentSkillOutputs.has(`Skill ${loaded.id} (${loaded.path}):`);
+          const expectedOutput = `Skill ${loaded.id} (${loaded.path}):\n\n${loaded.body.trim()}`;
+          const inRecentMessages = recentSkillOutputs.has(expectedOutput);
           return {
             id: loaded.id,
             ...(loaded.description.trim().length > 0 ? { description: loaded.description } : {}),
@@ -2503,8 +2529,8 @@ export class HarnessCore {
         if (toolCall.function.name === "skill") skillCallIds.add(toolCall.id);
       }
     }
-    const headers = new Set<string>();
-    if (skillCallIds.size === 0) return headers;
+    const outputs = new Set<string>();
+    if (skillCallIds.size === 0) return outputs;
     for (const message of messages) {
       if (
         message.role !== "tool" ||
@@ -2513,14 +2539,16 @@ export class HarnessCore {
       ) {
         continue;
       }
-      const text = wireContentText(message.content);
+      const content = wireContentText(message.content);
+      const length = message.skillOutputLength;
+      if (length !== undefined && (!Number.isSafeInteger(length) || length < 0 || length > content.length)) continue;
+      const text = (length === undefined ? content : content.slice(0, length)).trim();
       if (isPrunedToolOutput(text)) continue;
-      const firstLine = text.split("\n", 1)[0]?.trim();
-      if (firstLine !== undefined && firstLine.startsWith("Skill ")) {
-        headers.add(firstLine);
+      if (text.startsWith("Skill ")) {
+        outputs.add(text);
       }
     }
-    return headers;
+    return outputs;
   }
 
   private recordLoadedSkill(session: AgentSession, skillId: string, skillPath: string): void {
@@ -3027,7 +3055,7 @@ export class HarnessCore {
       const saving = tokens - estimateTokens(placeholder);
       if (saving < minSavings) continue;
       this.appendArchivedMessages(session, [message]);
-      const { loadedInstructionPaths: _loadedInstructionPaths, ...prunedMessage } = message;
+      const { loadedInstructionPaths: _loadedInstructionPaths, skillOutputLength: _skillOutputLength, ...prunedMessage } = message;
       session.messages[candidate.index] = { ...prunedMessage, content: placeholder };
       this.clearProviderMeasurement(session);
       localEstimate = Math.max(0, localEstimate - saving);
@@ -5652,7 +5680,7 @@ export class HarnessCore {
     pendingImages: WireImage[],
     reservedImages: WireImage[],
     stepBindings?: readonly McpToolBinding[],
-    toolMetadata?: { success?: boolean; instructionTargets?: string[]; loadedInstructionPaths?: string[]; beforeEdit?: (descriptor: ToolDescriptor) => { text: string; paths: string[] } },
+    toolMetadata?: ToolCallMetadata,
   ): Promise<string> {
     const isBuiltinTool = TOOL_DEFINITIONS.some((tool) => tool.function.name === call.name);
     const mcpBinding = isBuiltinTool
@@ -5905,6 +5933,7 @@ export class HarnessCore {
         config: this.configForSession(session),
         signal,
         jobs: session.shellJobs,
+        loadedSkills: session.loadedSkills ?? [],
         onOutput: (stream, text) => {
           if (text.length === 0) return;
           pendingOutput = pendingOutput
@@ -5924,6 +5953,7 @@ export class HarnessCore {
       });
       await pendingOutput;
       throwIfAborted(signal);
+      const skillOutputLength = descriptor.name === "skill" && !result.isError ? result.output.length : undefined;
       const afterHook = await this.runHooks(
         session,
         "afterTool",
@@ -5952,6 +5982,9 @@ export class HarnessCore {
         const raw = result.rawOutput as { id?: unknown; path?: unknown } | undefined;
         if (typeof raw?.id === "string" && typeof raw?.path === "string") {
           this.recordLoadedSkill(session, raw.id, raw.path);
+          if (toolMetadata !== undefined && skillOutputLength !== undefined) {
+            toolMetadata.skillOutputLength = skillOutputLength;
+          }
         }
       }
       await host.emit({

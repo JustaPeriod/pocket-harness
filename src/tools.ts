@@ -15,7 +15,7 @@ import chardet from "chardet";
 
 import { abortError, throwIfAborted } from "./abort.js";
 import { buildChildEnv } from "./config.js";
-import { loadSkill } from "./extensibility.js";
+import { loadSkill, loadSkillsByPaths } from "./extensibility.js";
 import { compilePathGlob, extractGlobDirectoryPrefix, walkGitIgnoredFiles } from "./gitignore.js";
 import {
   detectOutline,
@@ -753,11 +753,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "skill",
       description:
-        "Load the full instructions of a discovered workspace or personal skill by id. Load a skill before following its instructions. Only use a manual-only skill when the user explicitly asks for it.",
+        "Load the full instructions of a discovered workspace or personal skill by id. To reload a skill already loaded in this session, provide its path as well. Load a skill before following its instructions. Only use a manual-only skill when the user explicitly asks for it.",
       parameters: {
         type: "object",
         properties: {
           id: { type: "string", description: "Skill id from the available skills list." },
+          path: { type: "string", description: "Exact path of a skill already loaded in this session, when reloading it." },
         },
         required: ["id"],
         additionalProperties: false,
@@ -1396,11 +1397,13 @@ export function describeToolCall(
     case "skill": {
       const id = requiredString(args, "id").trim();
       if (id.length === 0) throw new ToolInputError('Argument "id" cannot be empty.');
+      const skillPath = stringArg(args, "path", { optional: true });
+      if (skillPath !== undefined && skillPath.trim().length === 0) throw new ToolInputError('Argument "path" cannot be empty.');
       return {
         name,
         title: `Load skill ${id}`,
         kind: "read",
-        rawInput: { id },
+        rawInput: { id, ...(skillPath === undefined ? {} : { path: skillPath }) },
         requiresPermission: false,
       };
     }
@@ -8081,7 +8084,19 @@ export async function executeTool(
         return toolJobList(context);
       case "skill": {
         const id = requiredString(args, "id").trim();
-        const skill = loadSkill(context.workspace.roots, id);
+        const skillPath = stringArg(args, "path", { optional: true });
+        let skill;
+        if (skillPath === undefined) {
+          skill = loadSkill(context.workspace.roots, id);
+        } else {
+          if (!(context.loadedSkills ?? []).some((entry) => entry.path === skillPath)) {
+            throw new Error("Skill path was not loaded in this session.");
+          }
+          skill = loadSkillsByPaths(context.workspace.roots, [skillPath]).get(skillPath);
+          if (skill !== undefined && skill.id.toLowerCase() !== id.toLowerCase()) {
+            throw new Error(`Skill at the requested path does not match id "${id}".`);
+          }
+        }
         if (skill === undefined) {
           throw new Error(`Unknown skill "${id}".`);
         }

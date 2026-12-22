@@ -8,6 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { HarnessCore } from "../dist/agent.js";
+import { formatPostCompactionLiveState } from "../dist/context.js";
 import {
   discoverCommands,
   discoverSkills,
@@ -580,6 +581,46 @@ test("workspace skills include compatible directories but personal skills come o
   } finally {
     removeDir(workspace);
     removeDir(personalHome);
+  }
+});
+
+test("post-compaction reload selects the previously loaded skill when its id is shadowed", async () => {
+  const root = tempDir("skill-shadow");
+  try {
+    const originalPath = path.join(root, ".agents", "skills", "demo", "SKILL.md");
+    const shadowPath = path.join(root, ".pocket-harness", "skills", "demo", "SKILL.md");
+    const originalBody = `Original rules ${"a".repeat(6_000)}`;
+    writeFile(root, ".agents/skills/demo/SKILL.md", `---\nname: demo\n---\n${originalBody}\n`);
+    const core = new HarnessCore({ contextWindow: 32_000 }, {});
+    const session = core.newSession(root, [], undefined, { persist: false });
+    const host = { async emit() {}, async requestPermission() { return "allow"; } };
+    const signal = new AbortController().signal;
+    const call = (id, args, metadata) => core.runToolCall(
+      session, { id, name: "skill", arguments: JSON.stringify(args) }, host, signal, [], [], undefined, metadata,
+    );
+
+    assert.match(await call("initial", { id: "demo" }), /Original rules/);
+    writeFile(root, ".pocket-harness/skills/demo/SKILL.md", "---\nname: demo\n---\nShadow rules.\n");
+    session.historySummary = "Earlier summary.";
+    const omitted = formatPostCompactionLiveState(session.historySummary, core.summaryContext(session));
+    assert.ok(omitted.includes(`Call the skill tool with id "demo" and path ${JSON.stringify(originalPath)}`));
+
+    assert.match(await call("unloaded-path", { id: "demo", path: shadowPath }), /Skill path was not loaded in this session/);
+    assert.match(await call("wrong-id", { id: "other", path: originalPath }), /does not match id/);
+    assert.match(await call("by-id", { id: "demo" }), /Shadow rules/);
+
+    const metadata = {};
+    const output = await call("reload", { id: "demo", path: originalPath }, metadata);
+    assert.match(output, /Original rules/);
+    assert.doesNotMatch(output, /Shadow rules/);
+    session.messages = [
+      { role: "assistant", content: null, tool_calls: [{ id: "reload", type: "function", function: { name: "skill", arguments: JSON.stringify({ id: "demo", path: originalPath }) } }] },
+      { role: "tool", tool_call_id: "reload", content: output, skillOutputLength: metadata.skillOutputLength },
+    ];
+    const reloaded = formatPostCompactionLiveState(session.historySummary, core.summaryContext(session));
+    assert.ok(reloaded.includes(`(${originalPath}): Already loaded in the recent messages above.`));
+  } finally {
+    removeDir(root);
   }
 });
 

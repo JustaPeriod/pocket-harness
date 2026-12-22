@@ -372,6 +372,7 @@ function isValidWireMessage(value: unknown): value is WireMessage {
   }
   if (message.origin !== undefined && message.origin !== "tool") return false;
   if (message.loadedInstructionPaths !== undefined && (!Array.isArray(message.loadedInstructionPaths) || !message.loadedInstructionPaths.every((entry: unknown) => typeof entry === "string"))) return false;
+  if (message.skillOutputLength !== undefined && (!Number.isSafeInteger(message.skillOutputLength) || (message.skillOutputLength as number) < 0)) return false;
   if (message.tool_call_id !== undefined && typeof message.tool_call_id !== "string") return false;
   if (message.reasoning_items !== undefined && !Array.isArray(message.reasoning_items)) return false;
   if (message.tool_calls !== undefined && (!Array.isArray(message.tool_calls) || !message.tool_calls.every((call: unknown) => {
@@ -845,6 +846,7 @@ function makePrimitiveSnapshot(value: unknown, fingerprint: string): PrimitiveIt
     record.tool_calls === undefined &&
     record.reasoning_items === undefined &&
     record.loadedInstructionPaths === undefined &&
+    record.skillOutputLength === undefined &&
     (record.tool_call_id === undefined || typeof record.tool_call_id === "string") &&
     (record.origin === undefined || typeof record.origin === "string")
   ) {
@@ -928,7 +930,8 @@ function matchesPrimitiveSnapshot(value: unknown, snapshot: PrimitiveItemSnapsho
       record.origin === snapshot.d &&
       record.tool_calls === undefined &&
       record.reasoning_items === undefined &&
-      record.loadedInstructionPaths === undefined
+      record.loadedInstructionPaths === undefined &&
+      record.skillOutputLength === undefined
     );
   }
   if (snapshot.kind === "transcript") {

@@ -31,6 +31,8 @@ export interface WireMessage {
   origin?: "tool";
   /** Internal instruction provenance; never sent to a model provider. */
   loadedInstructionPaths?: string[];
+  /** Length of the original skill output, before hook text was appended. */
+  skillOutputLength?: number;
   tool_calls?: WireToolCall[];
   tool_call_id?: string;
   reasoning_items?: unknown[];
@@ -101,6 +103,7 @@ export interface ToolContext {
   config: HarnessConfig;
   signal: AbortSignal;
   jobs?: ShellJobManager;
+  loadedSkills?: readonly { id: string; path: string }[];
   onOutput?: (stream: "stdout" | "stderr", text: string) => void;
 }
 

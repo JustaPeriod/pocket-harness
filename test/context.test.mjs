@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { HarnessCore } from "../dist/agent.js";
-import { estimateMessageTokens } from "../dist/context.js";
+import { estimateMessageTokens, formatPostCompactionLiveState } from "../dist/context.js";
 import { SessionStore } from "../dist/sessionStore.js";
 
 function sse(payload) {
@@ -25,6 +25,74 @@ function lastUserText(body) {
   }
   return "";
 }
+
+test("skill output with hook notes is recognized until the skill changes or leaves history", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ph-skill-hooks-"));
+  const workspace = path.join(root, "workspace");
+  const dataDir = path.join(root, "data");
+  const skillDir = path.join(workspace, ".pocket-harness", "skills", "demo");
+  fs.mkdirSync(skillDir, { recursive: true });
+  const skillPath = path.join(skillDir, "SKILL.md");
+  const body = `Rules ${"a".repeat(6_000)}`;
+  fs.writeFileSync(skillPath, `---\nname: demo\ndescription: Demo\n---\n${body}\n`);
+  const calls = [];
+  const server = http.createServer(async (request, response) => {
+    const requestBody = await readRequestBody(request);
+    calls.push(requestBody);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (requestBody.messages.some((message) => message.role === "tool")) {
+      response.write(sse({ choices: [{ index: 0, delta: { content: "Done" }, finish_reason: "stop" }] }));
+    } else {
+      response.write(sse({ choices: [{ index: 0, delta: { tool_calls: [{
+        index: 0, id: "skill-call", type: "function",
+        function: { name: "skill", arguments: JSON.stringify({ id: "demo" }) },
+      }] }, finish_reason: "tool_calls" }] }));
+    }
+    response.end("data: [DONE]\n\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const config = {
+      baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test-key", model: "fake-model",
+      reasoningEffort: "off", contextWindow: 32_000, autoCompact: false, maxSteps: 5,
+      requestTimeoutMs: 5_000, shellTimeoutMs: 5_000, dataDir, debug: false,
+    };
+    const core = new HarnessCore(config, new SessionStore(dataDir));
+    const session = core.newSession(workspace);
+    session.historySummary = "Previous summary.";
+    session.extensionsLoaded = true;
+    session.hooks = [
+      { event: "beforeTool", matcher: "skill", run: () => "Before hook note" },
+      { event: "afterTool", matcher: "skill", run: () => "After hook note" },
+    ];
+    const host = { async emit() {}, async requestPermission() { return "allow"; }, debug() {} };
+    assert.equal(await core.prompt(session, { text: "Load demo" }, host, new AbortController().signal), "end_turn");
+    const toolMessage = session.messages.find((message) => message.tool_call_id === "skill-call");
+    assert.match(toolMessage.content, /Before hook note\n\nAfter hook note$/);
+    assert.equal(toolMessage.content.slice(0, toolMessage.skillOutputLength), `Skill demo (${skillPath}):\n\n${body}`);
+    const request = calls.at(-1);
+    assert.equal(request.messages.find((message) => message.tool_call_id === "skill-call").skillOutputLength, undefined);
+    assert.match(request.messages.at(-1).content, /Already loaded in the recent messages above\./);
+
+    const reloaded = core.loadSession(session.id);
+    assert.equal(reloaded.messages.find((message) => message.tool_call_id === "skill-call").skillOutputLength, toolMessage.skillOutputLength);
+    const retainedMessages = reloaded.messages;
+    reloaded.messages = [];
+    const removed = formatPostCompactionLiveState(reloaded.historySummary, core.summaryContext(reloaded));
+    assert.match(removed, /Call the skill tool with id "demo"/);
+    reloaded.messages = retainedMessages;
+    fs.writeFileSync(skillPath, `---\nname: demo\ndescription: Demo\n---\n${body}\n\nNew rule.\n`);
+    const edited = formatPostCompactionLiveState(reloaded.historySummary, core.summaryContext(reloaded));
+    assert.match(edited, /Call the skill tool with id "demo"/);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    const resolved = path.resolve(root);
+    if (resolved.startsWith(`${path.resolve(os.tmpdir())}${path.sep}`) && path.basename(resolved).startsWith("ph-skill-hooks-")) {
+      fs.rmSync(resolved, { recursive: true, force: true });
+    }
+  }
+});
 
 async function startFakeModel() {
   const sockets = new Set();
