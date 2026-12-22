@@ -149,7 +149,7 @@ test("/efficient-mode toggles, sets on/off/status, updates systemPrompt first li
 
     // Child subagent system prompt suffix is preserved when toggling efficient mode
     const child = core.newSession(cwd, [], undefined, { subagentParentSessionId: session.id });
-    const suffix = "\n\nActive skills in parent session (load with the skill tool if relevant to your task): demo-skill";
+    const suffix = "\n\nSkills enabled for this session (not yet loaded — load with the skill tool when needed for your task): demo-skill";
     child.systemPrompt += suffix;
     session.activeSubagents = new Set([child]);
     core.setSessionEfficientMode(session, false);

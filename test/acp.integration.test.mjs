@@ -2720,7 +2720,7 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
       .at(-1);
     const resumeSystem = resumeCall.messages[0].content;
     assert.equal(resumeSystem.startsWith("Override instructions only."), true);
-    assert.equal(resumeSystem.includes("You are Pocket Harness"), false);
+    assert.equal(resumeSystem.includes("You are an agent running in Pocket Harness"), false);
     assert.equal(resumeSystem.includes(canonicalExtra), false);
     assert.ok(
       resumeCall.messages.some(

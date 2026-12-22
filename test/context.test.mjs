@@ -589,13 +589,13 @@ test("loaded skills are tracked, re-injected after compaction, persisted, and sh
     assert.match(afterCompactTrailing.content, /### Skill demo-skill/);
     assert.match(afterCompactTrailing.content, /Updated strict rule\./);
 
-    // Subagent receives awareness of parent's active skills.
+    // Subagent receives neutral suggested-skills carry-over for active skills.
     assert.equal(await core.prompt(session, { text: "Spawn child" }, host, signal), "end_turn");
     const childCall = calls.find((call) => lastUserText(call) === "Child task");
     assert.ok(childCall, "expected subagent model call");
     assert.match(
       childCall.messages[0].content,
-      /Active skills in parent session \(load with the skill tool if relevant to your task\): demo-skill/,
+      /Skills enabled for this session \(not yet loaded — load with the skill tool when needed for your task\): demo-skill/,
     );
 
     // Reload, fork, undo/redo preserve loadedSkills.
@@ -621,6 +621,182 @@ test("loaded skills are tracked, re-injected after compaction, persisted, and sh
     } finally {
       fs.rmSync(otherWorkspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("subagent carries over all active loaded skills with neutral wording", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-subagent-skills-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-subagent-skills-data-"));
+  const autoSkillDir = path.join(workspace, ".pocket-harness", "skills", "auto-skill");
+  fs.mkdirSync(autoSkillDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(autoSkillDir, "SKILL.md"),
+    "---\nname: auto-skill\ndescription: Auto skill\n---\nAuto rule.\n",
+  );
+  const manualSkillDir = path.join(workspace, ".pocket-harness", "skills", "manual-skill");
+  fs.mkdirSync(manualSkillDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(manualSkillDir, "SKILL.md"),
+    "---\nname: manual-skill\ndescription: Manual-only guidance\ndisable-model-invocation: true\n---\nManual rule.\n",
+  );
+
+  const sockets = new Set();
+  const calls = [];
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    calls.push(body);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    const userText = lastUserText(body);
+    const lastUserIndex = body.messages.findLastIndex((m) => m.role === "user");
+    const hasToolResult = lastUserIndex >= 0 && body.messages.slice(lastUserIndex + 1).some((m) => m.role === "tool");
+    if (userText === "Load both" && !hasToolResult) {
+      response.write(
+        sse({
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_auto",
+                    type: "function",
+                    function: { name: "skill", arguments: JSON.stringify({ id: "auto-skill" }) },
+                  },
+                  {
+                    index: 1,
+                    id: "call_manual",
+                    type: "function",
+                    function: { name: "skill", arguments: JSON.stringify({ id: "manual-skill" }) },
+                  },
+                ],
+              },
+              finish_reason: "tool_calls",
+            },
+          ],
+        }),
+      );
+      response.write(sse({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } }));
+      response.end("data: [DONE]\n\n");
+      return;
+    }
+    if (userText === "Load manual only" && !hasToolResult) {
+      response.write(
+        sse({
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_manual_only",
+                    type: "function",
+                    function: { name: "skill", arguments: JSON.stringify({ id: "manual-skill" }) },
+                  },
+                ],
+              },
+              finish_reason: "tool_calls",
+            },
+          ],
+        }),
+      );
+      response.write(sse({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } }));
+      response.end("data: [DONE]\n\n");
+      return;
+    }
+    if (userText === "Spawn child" && !hasToolResult) {
+      response.write(
+        sse({
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_sub",
+                    type: "function",
+                    function: {
+                      name: "subagent",
+                      arguments: JSON.stringify({ description: "Check task", prompt: "Child task" }),
+                    },
+                  },
+                ],
+              },
+              finish_reason: "tool_calls",
+            },
+          ],
+        }),
+      );
+      response.write(sse({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } }));
+      response.end("data: [DONE]\n\n");
+      return;
+    }
+    response.write(sse({ choices: [{ index: 0, delta: { content: `Done: ${userText}` }, finish_reason: "stop" }] }));
+    response.write(sse({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } }));
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const config = {
+      baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+      apiKey: "test-key",
+      model: "fake-model",
+      reasoningEffort: "off",
+      contextWindow: 65536,
+      autoCompact: true,
+      maxSteps: 8,
+      requestTimeoutMs: 5000,
+      shellTimeoutMs: 5000,
+      dataDir,
+      debug: false,
+    };
+    const core = new HarnessCore(config, new SessionStore(dataDir));
+    const host = {
+      async emit() {},
+      async requestPermission() {
+        return "allow";
+      },
+      debug() {},
+    };
+    const signal = new AbortController().signal;
+
+    // Mixed: both normal and manual-only active skills carry over with neutral wording.
+    const mixedSession = core.newSession(workspace);
+    assert.equal(await core.prompt(mixedSession, { text: "Load both" }, host, signal), "end_turn");
+    assert.equal(await core.prompt(mixedSession, { text: "Spawn child" }, host, signal), "end_turn");
+    const mixedChildCall = calls.find((call) => lastUserText(call) === "Child task");
+    assert.ok(mixedChildCall, "expected subagent model call for mixed skills");
+    const mixedSystem = mixedChildCall.messages[0].content;
+    assert.match(
+      mixedSystem,
+      /Skills enabled for this session \(not yet loaded — load with the skill tool when needed for your task\): auto-skill, manual-skill$/,
+    );
+    assert.doesNotMatch(mixedSystem, /parent session/i);
+
+    // Manual-only: active manual-only skill still carries over with neutral wording.
+    const manualOnlySession = core.newSession(workspace);
+    assert.equal(await core.prompt(manualOnlySession, { text: "Load manual only" }, host, signal), "end_turn");
+    const callsBeforeManual = calls.length;
+    assert.equal(await core.prompt(manualOnlySession, { text: "Spawn child" }, host, signal), "end_turn");
+    const manualChildCall = calls.slice(callsBeforeManual).find((call) => lastUserText(call) === "Child task");
+    assert.ok(manualChildCall, "expected subagent model call for manual-only skill");
+    const manualSystem = manualChildCall.messages[0].content;
+    assert.match(
+      manualSystem,
+      /Skills enabled for this session \(not yet loaded — load with the skill tool when needed for your task\): manual-skill$/,
+    );
+    assert.doesNotMatch(manualSystem, /parent session/i);
   } finally {
     for (const socket of sockets) socket.destroy();
     await new Promise((resolve) => server.close(resolve));

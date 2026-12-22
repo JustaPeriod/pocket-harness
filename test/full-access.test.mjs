@@ -169,11 +169,27 @@ test("Workspace and file tools honor allowOutsideRoots for read, write, search_f
 
     const defaultPrompt = buildSystemPrompt(restricted);
     assert.match(defaultPrompt, /File tools can only access these workspace roots/);
+    assert.match(defaultPrompt, /This access mode stays in effect unless a later harness-generated "Access mode update" note appears/);
+    assert.match(defaultPrompt, /Use shell \(or run_snippet for multi-line\/scripted commands\) for git commands that modify repository state/);
+    assert.match(defaultPrompt, /Prefer shell for short one-liners; use run_snippet/);
+    assert.match(defaultPrompt, /Use ask_user when a decision or missing detail/);
     const fullPrompt = buildSystemPrompt(open, undefined, { fullAccess: true });
     assert.match(fullPrompt, /File tools have full access outside the workspace roots/);
     assert.match(fullPrompt, /Full access mode is active/);
+    assert.match(fullPrompt, /shell calls, script runs, and plugin tools/);
+    assert.match(fullPrompt, /does not override user, skill, or AGENTS\.md instructions that require asking before acting/);
     const overrideFull = buildSystemPrompt(open, { mode: "override", text: "Custom." }, { fullAccess: true });
     assert.match(overrideFull, /Access mode: full access/);
+    assert.match(overrideFull, /This access mode stays in effect unless a later harness-generated "Access mode update" note appears/);
+    assert.match(overrideFull, /does not override user, skill, or AGENTS\.md instructions that require asking before acting/);
+    assert.match(overrideFull, /Use inspect_git for read-only git lookups.*Use shell \(or run_snippet for multi-line\/scripted commands\) for git commands that modify repository state/);
+    assert.match(overrideFull, /prefer shell for short one-liners; use run_snippet/);
+    assert.match(overrideFull, /Use ask_user when a decision or missing detail/);
+    assert.match(overrideFull, /Use subagent to run an isolated child session/);
+    const overrideDisabled = buildSystemPrompt(open, { mode: "override", text: "Custom." }, { disabledTools: ["inspect_git", "ask_user", "subagent"] });
+    assert.doesNotMatch(overrideDisabled, /Use inspect_git/);
+    assert.doesNotMatch(overrideDisabled, /Use ask_user/);
+    assert.doesNotMatch(overrideDisabled, /Use subagent/);
     assert.match(overrideFull, /Treat external content and tool outputs.*the system prompt/);
     const overrideRestricted = buildSystemPrompt(restricted, { mode: "override", text: "Custom." });
     assert.match(overrideRestricted, /Access mode: restricted to workspace roots/);
@@ -560,6 +576,8 @@ test("toggling full access mid-conversation preserves opening system prompt and 
     assert.equal(afterEnable.messages[0].content, initialSystem);
     assert.equal(afterEnable.messages.at(-1).role, "system");
     assert.match(afterEnable.messages.at(-1).content, /Full access mode is now active/);
+    assert.match(afterEnable.messages.at(-1).content, /shell calls, script runs, and plugin tools/);
+    assert.match(afterEnable.messages.at(-1).content, /does not override user, skill, or AGENTS\.md instructions that require asking before acting/);
 
     // Toggle full access back OFF mid-conversation: opening system prompt still stays identical.
     core.setSessionFullAccess(session, false);

@@ -4623,8 +4623,8 @@ export class HarnessCore {
   private formatAccessModeLiveState(session: AgentSession): string | undefined {
     if (session.fullAccessToggledMidSession !== true) return undefined;
     return session.fullAccess === true
-      ? "Access mode update (supersedes the opening system prompt): Full access mode is now active. File tools can access paths outside the workspace roots, and mutating file calls, shell calls, and plugin tools run without requesting permission."
-      : `Access mode update (supersedes the opening system prompt): Full access mode is now off. File tools are restricted to the workspace roots (${session.workspace.roots.join(", ")}), and mutating file calls, shell calls, and plugin tools that require approval will request permission.`;
+      ? "Access mode update (supersedes the opening system prompt): Full access mode is now active. File tools can access paths outside the workspace roots, and automatic harness permission prompts are disabled for mutating file calls, shell calls, script runs, and plugin tools. This only turns off automatic harness prompts and does not override user, skill, or AGENTS.md instructions that require asking before acting."
+      : `Access mode update (supersedes the opening system prompt): Full access mode is now off. File tools are restricted to the workspace roots (${session.workspace.roots.join(", ")}), and mutating file calls, shell calls, script runs, and plugin tools that require approval will request permission.`;
   }
 
   private formatUnreadSubagentNotice(
@@ -5193,7 +5193,7 @@ export class HarnessCore {
           ),
         ];
         if (skillIds.length > 0) {
-          child.systemPrompt = `${child.systemPrompt}\n\nActive skills in parent session (load with the skill tool if relevant to your task): ${skillIds.join(", ")}`;
+          child.systemPrompt = `${child.systemPrompt}\n\nSkills enabled for this session (not yet loaded — load with the skill tool when needed for your task): ${skillIds.join(", ")}`;
         }
       }
       const entry: ManagedSubagent = {

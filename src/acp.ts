@@ -1150,7 +1150,7 @@ export function createAcpApp(
           const catalogModel = models.find((model) => model.id === session.model);
           const supportedEfforts = supportedEffortsForModel(session.model, sessionCfg, catalogModel);
           const messages = [
-            { role: "system" as const, content: "Predict up to three short, plausible next user prompts for this conversation. Return only a JSON array of strings. Do not answer the conversation." },
+            { role: "system" as const, content: "Predict up to three short, concrete next user prompts grounded in what naturally comes next in this conversation. Match the user's language and avoid generic filler. Return only a JSON array of strings. Do not answer the conversation." },
             ...history,
             { role: "user" as const, content: "Return the predicted next prompts as a JSON array of strings." },
           ];

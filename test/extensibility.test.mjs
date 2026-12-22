@@ -699,13 +699,14 @@ test("manual-only skills are labeled and loaded through the skill tool", async (
     assert.match(prompt, /^- fixture-auto: Automatic fixture$/m);
     assert.match(prompt, /^- fixture-manual \[manual-only\]$/m);
     assert.match(prompt, /Only load or delegate a skill marked \[manual-only\] when the user explicitly asks/);
-    assert.match(prompt, /When the user requests a listed skill with \$skill-id/);
+    assert.match(prompt, /If the user names a skill that is not in the available list, report it as unavailable rather than approximating it/);
+    assert.match(prompt, /load with the skill tool before following one, including when the user requests \$skill-id/);
     assert.doesNotMatch(prompt, /Manual fixture description|Manual fixture instructions/);
     const override = buildSystemPrompt(ws, { mode: "override", text: "Client instructions" });
     assert.ok(override.includes(`Platform: ${process.platform} (${process.arch})`));
     assert.match(override, /^- fixture-manual \[manual-only\]$/m);
     assert.match(override, /Only load or delegate a skill marked \[manual-only\] when the user explicitly asks/);
-    assert.match(override, /When the user requests a listed skill with \$skill-id/);
+    assert.match(override, /load with the skill tool before following one, including when the user requests \$skill-id/);
 
     const context = { workspace: ws, config, signal: new AbortController().signal };
     const allowed = await executeTool("skill", { id: "fixture-manual" }, context);
@@ -1757,8 +1758,8 @@ test("prompt omits disabled subagent and unavailable skill guidance, including f
       "---\nname: helper\ndescription: Helper skill\n---\nHelp.\n",
     );
     const withSkillPrompt = buildSystemPrompt(ws);
-    assert.match(withSkillPrompt, /^- Use skill /m);
     assert.match(withSkillPrompt, /^Available skills /m);
+    assert.match(withSkillPrompt, /load with the skill tool before following one/);
     const disabledBoth = buildSystemPrompt(ws, undefined, {
       disabledTools: ["subagent", "skill"],
     });
@@ -1777,8 +1778,8 @@ test("prompt omits disabled subagent and unavailable skill guidance, including f
     assert.equal(stop, "end_turn");
     assert.equal(seenChildSystems.length, 1);
     assert.doesNotMatch(seenChildSystems[0], /^- Use subagent /m);
-    assert.match(seenChildSystems[0], /^- Use skill /m);
     assert.match(seenChildSystems[0], /^Available skills /m);
+    assert.match(seenChildSystems[0], /load with the skill tool before following one/);
     assert.equal(seenChildTools[0].includes("subagent"), false);
     assert.equal(seenChildTools[0].includes("skill"), true);
 
