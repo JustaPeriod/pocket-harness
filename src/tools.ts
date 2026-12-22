@@ -11,6 +11,8 @@ import { StringDecoder } from "node:string_decoder";
 import * as vm from "node:vm";
 import * as zlib from "node:zlib";
 
+import chardet from "chardet";
+
 import { abortError, throwIfAborted } from "./abort.js";
 import { buildChildEnv } from "./config.js";
 import { loadSkill } from "./extensibility.js";
@@ -1538,8 +1540,272 @@ function readError(message: string): ToolResult {
   return { output, isError: true, rawOutput: { error: message, type: "text", text: output } };
 }
 
+const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const UTF16LE_DECODER = new TextDecoder("utf-16le", { fatal: true, ignoreBOM: false });
+const UTF16BE_DECODER = new TextDecoder("utf-16be", { fatal: true, ignoreBOM: false });
+const SHIFT_JIS_DECODER = new TextDecoder("shift_jis", { fatal: true });
+
+interface DecodedTextBuffer {
+  text: string;
+  convertedFrom?: string;
+}
+
 function isBinary(buffer: Buffer): boolean {
   return buffer.includes(0);
+}
+
+function hasDisallowedBinaryControlByte(buffer: Buffer): boolean {
+  for (let i = 0; i < buffer.length; i++) {
+    const b = buffer[i]!;
+    // Reject NUL, C0 controls other than \t, \n, \v, \f, \r, ESC, and DEL.
+    if (b <= 0x08 || (b >= 0x0e && b <= 0x1a) || (b >= 0x1c && b <= 0x1f) || b === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function detectUtf16Bom(buffer: Buffer): "utf-16le" | "utf-16be" | undefined {
+  if (buffer.length < 2) return undefined;
+  if (buffer[0] === 0xff && buffer[1] === 0xfe) {
+    // Do not misclassify UTF-32 LE BOM (FF FE 00 00) as UTF-16 LE.
+    if (buffer.length >= 4 && buffer[2] === 0x00 && buffer[3] === 0x00) return undefined;
+    return "utf-16le";
+  }
+  if (buffer[0] === 0xfe && buffer[1] === 0xff) return "utf-16be";
+  return undefined;
+}
+
+function countDistinctNonAsciiBytes(buffer: Buffer): number {
+  const seen = new Set<number>();
+  for (let i = 0; i < buffer.length; i++) {
+    const b = buffer[i]!;
+    if (b >= 0x80) {
+      seen.add(b);
+      if (seen.size >= 3) return seen.size;
+    }
+  }
+  return seen.size;
+}
+
+function hasDisallowedTextControlChar(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x08 || (code >= 0x0e && code <= 0x1a) || (code >= 0x1c && code <= 0x1f) || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const SUPPORTED_LEGACY_LABELS = new Map<string, string>([
+  ["windows-1250", "windows-1250"],
+  ["windows-1251", "windows-1251"],
+  ["windows-1252", "windows-1252"],
+  ["windows-1253", "windows-1253"],
+  ["windows-1254", "windows-1254"],
+  ["windows-1255", "windows-1255"],
+  ["windows-1256", "windows-1256"],
+  ["windows-1257", "windows-1257"],
+  ["windows-1258", "windows-1258"],
+  ["iso-8859-1", "windows-1252"],
+  ["iso-8859-2", "iso-8859-2"],
+  ["iso-8859-5", "iso-8859-5"],
+  ["iso-8859-6", "iso-8859-6"],
+  ["iso-8859-7", "iso-8859-7"],
+  ["iso-8859-8", "iso-8859-8"],
+  ["iso-8859-9", "windows-1254"],
+  ["iso-8859-15", "iso-8859-15"],
+  ["shift_jis", "shift_jis"],
+  ["euc-jp", "euc-jp"],
+  ["euc-kr", "euc-kr"],
+  ["gb18030", "gb18030"],
+  ["big5", "big5"],
+  ["koi8-r", "koi8-r"],
+]);
+
+function hasC1ControlChar(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x80 && code <= 0x9f) return true;
+  }
+  return false;
+}
+
+function tryDetectShiftJisKana(buffer: Buffer): string | undefined {
+  let decoded: string;
+  try {
+    decoded = SHIFT_JIS_DECODER.decode(buffer);
+  } catch {
+    return undefined;
+  }
+  // Require at least 3 full-width hiragana, katakana, or CJK punctuation
+  // characters (0x81..0x83 lead bytes in Shift-JIS), which virtually never
+  // occur as false positives in Western single-byte encodings.
+  let kanaOrPunct = 0;
+  for (let i = 0; i < decoded.length; i++) {
+    const code = decoded.charCodeAt(i);
+    if (code >= 0x3000 && code <= 0x30ff) {
+      kanaOrPunct++;
+      if (kanaOrPunct >= 3) return decoded;
+    }
+  }
+  return undefined;
+}
+
+function decodeTextBuffer(
+  buffer: Buffer,
+  display: string,
+  mode: "read" | "edit" = "edit",
+): DecodedTextBuffer {
+  const utf16 = detectUtf16Bom(buffer);
+  if (utf16 !== undefined) {
+    if (buffer.length % 2 !== 0) {
+      throw new Error(`${display} looks like a binary file.`);
+    }
+    try {
+      const decoder = utf16 === "utf-16le" ? UTF16LE_DECODER : UTF16BE_DECODER;
+      const text = decoder.decode(buffer);
+      if (hasDisallowedTextControlChar(text)) {
+        throw new Error(`${display} looks like a binary file.`);
+      }
+      return { text, convertedFrom: utf16 };
+    } catch (error) {
+      if (error instanceof Error && error.message.endsWith("looks like a binary file.")) throw error;
+      throw new Error(`${display} looks like a binary file.`);
+    }
+  }
+  if (isBinary(buffer)) throw new Error(`${display} looks like a binary file.`);
+  try {
+    return { text: STRICT_UTF8_DECODER.decode(buffer) };
+  } catch {
+    // Not valid UTF-8; inspect carefully before attempting legacy conversion.
+  }
+  if (hasDisallowedBinaryControlByte(buffer)) {
+    throw new Error(`${display} looks like a binary file.`);
+  }
+  const shiftJisText = tryDetectShiftJisKana(buffer);
+  if (shiftJisText !== undefined) {
+    return { text: shiftJisText, convertedFrom: "shift_jis" };
+  }
+  if (countDistinctNonAsciiBytes(buffer) >= 3) {
+    const sample = buffer.length > 65_536 ? buffer.subarray(0, 65_536) : buffer;
+    const matches = chardet.analyse(sample);
+    const top = matches[0];
+    const second = matches[1];
+    const margin = top === undefined ? 0 : top.confidence - (second?.confidence ?? 0);
+    if (top !== undefined && top.confidence >= 30 && margin >= 15) {
+      const label = SUPPORTED_LEGACY_LABELS.get(top.name.toLowerCase());
+      if (label !== undefined) {
+        try {
+          const text = new TextDecoder(label, { fatal: true }).decode(buffer);
+          if (!hasDisallowedTextControlChar(text) && !hasC1ControlChar(text)) {
+            return { text, convertedFrom: label };
+          }
+        } catch {
+          // Fall through to safe refusal.
+        }
+      }
+    }
+  }
+  throw new Error(
+    mode === "edit"
+      ? `${display} is not valid UTF-8 and its text encoding could not be safely identified, so nothing was changed.`
+      : `${display} is not valid UTF-8 and its text encoding could not be safely identified.`,
+  );
+}
+
+function tryDecodeTextBuffer(buffer: Buffer): DecodedTextBuffer | null {
+  try {
+    return decodeTextBuffer(buffer, "file");
+  } catch {
+    return null;
+  }
+}
+
+function isChunkValidUtf8(bytes: Buffer): boolean {
+  try {
+    STRICT_UTF8_DECODER.decode(bytes);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function usesOnlyCrlf(text: string): boolean {
+  let hasCrlf = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 13) {
+      if (text.charCodeAt(i + 1) !== 10) return false;
+      hasCrlf = true;
+      i++;
+    } else if (ch === 10) {
+      return false;
+    }
+  }
+  return hasCrlf;
+}
+
+function normalizeReplacementLineEndings(
+  originalText: string,
+  oldString: string,
+  newString: string,
+): string {
+  if (!usesOnlyCrlf(originalText) || !newString.includes("\n")) return newString;
+  // Preserve explicit line-ending conversion edits (e.g. CRLF -> LF).
+  if (oldString.replace(/\r\n/gu, "\n") === newString.replace(/\r\n/gu, "\n")) return newString;
+  return newString.replace(/\r?\n/gu, "\r\n");
+}
+
+function applyStringReplacements(
+  sourceText: string,
+  oldString: string,
+  originalNewString: string,
+  effectiveNewString: string,
+  positions: readonly number[],
+  replaceAll: boolean,
+): string {
+  const wasNormalized = effectiveNewString !== originalNewString;
+  const targets = replaceAll ? positions : [positions[0]!];
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const at of targets) {
+    parts.push(sourceText.slice(cursor, at));
+    let replacement = effectiveNewString;
+    const matchEnd = at + oldString.length;
+    if (wasNormalized) {
+      // Avoid doubling CR (\r\r\n) when oldString starts with \n right after an existing \r.
+      if (
+        at > 0 &&
+        sourceText.charCodeAt(at - 1) === 13 &&
+        oldString.startsWith("\n") &&
+        replacement.startsWith("\r\n")
+      ) {
+        replacement = replacement.slice(1);
+      }
+      // Avoid doubling LF (\r\n\n) when oldString ends with \r right before an existing \n.
+      if (
+        matchEnd < sourceText.length &&
+        sourceText.charCodeAt(matchEnd) === 10 &&
+        oldString.endsWith("\r") &&
+        replacement.endsWith("\r\n")
+      ) {
+        replacement = replacement.slice(0, -1);
+      }
+    }
+    parts.push(replacement);
+    cursor = matchEnd;
+  }
+  parts.push(sourceText.slice(cursor));
+  return parts.join("");
+}
+
+function makeConversionAcpNote(display: string, convertedFrom: string): ToolContent {
+  return {
+    type: "content",
+    content: { type: "text", text: `Converted ${display} from ${convertedFrom} to UTF-8.` },
+  };
 }
 
 async function readExistingSnapshotIfPresent(
@@ -1549,8 +1815,9 @@ async function readExistingSnapshotIfPresent(
     const stat = await fs.promises.stat(filePath);
     if (!stat.isFile() || stat.size > MAX_EDIT_FILE_BYTES) return null;
     const buffer = await fs.promises.readFile(filePath);
+    const decoded = tryDecodeTextBuffer(buffer);
     return {
-      text: isBinary(buffer) ? null : buffer.toString("utf8"),
+      text: decoded?.text ?? null,
       bytes: buffer,
     };
   } catch (error) {
@@ -1694,12 +1961,13 @@ async function buildFileOutlineResult(
     return makeTooLargeResult(readRes.bytesRead);
   }
   const buffer = readRes.buffer;
-  if (isBinary(buffer)) {
-    throw new Error(`${display} appears to be a binary file and cannot be outlined.`);
-  }
-  const lines = splitSearchLines(buffer.toString("utf8"));
+  const { text: decodedText, convertedFrom } = decodeTextBuffer(buffer, display, "read");
+  const lines = splitSearchLines(decodedText);
   const outlineResult = detectOutline(filePath, lines);
-  const header = `${boundedDisplay} (${lines.length} ${lines.length === 1 ? "line" : "lines"}, ${outlineResult.language}):`;
+  const encodingNote = convertedFrom === undefined
+    ? ""
+    : `; decoded as ${convertedFrom} (not UTF-8; editing will convert to UTF-8)`;
+  const header = `${boundedDisplay} (${lines.length} ${lines.length === 1 ? "line" : "lines"}, ${outlineResult.language}${encodingNote}):`;
   if (outlineResult.entries.length === 0) {
     const output = `${header}\n(no structural declarations found; use read_file or search_files)`;
     return {
@@ -1711,6 +1979,7 @@ async function buildFileOutlineResult(
         outline: true,
         supported: true,
         language: outlineResult.language,
+        ...(convertedFrom === undefined ? {} : { encoding: convertedFrom }),
         totalLines: lines.length,
         symbols: 0,
         totalSymbols: 0,
@@ -1738,6 +2007,7 @@ async function buildFileOutlineResult(
         outline: true,
         supported: true,
         language: outlineResult.language,
+        ...(convertedFrom === undefined ? {} : { encoding: convertedFrom }),
         totalLines: lines.length,
         symbols: formattedEntries.length,
         totalSymbols: formattedEntries.length,
@@ -1771,12 +2041,161 @@ async function buildFileOutlineResult(
       outline: true,
       supported: true,
       language: outlineResult.language,
+      ...(convertedFrom === undefined ? {} : { encoding: convertedFrom }),
       totalLines: lines.length,
       symbols: emitted.length,
       totalSymbols: formattedEntries.length,
       truncated: true,
       type: "text",
       text: boundRawOutputText(output),
+    },
+  };
+}
+
+function sliceWithinChars(text: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  // Avoid splitting a UTF-16 surrogate pair.
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) end--;
+  return text.slice(0, end);
+}
+
+async function readWholeDecodedFile(
+  filePath: string,
+  display: string,
+  headerPath: string,
+  offset: number,
+  limit: number,
+  contentBudget: number,
+): Promise<ToolResult> {
+  const fullBuffer = await fs.promises.readFile(filePath);
+  let fullText: string;
+  let encodingLabel: string | undefined;
+  let encodingNote = "";
+  try {
+    const decoded = decodeTextBuffer(fullBuffer, display);
+    fullText = decoded.text;
+    encodingLabel = decoded.convertedFrom;
+    if (encodingLabel !== undefined) {
+      encodingNote = `; decoded as ${encodingLabel} (not UTF-8; editing will convert to UTF-8)`;
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.endsWith("looks like a binary file.")) {
+      throw error;
+    }
+    fullText = fullBuffer.toString("utf8");
+    encodingLabel = "unknown";
+    encodingNote = "; contains non-UTF-8 bytes (encoding could not be identified; editing will be refused)";
+  }
+
+  const allLines = fullText.length === 0 ? [] : splitSearchLines(fullText);
+  if (allLines.length === 0) {
+    return {
+      output: `${display}: empty file (0 lines${encodingNote})`,
+      isError: false,
+      rawOutput: {
+        path: filePath,
+        lines: 0,
+        ...(encodingLabel === undefined ? {} : { encoding: encodingLabel }),
+        type: "text",
+        file: { filePath, content: "", startLine: 1, numLines: 0, totalLines: 0 },
+      },
+    };
+  }
+  if (offset > allLines.length) {
+    const output = `${display} has ${allLines.length} lines${encodingNote}; offset ${offset} is past the end.`;
+    return {
+      output,
+      isError: false,
+      rawOutput: {
+        path: filePath,
+        lines: allLines.length,
+        ...(encodingLabel === undefined ? {} : { encoding: encodingLabel }),
+        type: "text",
+        text: output,
+      },
+    };
+  }
+
+  const windowEnd = Math.min(allLines.length, offset + limit - 1);
+  const maxLineWidth = String(windowEnd).length;
+  const selected: Array<{ lineNumber: number; text: string; clipped: boolean }> = [];
+  let selectedChars = 0;
+  let outputLimitReached = false;
+  for (let lineNumber = offset; lineNumber <= windowEnd; lineNumber++) {
+    const line = allLines[lineNumber - 1]!;
+    const prefixCost = maxLineWidth + 3 + (selected.length > 0 ? 1 : 0);
+    if (selectedChars + prefixCost > contentBudget) {
+      outputLimitReached = true;
+      break;
+    }
+    const remaining = contentBudget - (selectedChars + prefixCost);
+    if (line.length <= remaining) {
+      selected.push({ lineNumber, text: line, clipped: false });
+      selectedChars += prefixCost + line.length;
+    } else {
+      const clippedText = sliceWithinChars(line, remaining);
+      selected.push({ lineNumber, text: clippedText, clipped: true });
+      selectedChars += prefixCost + clippedText.length;
+      outputLimitReached = true;
+      break;
+    }
+  }
+
+  if (outputLimitReached && selected.length === 0) {
+    const output = `${headerPath}: output limit reached before displaying line ${offset}${encodingNote}.`;
+    return {
+      output,
+      isError: false,
+      rawOutput: {
+        path: filePath,
+        lines: allLines.length,
+        linesTruncated: true,
+        stopReason: "output_limit",
+        ...(encodingLabel === undefined ? {} : { encoding: encodingLabel }),
+        offset,
+        type: "text",
+        text: output,
+      },
+    };
+  }
+
+  const lastShown = selected.at(-1)?.lineNumber ?? offset - 1;
+  const width = String(Math.max(1, lastShown)).length;
+  const chunks = selected.map((line) =>
+    `${String(line.lineNumber).padStart(width, " ")} | ${line.text}${line.clipped ? " … (line clipped due to output limit)" : ""}`);
+  const anyClipped = selected.some((line) => line.clipped);
+  const isTruncated = outputLimitReached || anyClipped;
+  const reason = `output limit reached at line ${lastShown}`;
+  const header = outputLimitReached
+    ? `${headerPath} (lines ${offset}-${lastShown} of ${allLines.length}${encodingNote}; ${reason}).`
+    : `${display} (lines ${offset}-${lastShown} of ${allLines.length}${encodingNote})`;
+  const excerptLines = selected.map((line) => (line.clipped ? `${line.text} …` : line.text));
+  const t3FileField = isTruncated
+    ? { text: formatT3FileExcerptText(filePath, offset, excerptLines, `lines ${offset}-${lastShown} of ${allLines.length}; ${reason}`) }
+    : {
+        file: {
+          filePath,
+          content: excerptLines.join("\n"),
+          startLine: offset,
+          numLines: selected.length,
+          totalLines: allLines.length,
+        },
+      };
+  return {
+    output: `${header}\n${chunks.join("\n")}`,
+    isError: false,
+    rawOutput: {
+      path: filePath,
+      lines: allLines.length,
+      ...(outputLimitReached ? { linesTruncated: true, stopReason: "output_limit" } : {}),
+      ...(encodingLabel === undefined ? {} : { encoding: encodingLabel }),
+      offset,
+      endLine: lastShown,
+      type: "text",
+      ...t3FileField,
     },
   };
 }
@@ -1804,6 +2223,43 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
       throw new Error(`${display} is not a regular file and cannot be outlined.`);
     }
     return buildFileOutlineResult(filePath, display, stat.size, context.signal);
+  }
+  const normalizedInputPathForBom = path.normalize(inputPath);
+  let continuationPathForBom = JSON.stringify(inputPath).length <= JSON.stringify(normalizedInputPathForBom).length
+    ? inputPath
+    : normalizedInputPathForBom;
+  if (process.platform === "win32" && JSON.stringify(continuationPathForBom).length > MAX_MODEL_OUTPUT_CHARS - 4096) {
+    continuationPathForBom = continuationPathForBom.replace(/\\/gu, "/");
+  }
+  const headerPathForBom = display.length + JSON.stringify(continuationPathForBom).length > MAX_MODEL_OUTPUT_CHARS - 4096 ? "(file)" : display;
+  const contentBudgetForBom = Math.max(2, MAX_MODEL_OUTPUT_CHARS - headerPathForBom.length - JSON.stringify(continuationPathForBom).length - 2048);
+
+  if (cursorArg === undefined && stat.isFile() && stat.size >= 2) {
+    const head = Buffer.alloc(4);
+    const peekHandle = await fs.promises.open(filePath, "r");
+    let headBytes = 0;
+    try {
+      const readRes = await peekHandle.read(head, 0, Math.min(4, stat.size), 0);
+      headBytes = readRes.bytesRead;
+    } finally {
+      await peekHandle.close();
+    }
+    const utf16Encoding = detectUtf16Bom(head.subarray(0, headBytes));
+    if (utf16Encoding !== undefined) {
+      if (stat.size > MAX_EDIT_FILE_BYTES) {
+        throw new Error(
+          `${display} is a ${utf16Encoding} file larger than the ${Math.round(MAX_EDIT_FILE_BYTES / (1024 * 1024))} MB limit.`,
+        );
+      }
+      return await readWholeDecodedFile(
+        filePath,
+        display,
+        headerPathForBom,
+        requestedOffset ?? 1,
+        requestedLimit ?? DEFAULT_READ_LINES,
+        contentBudgetForBom,
+      );
+    }
   }
   const fileKey = NodeCrypto.createHash("sha256").update(JSON.stringify([filePath, stat.dev, stat.ino, stat.size, stat.mtimeMs])).digest("hex");
   let startPosition = 0;
@@ -1878,6 +2334,7 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   let stoppedEarly = false;
   let scanLimitReached = false;
   let outputLimitReached = false;
+  let sawInvalidUtf8 = false;
   let position = startPosition;
   let bytesScanned = 0;
 
@@ -1964,6 +2421,10 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
         const bytes = slice.subarray(index, safeEnd);
         if (inWindow()) {
           if (!ensureSelectedLine()) break;
+          if (!sawInvalidUtf8 && !isChunkValidUtf8(bytes)) {
+            sawInvalidUtf8 = true;
+            if (cursorArg === undefined && stat.isFile() && stat.size <= MAX_EDIT_FILE_BYTES) break;
+          }
           const decoded = bytes.toString("utf8");
           const remaining = contentBudget - selectedChars;
           const accepted = decoded.length <= remaining ? bytes.length : utf8PrefixWithinChars(bytes, remaining);
@@ -1982,15 +2443,26 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
           }
         } else {
           if (nextNul >= index && nextNul < safeEnd) throw new Error(`${display} looks like a binary file.`);
+          if (!sawInvalidUtf8 && bytesScanned <= MAX_EDIT_FILE_BYTES && !isChunkValidUtf8(bytes)) {
+            sawInvalidUtf8 = true;
+            if (cursorArg === undefined && stat.isFile() && stat.size <= MAX_EDIT_FILE_BYTES) break;
+          }
           lineHasChars = true;
           position += safeEnd - index;
           index = safeEnd;
         }
         if (safeEnd < lineEnd) break;
       }
+      if (sawInvalidUtf8 && cursorArg === undefined && stat.isFile() && stat.size <= MAX_EDIT_FILE_BYTES) {
+        break;
+      }
     }
   } finally {
     await handle.close();
+  }
+
+  if (sawInvalidUtf8 && cursorArg === undefined && stat.isFile() && stat.size <= MAX_EDIT_FILE_BYTES) {
+    return await readWholeDecodedFile(filePath, display, headerPath, target, limit, contentBudget);
   }
 
   const hasMore = outputLimitReached || scanLimitReached;
@@ -2054,11 +2526,12 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   const chunks = selected.map((line) =>
     `${String(line.lineNumber).padStart(width, " ")} | ${line.text}${line.clipped ? ` … (${continuationLabel})` : ""}`);
   const resume = continuedLine && offset === completeLines + 1 ? `; resumed line ${offset}` : "";
+  const encodingNote = sawInvalidUtf8 ? "; contains non-UTF-8 bytes" : "";
   const header = hasMore
-    ? `${headerPath} (lines ${offset}-${lastShown}+${resume}; ${reason}).${continuation}`
+    ? `${headerPath} (lines ${offset}-${lastShown}+${resume}${encodingNote}; ${reason}).${continuation}`
     : stoppedEarly
-      ? `${display} (lines ${offset}-${lastShown}+${resume}; file exceeds ${Math.round(MAX_LINE_COUNT_FILE_BYTES / (1024 * 1024))} MB, stopped early)`
-      : `${display} (lines ${offset}-${lastShown} of ${totalLines}${resume})`;
+      ? `${display} (lines ${offset}-${lastShown}+${resume}${encodingNote}; file exceeds ${Math.round(MAX_LINE_COUNT_FILE_BYTES / (1024 * 1024))} MB, stopped early)`
+      : `${display} (lines ${offset}-${lastShown} of ${totalLines}${resume}${encodingNote})`;
   const anyClipped = selected.some((line) => line.clipped);
   const isTruncatedRead = hasMore || stoppedEarly || anyClipped || continuedLine;
   const excerptLines = selected.map((line) => (line.clipped ? `${line.text} …` : line.text));
@@ -2087,6 +2560,7 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
       path: filePath,
       lines: hasMore || stoppedEarly ? null : totalLines,
       ...extra,
+      ...(sawInvalidUtf8 ? { encoding: "unknown" } : {}),
       offset,
       endLine: lastShown,
       type: "text",
@@ -3981,8 +4455,8 @@ async function toolEditFile(args: Record<string, unknown>, context: ToolContext)
     );
   }
   const buffer = await fs.promises.readFile(filePath);
-  if (isBinary(buffer)) throw new Error(`${display} looks like a binary file.`);
-  const oldText = buffer.toString("utf8");
+  const { text: oldText, convertedFrom } = decodeTextBuffer(buffer, display);
+  const effectiveNewString = normalizeReplacementLineEndings(oldText, oldString, newString);
   const positions: number[] = [];
   let fromIndex = 0;
   while (true) {
@@ -4004,21 +4478,24 @@ async function toolEditFile(args: Record<string, unknown>, context: ToolContext)
       `old_string matched ${positions.length} times in ${display}. Include more context or set replace_all to true.`,
     );
   }
-  let newText: string;
-  if (replaceAll) {
-    newText = oldText.split(oldString).join(newString);
-  } else {
-    const at = positions[0]!;
-    newText = `${oldText.slice(0, at)}${newString}${oldText.slice(at + oldString.length)}`;
-  }
+  const newText = applyStringReplacements(oldText, oldString, newString, effectiveNewString, positions, replaceAll);
   await writeTextFileAtomic(filePath, newText, true, context.signal, buffer);
   const replacements = replaceAll ? positions.length : 1;
   const diffContent = makeDiffContent(filePath, oldText, newText);
+  const acpContent: ToolContent[] = [
+    ...(diffContent ?? []),
+    ...(convertedFrom === undefined ? [] : [makeConversionAcpNote(display, convertedFrom)]),
+  ];
+  const conversionNote = convertedFrom === undefined ? "" : ` (converted from ${convertedFrom} to UTF-8)`;
   return {
-    output: `Replaced ${replacements} occurrence${replacements === 1 ? "" : "s"} in ${display}.`,
+    output: `Replaced ${replacements} occurrence${replacements === 1 ? "" : "s"} in ${display}${conversionNote}.`,
     isError: false,
-    rawOutput: { path: filePath, replacements },
-    ...(diffContent === undefined ? {} : { acpContent: diffContent }),
+    rawOutput: {
+      path: filePath,
+      replacements,
+      ...(convertedFrom === undefined ? {} : { convertedFrom }),
+    },
+    ...(acpContent.length === 0 ? {} : { acpContent }),
   };
 }
 
@@ -4251,6 +4728,7 @@ interface PendingFileWrite {
   filePath: string;
   original: string;
   originalBytes?: Buffer;
+  convertedFrom?: string;
   existed: boolean;
   text: string;
   deleted: boolean;
@@ -4260,7 +4738,7 @@ interface PendingFileWrite {
 async function readExistingTextFile(
   filePath: string,
   displayPath: string,
-): Promise<{ text: string; bytes: Buffer }> {
+): Promise<{ text: string; bytes: Buffer; convertedFrom?: string }> {
   let stat: fs.Stats;
   let buffer: Buffer;
   try {
@@ -4278,8 +4756,8 @@ async function readExistingTextFile(
     }
     throw error;
   }
-  if (isBinary(buffer)) throw new Error(`${displayPath} looks like a binary file.`);
-  return { text: buffer.toString("utf8"), bytes: buffer };
+  const { text, convertedFrom } = decodeTextBuffer(buffer, displayPath);
+  return { text, bytes: buffer, ...(convertedFrom === undefined ? {} : { convertedFrom }) };
 }
 
 function buildBatchResult(
@@ -4296,6 +4774,9 @@ function buildBatchResult(
       file.deleted ? "" : file.text,
     );
     if (diff !== undefined) diffs.push(...diff);
+    if (!file.deleted && file.convertedFrom !== undefined) {
+      diffs.push(makeConversionAcpNote(context.workspace.display(file.filePath), file.convertedFrom));
+    }
   }
   const output = truncateMiddle(summaryLines.join("\n"), MAX_MODEL_OUTPUT_CHARS);
   return {
@@ -4492,11 +4973,12 @@ async function toolEditBatch(args: Record<string, unknown>, context: ToolContext
     const displayPath = context.workspace.display(filePath);
     let file = pending.get(filePath);
     if (file === undefined) {
-      const { text: original, bytes: originalBytes } = await readExistingTextFile(filePath, displayPath);
+      const { text: original, bytes: originalBytes, convertedFrom } = await readExistingTextFile(filePath, displayPath);
       file = {
         filePath,
         original,
         originalBytes,
+        ...(convertedFrom === undefined ? {} : { convertedFrom }),
         existed: true,
         text: original,
         deleted: false,
@@ -4504,6 +4986,7 @@ async function toolEditBatch(args: Record<string, unknown>, context: ToolContext
       };
       pending.set(filePath, file);
     }
+    const effectiveNewString = normalizeReplacementLineEndings(file.text, edit.oldString, edit.newString);
     const positions: number[] = [];
     let fromIndex = 0;
     while (true) {
@@ -4526,9 +5009,14 @@ async function toolEditBatch(args: Record<string, unknown>, context: ToolContext
       );
     }
     const replacements = edit.replaceAll ? positions.length : 1;
-    file.text = edit.replaceAll
-      ? file.text.split(edit.oldString).join(edit.newString)
-      : `${file.text.slice(0, positions[0]!)}${edit.newString}${file.text.slice(positions[0]! + edit.oldString.length)}`;
+    file.text = applyStringReplacements(
+      file.text,
+      edit.oldString,
+      edit.newString,
+      effectiveNewString,
+      positions,
+      edit.replaceAll,
+    );
     file.replacements += replacements;
     totalReplacements += replacements;
   }
@@ -4541,7 +5029,7 @@ async function toolEditBatch(args: Record<string, unknown>, context: ToolContext
       `Applied ${totalReplacements} edit(s) across ${files.length} file(s):`,
       ...files.map(
         (file) =>
-          `- ${context.workspace.display(file.filePath)}: ${file.replacements} replacement(s)`,
+          `- ${context.workspace.display(file.filePath)}: ${file.replacements} replacement(s)${file.convertedFrom === undefined ? "" : ` (converted from ${file.convertedFrom} to UTF-8)`}`,
       ),
     ],
     {
@@ -4550,6 +5038,7 @@ async function toolEditBatch(args: Record<string, unknown>, context: ToolContext
       files: files.map((file) => ({
         path: file.filePath,
         replacements: file.replacements,
+        ...(file.convertedFrom === undefined ? {} : { convertedFrom: file.convertedFrom }),
       })),
     },
   );
@@ -4579,6 +5068,7 @@ async function toolApplyPatch(args: Record<string, unknown>, context: ToolContex
     const deleting = filePatch.newPath === null;
     let original = "";
     let originalBytes: Buffer | undefined;
+    let convertedFrom: string | undefined;
     let existed = false;
     if (creating) {
       if (fs.existsSync(filePath)) {
@@ -4588,6 +5078,7 @@ async function toolApplyPatch(args: Record<string, unknown>, context: ToolContex
       const read = await readExistingTextFile(filePath, displayPath);
       original = read.text;
       originalBytes = read.bytes;
+      convertedFrom = read.convertedFrom;
       existed = true;
     }
     let text = applyPatchHunksToText(displayPath, original, filePatch.hunks);
@@ -4601,6 +5092,7 @@ async function toolApplyPatch(args: Record<string, unknown>, context: ToolContex
       filePath,
       original,
       ...(originalBytes === undefined ? {} : { originalBytes }),
+      ...(convertedFrom === undefined ? {} : { convertedFrom }),
       existed,
       text,
       deleted: deleting,
@@ -4618,13 +5110,15 @@ async function toolApplyPatch(args: Record<string, unknown>, context: ToolContex
         const display = context.workspace.display(file.filePath);
         if (file.deleted) return `- deleted ${display}`;
         if (!file.existed) return `- created ${display}`;
-        return `- updated ${display}`;
+        const conversionNote = file.convertedFrom === undefined ? "" : ` (converted from ${file.convertedFrom} to UTF-8)`;
+        return `- updated ${display}${conversionNote}`;
       }),
     ],
     {
       files: fileList.map((file) => ({
         path: file.filePath,
         action: file.deleted ? "deleted" : file.existed ? "updated" : "created",
+        ...(file.deleted || file.convertedFrom === undefined ? {} : { convertedFrom: file.convertedFrom }),
       })),
     },
   );

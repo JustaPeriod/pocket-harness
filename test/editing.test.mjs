@@ -546,3 +546,437 @@ test("formatShellEnvironmentNote and buildSystemPrompt surface Windows PowerShel
     removeDir(root);
   }
 });
+
+test("read_file and edit tools convert Windows-1252 files to UTF-8 without corrupting special characters", async () => {
+  const root = tempDir("win1252-convert");
+  try {
+    // "Größe und Prüfung, Straße, 5 €\r\nlimit = 10\r\n" in Windows-1252:
+    // ö=0xF6, ß=0xDF, ü=0xFC, €=0x80
+    const win1252Bytes = Buffer.from([
+      0x47, 0x72, 0xf6, 0xdf, 0x65, 0x20, 0x75, 0x6e, 0x64, 0x20,
+      0x50, 0x72, 0xfc, 0x66, 0x75, 0x6e, 0x67, 0x2c, 0x20,
+      0x53, 0x74, 0x72, 0x61, 0xdf, 0x65, 0x2c, 0x20, 0x35, 0x20, 0x80,
+      0x0d, 0x0a,
+      ...Buffer.from("limit = 10\r\n", "ascii"),
+    ]);
+    const expectedText = "Größe und Prüfung, Straße, 5 €\r\nlimit = 20\r\n";
+    const context = contextFor(root);
+
+    // 1. read_file decodes cleanly and notes the legacy encoding.
+    fs.writeFileSync(path.join(root, "edit.ini"), win1252Bytes);
+    const readRes = await executeTool("read_file", { path: "edit.ini" }, context);
+    assert.equal(readRes.isError, false, readRes.output);
+    assert.match(readRes.output, /decoded as windows-1252 \(not UTF-8; editing will convert to UTF-8\)/);
+    assert.match(readRes.output, /Größe und Prüfung, Straße, 5 €/);
+    assert.equal(readRes.rawOutput.encoding, "windows-1252");
+
+    // 2. edit_file converts to UTF-8 while preserving all special characters and emits ACP conversion notice.
+    const editRes = await executeTool(
+      "edit_file",
+      { path: "edit.ini", old_string: "limit = 10", new_string: "limit = 20" },
+      context,
+    );
+    assert.equal(editRes.isError, false, editRes.output);
+    assert.match(editRes.output, /converted from windows-1252 to UTF-8/);
+    assert.equal(editRes.rawOutput.convertedFrom, "windows-1252");
+    assert.ok(
+      editRes.acpContent.some(
+        (item) => item.type === "content" && item.content.type === "text" && /Converted edit\.ini from windows-1252 to UTF-8/.test(item.content.text),
+      ),
+    );
+    assert.equal(readFile(root, "edit.ini"), expectedText);
+
+    // 3. edit_batch converts to UTF-8 while preserving all special characters.
+    fs.writeFileSync(path.join(root, "batch.ini"), win1252Bytes);
+    const batchRes = await executeTool(
+      "edit_batch",
+      { edits: [{ path: "batch.ini", old_string: "limit = 10", new_string: "limit = 20" }] },
+      context,
+    );
+    assert.equal(batchRes.isError, false, batchRes.output);
+    assert.match(batchRes.output, /converted from windows-1252 to UTF-8/);
+    assert.equal(batchRes.rawOutput.files[0].convertedFrom, "windows-1252");
+    assert.ok(
+      batchRes.acpContent.some(
+        (item) => item.type === "content" && item.content.type === "text" && /Converted batch\.ini from windows-1252 to UTF-8/.test(item.content.text),
+      ),
+    );
+    assert.equal(readFile(root, "batch.ini"), expectedText);
+
+    // 4. apply_patch converts to UTF-8 while preserving all special characters.
+    fs.writeFileSync(path.join(root, "patch.ini"), win1252Bytes);
+    const patch = [
+      "--- a/patch.ini",
+      "+++ b/patch.ini",
+      "@@ -1,2 +1,2 @@",
+      " Größe und Prüfung, Straße, 5 €",
+      "-limit = 10",
+      "+limit = 20",
+      "",
+    ].join("\n");
+    const patchRes = await executeTool("apply_patch", { patch }, context);
+    assert.equal(patchRes.isError, false, patchRes.output);
+    assert.match(patchRes.output, /converted from windows-1252 to UTF-8/);
+    assert.equal(patchRes.rawOutput.files[0].convertedFrom, "windows-1252");
+    assert.ok(
+      patchRes.acpContent.some(
+        (item) => item.type === "content" && item.content.type === "text" && /Converted patch\.ini from windows-1252 to UTF-8/.test(item.content.text),
+      ),
+    );
+    assert.equal(readFile(root, "patch.ini"), expectedText);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("read_file and edit tools handle UTF-16 LE/BE, Shift-JIS without 0x81, Windows-1251, and outline mode", async () => {
+  const root = tempDir("legacy-encodings");
+  try {
+    const context = contextFor(root);
+
+    // UTF-16 LE with BOM
+    const utf16leContent = "Grüße €\r\nvalue = 1\r\n";
+    const utf16leBytes = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(utf16leContent, "utf16le")]);
+    fs.writeFileSync(path.join(root, "utf16le.txt"), utf16leBytes);
+
+    const readUtf16 = await executeTool("read_file", { path: "utf16le.txt" }, context);
+    assert.equal(readUtf16.isError, false, readUtf16.output);
+    assert.match(readUtf16.output, /decoded as utf-16le \(not UTF-8; editing will convert to UTF-8\)/);
+    assert.match(readUtf16.output, /Grüße €/);
+
+    const editUtf16 = await executeTool(
+      "edit_file",
+      { path: "utf16le.txt", old_string: "value = 1", new_string: "value = 2" },
+      context,
+    );
+    assert.equal(editUtf16.isError, false, editUtf16.output);
+    assert.match(editUtf16.output, /converted from utf-16le to UTF-8/);
+    assert.equal(readFile(root, "utf16le.txt"), "Grüße €\r\nvalue = 2\r\n");
+
+    // UTF-16 BE with BOM
+    const utf16beRaw = Buffer.from("Grüße €\nvalue = 1\n", "utf16le");
+    utf16beRaw.swap16();
+    const utf16beBytes = Buffer.concat([Buffer.from([0xfe, 0xff]), utf16beRaw]);
+    fs.writeFileSync(path.join(root, "utf16be.txt"), utf16beBytes);
+
+    const readUtf16be = await executeTool("read_file", { path: "utf16be.txt" }, context);
+    assert.equal(readUtf16be.isError, false, readUtf16be.output);
+    assert.match(readUtf16be.output, /decoded as utf-16be/);
+    assert.match(readUtf16be.output, /Grüße €/);
+
+    const editUtf16be = await executeTool(
+      "edit_file",
+      { path: "utf16be.txt", old_string: "value = 1", new_string: "value = 2" },
+      context,
+    );
+    assert.equal(editUtf16be.isError, false, editUtf16be.output);
+    assert.match(editUtf16be.output, /converted from utf-16be to UTF-8/);
+    assert.equal(readFile(root, "utf16be.txt"), "Grüße €\nvalue = 2\n");
+
+    // Large UTF-16 file respects MAX_MODEL_OUTPUT_CHARS output budget.
+    const hugeUtf16 = Buffer.concat([
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from(`${"a".repeat(100_000)}\nsecond\n`, "utf16le"),
+    ]);
+    fs.writeFileSync(path.join(root, "huge-utf16.txt"), hugeUtf16);
+    const readHugeUtf16 = await executeTool("read_file", { path: "huge-utf16.txt" }, context);
+    assert.equal(readHugeUtf16.isError, false, readHugeUtf16.output);
+    assert.ok(readHugeUtf16.output.length <= 48_000, `expected bounded output, got ${readHugeUtf16.output.length}`);
+    assert.equal(readHugeUtf16.rawOutput.linesTruncated, true);
+
+    // Shift-JIS WITHOUT 0x81 bytes: "こんにちは\nlimit = 1\n" (hiragana 0x82 xx)
+    const sjisKonnichiwa = Buffer.from([
+      0x82, 0xb1, 0x82, 0xf1, 0x82, 0xc9, 0x82, 0xbf, 0x82, 0xcd, 0x0a,
+      ...Buffer.from("limit = 1\n", "ascii"),
+    ]);
+    fs.writeFileSync(path.join(root, "konnichiwa.txt"), sjisKonnichiwa);
+    const readKonnichiwa = await executeTool("read_file", { path: "konnichiwa.txt" }, context);
+    assert.equal(readKonnichiwa.isError, false, readKonnichiwa.output);
+    assert.match(readKonnichiwa.output, /decoded as shift_jis/);
+    assert.match(readKonnichiwa.output, /こんにちは/);
+    const editKonnichiwa = await executeTool(
+      "edit_file",
+      { path: "konnichiwa.txt", old_string: "limit = 1", new_string: "limit = 2" },
+      context,
+    );
+    assert.equal(editKonnichiwa.isError, false, editKonnichiwa.output);
+    assert.match(editKonnichiwa.output, /converted from shift_jis to UTF-8/);
+    assert.equal(readFile(root, "konnichiwa.txt"), "こんにちは\nlimit = 2\n");
+
+    // Shift-JIS katakana WITHOUT 0x81 bytes: "テスト\nlimit = 1\n" (0x83 xx)
+    const sjisTesuto = Buffer.from([
+      0x83, 0x65, 0x83, 0x58, 0x83, 0x67, 0x0a,
+      ...Buffer.from("limit = 1\n", "ascii"),
+    ]);
+    fs.writeFileSync(path.join(root, "tesuto.txt"), sjisTesuto);
+    const editTesuto = await executeTool(
+      "edit_file",
+      { path: "tesuto.txt", old_string: "limit = 1", new_string: "limit = 2" },
+      context,
+    );
+    assert.equal(editTesuto.isError, false, editTesuto.output);
+    assert.match(editTesuto.output, /converted from shift_jis to UTF-8/);
+    assert.equal(readFile(root, "tesuto.txt"), "テスト\nlimit = 2\n");
+
+    // Windows-1251 Cyrillic: "Привет мир\nlimit = 1\n"
+    const win1251Bytes = Buffer.from([
+      0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2, 0x20, 0xec, 0xe8, 0xf0, 0x0a,
+      ...Buffer.from("limit = 1\n", "ascii"),
+    ]);
+    fs.writeFileSync(path.join(root, "ru.txt"), win1251Bytes);
+    const editRu = await executeTool(
+      "edit_file",
+      { path: "ru.txt", old_string: "limit = 1", new_string: "limit = 2" },
+      context,
+    );
+    assert.equal(editRu.isError, false, editRu.output);
+    assert.match(editRu.output, /converted from windows-1251 to UTF-8/);
+    assert.equal(readFile(root, "ru.txt"), "Привет мир\nlimit = 2\n");
+
+    // Outline mode reports legacy encoding note for Windows-1252 TypeScript file.
+    const win1252Ts = Buffer.concat([
+      Buffer.from("// Gr", "ascii"),
+      Buffer.from([0xf6, 0xdf]),
+      Buffer.from("e und Pr", "ascii"),
+      Buffer.from([0xfc]),
+      Buffer.from("fung, Stra", "ascii"),
+      Buffer.from([0xdf]),
+      Buffer.from("e, 5 ", "ascii"),
+      Buffer.from([0x80]),
+      Buffer.from("\nexport function greet(): number { return 1; }\n", "ascii"),
+    ]);
+    fs.writeFileSync(path.join(root, "legacy.ts"), win1252Ts);
+    const outlineRes = await executeTool("read_file", { path: "legacy.ts", outline: true }, context);
+    assert.equal(outlineRes.isError, false, outlineRes.output);
+    assert.match(outlineRes.output, /decoded as windows-1252/);
+    assert.equal(outlineRes.rawOutput.encoding, "windows-1252");
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("edit tools refuse NUL-free binaries, malformed UTF-16/UTF-32, and ambiguous non-UTF-8 bytes consistently", async () => {
+  const root = tempDir("refuse-unsafe-encodings");
+  try {
+    const context = contextFor(root);
+
+    // NUL-free binary containing control bytes and an ASCII match is refused as binary.
+    const nulFreeBin = Buffer.from([0x01, 0x02, 0x03, 0x04, 0xfe, 0xed, 0xfa, 0xce, 0x0a, ...Buffer.from("limit = 1\n", "ascii")]);
+    fs.writeFileSync(path.join(root, "nulfree.bin"), nulFreeBin);
+    const editNulFree = await executeTool(
+      "edit_file",
+      { path: "nulfree.bin", old_string: "limit = 1", new_string: "limit = 2" },
+      context,
+    );
+    assert.equal(editNulFree.isError, true);
+    assert.match(editNulFree.output, /looks like a binary file/);
+    assert.deepEqual(fs.readFileSync(path.join(root, "nulfree.bin")), nulFreeBin);
+
+    // Mixed UTF-8/Latin-1 bytes ("c3 a9 0a e9 0a"): read_file notes unidentifiable non-UTF-8;
+    // edit_file, edit_batch, apply_patch, and outline all refuse without touching disk.
+    const mixedBytes = Buffer.from([0xc3, 0xa9, 0x0a, 0xe9, 0x0a, ...Buffer.from("limit = 1\n", "ascii")]);
+    fs.writeFileSync(path.join(root, "mixed.ts"), mixedBytes);
+
+    const readMixed = await executeTool("read_file", { path: "mixed.ts" }, context);
+    assert.equal(readMixed.isError, false, readMixed.output);
+    assert.match(readMixed.output, /contains non-UTF-8 bytes \(encoding could not be identified; editing will be refused\)/);
+    assert.equal(readMixed.rawOutput.encoding, "unknown");
+
+    const outlineMixed = await executeTool("read_file", { path: "mixed.ts", outline: true }, context);
+    assert.equal(outlineMixed.isError, true);
+    assert.match(outlineMixed.output, /not valid UTF-8/);
+    assert.doesNotMatch(outlineMixed.output, /binary file|nothing was changed/);
+
+    // Single repeated non-ASCII byte (e.g. "mañana mañana mañana mañana" in Windows-1252)
+    // is refused rather than misidentified as ISO-8859-2 ("mańana").
+    const repeatedByte = Buffer.from([
+      0x6d, 0x61, 0xf1, 0x61, 0x6e, 0x61, 0x20,
+      0x6d, 0x61, 0xf1, 0x61, 0x6e, 0x61, 0x20,
+      0x6d, 0x61, 0xf1, 0x61, 0x6e, 0x61, 0x20,
+      0x6d, 0x61, 0xf1, 0x61, 0x6e, 0x61, 0x0a,
+      ...Buffer.from("limit = 1\n", "ascii"),
+    ]);
+    fs.writeFileSync(path.join(root, "manana.txt"), repeatedByte);
+    const editManana = await executeTool(
+      "edit_file",
+      { path: "manana.txt", old_string: "limit = 1", new_string: "limit = 2" },
+      context,
+    );
+    assert.equal(editManana.isError, true);
+    assert.match(editManana.output, /not valid UTF-8/);
+    assert.deepEqual(fs.readFileSync(path.join(root, "manana.txt")), repeatedByte);
+
+    // Contrived 2-char Windows-1252 sequence ("ƒe ƒX") is not misclassified as Shift-JIS ("テ ス").
+    const twoCharSjisLookalike = Buffer.from([0x83, 0x65, 0x20, 0x83, 0x58, 0x0a, ...Buffer.from("limit = 1\n", "ascii")]);
+    fs.writeFileSync(path.join(root, "lookalike.txt"), twoCharSjisLookalike);
+    const editLookalike = await executeTool(
+      "edit_file",
+      { path: "lookalike.txt", old_string: "limit = 1", new_string: "limit = 2" },
+      context,
+    );
+    assert.equal(editLookalike.isError, true);
+    assert.deepEqual(fs.readFileSync(path.join(root, "lookalike.txt")), twoCharSjisLookalike);
+
+    const editMixed = await executeTool(
+      "edit_file",
+      { path: "mixed.ts", old_string: "limit = 1", new_string: "limit = 2" },
+      context,
+    );
+    assert.equal(editMixed.isError, true);
+    assert.match(editMixed.output, /not valid UTF-8/);
+    assert.deepEqual(fs.readFileSync(path.join(root, "mixed.ts")), mixedBytes);
+
+    const batchMixed = await executeTool(
+      "edit_batch",
+      { edits: [{ path: "mixed.ts", old_string: "limit = 1", new_string: "limit = 2" }] },
+      context,
+    );
+    assert.equal(batchMixed.isError, true);
+    assert.match(batchMixed.output, /not valid UTF-8/);
+    assert.deepEqual(fs.readFileSync(path.join(root, "mixed.ts")), mixedBytes);
+
+    const patchMixed = await executeTool(
+      "apply_patch",
+      { patch: ["--- a/mixed.ts", "+++ b/mixed.ts", "@@ -3 +3 @@", "-limit = 1", "+limit = 2", ""].join("\n") },
+      context,
+    );
+    assert.equal(patchMixed.isError, true);
+    assert.match(patchMixed.output, /not valid UTF-8/);
+    assert.deepEqual(fs.readFileSync(path.join(root, "mixed.ts")), mixedBytes);
+
+    // Odd-length UTF-16 LE BOM is rejected as binary and left untouched.
+    const badUtf16 = Buffer.from([0xff, 0xfe, 0x41]);
+    fs.writeFileSync(path.join(root, "bad-utf16.bin"), badUtf16);
+    const editBadUtf16 = await executeTool(
+      "edit_file",
+      { path: "bad-utf16.bin", old_string: "A", new_string: "B" },
+      context,
+    );
+    assert.equal(editBadUtf16.isError, true);
+    assert.match(editBadUtf16.output, /looks like a binary file/);
+    assert.deepEqual(fs.readFileSync(path.join(root, "bad-utf16.bin")), badUtf16);
+
+    // UTF-16 LE containing embedded NUL code unit (0x00 0x00) is rejected as binary.
+    const utf16WithNul = Buffer.from([0xff, 0xfe, 0x41, 0x00, 0x00, 0x00, 0x42, 0x00]);
+    fs.writeFileSync(path.join(root, "utf16-nul.bin"), utf16WithNul);
+    const editUtf16Nul = await executeTool(
+      "edit_file",
+      { path: "utf16-nul.bin", old_string: "A", new_string: "B" },
+      context,
+    );
+    assert.equal(editUtf16Nul.isError, true);
+    assert.match(editUtf16Nul.output, /looks like a binary file/);
+    assert.deepEqual(fs.readFileSync(path.join(root, "utf16-nul.bin")), utf16WithNul);
+
+    // UTF-32 LE BOM (FF FE 00 00) is rejected as binary rather than misclassified as UTF-16 LE.
+    const utf32Le = Buffer.from([0xff, 0xfe, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00]);
+    fs.writeFileSync(path.join(root, "utf32le.bin"), utf32Le);
+    const editUtf32 = await executeTool(
+      "edit_file",
+      { path: "utf32le.bin", old_string: "A", new_string: "B" },
+      context,
+    );
+    assert.equal(editUtf32.isError, true);
+    assert.match(editUtf32.output, /looks like a binary file/);
+    assert.deepEqual(fs.readFileSync(path.join(root, "utf32le.bin")), utf32Le);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("edit_file and edit_batch preserve CRLF without doubling CR or blocking explicit CRLF-to-LF edits", async () => {
+  const root = tempDir("crlf-multiline");
+  try {
+    const context = contextFor(root);
+
+    writeFile(root, "win.txt", "alpha\r\nbeta\r\ngamma\r\n");
+    const editRes = await executeTool(
+      "edit_file",
+      { path: "win.txt", old_string: "beta", new_string: "beta1\nbeta2\nbeta3" },
+      context,
+    );
+    assert.equal(editRes.isError, false, editRes.output);
+    assert.equal(readFile(root, "win.txt"), "alpha\r\nbeta1\r\nbeta2\r\nbeta3\r\ngamma\r\n");
+
+    // Match starting with \n right after \r must not produce \r\r\n.
+    writeFile(root, "boundary.txt", "alpha\r\nbeta\r\ngamma\r\n");
+    const boundaryRes = await executeTool(
+      "edit_file",
+      { path: "boundary.txt", old_string: "\nbeta", new_string: "\nbeta\nextra" },
+      context,
+    );
+    assert.equal(boundaryRes.isError, false, boundaryRes.output);
+    assert.equal(readFile(root, "boundary.txt"), "alpha\r\nbeta\r\nextra\r\ngamma\r\n");
+
+    // Explicit CRLF-to-LF edit must actually change the line ending instead of becoming a no-op.
+    writeFile(root, "to-lf.txt", "alpha\r\nbeta\r\n");
+    const toLfRes = await executeTool(
+      "edit_file",
+      { path: "to-lf.txt", old_string: "beta\r\n", new_string: "beta\n" },
+      context,
+    );
+    assert.equal(toLfRes.isError, false, toLfRes.output);
+    assert.equal(readFile(root, "to-lf.txt"), "alpha\r\nbeta\n");
+
+    writeFile(root, "win-batch.txt", "one\r\ntwo\r\nthree\r\n");
+    const batchRes = await executeTool(
+      "edit_batch",
+      {
+        edits: [
+          { path: "win-batch.txt", old_string: "two", new_string: "twoA\ntwoB" },
+          { path: "win-batch.txt", old_string: "three", new_string: "threeA\nthreeB" },
+        ],
+      },
+      context,
+    );
+    assert.equal(batchRes.isError, false, batchRes.output);
+    assert.equal(readFile(root, "win-batch.txt"), "one\r\ntwoA\r\ntwoB\r\nthreeA\r\nthreeB\r\n");
+
+    // Match ending with \r right before \n must not produce \r\n\n.
+    writeFile(root, "trailing-boundary.txt", "alpha\r\nbeta\r\ngamma\r\n");
+    const trailingRes = await executeTool(
+      "edit_file",
+      { path: "trailing-boundary.txt", old_string: "beta\r", new_string: "betaX\n" },
+      context,
+    );
+    assert.equal(trailingRes.isError, false, trailingRes.output);
+    assert.equal(readFile(root, "trailing-boundary.txt"), "alpha\r\nbetaX\r\ngamma\r\n");
+
+    // Explicit \r\n insertion in an LF file must not drop the following \n.
+    writeFile(root, "lf-explicit-crlf.txt", "hello\nworld\n");
+    const lfExplicitRes = await executeTool(
+      "edit_file",
+      { path: "lf-explicit-crlf.txt", old_string: "hello", new_string: "HELLO\r\n" },
+      context,
+    );
+    assert.equal(lfExplicitRes.isError, false, lfExplicitRes.output);
+    assert.equal(readFile(root, "lf-explicit-crlf.txt"), "HELLO\r\n\nworld\n");
+
+    // Batch converting CRLF to LF then inserting a multiline replacement keeps LF.
+    writeFile(root, "batch-to-lf.txt", "alpha\r\nbeta\r\n");
+    const batchToLfRes = await executeTool(
+      "edit_batch",
+      {
+        edits: [
+          { path: "batch-to-lf.txt", old_string: "\r\n", new_string: "\n", replace_all: true },
+          { path: "batch-to-lf.txt", old_string: "beta", new_string: "beta1\nbeta2" },
+        ],
+      },
+      context,
+    );
+    assert.equal(batchToLfRes.isError, false, batchToLfRes.output);
+    assert.equal(readFile(root, "batch-to-lf.txt"), "alpha\nbeta1\nbeta2\n");
+
+    // Already-mixed files are not rewritten to CRLF.
+    writeFile(root, "mixed.txt", "one\r\ntwo\nthree\r\n");
+    const mixedRes = await executeTool(
+      "edit_file",
+      { path: "mixed.txt", old_string: "two", new_string: "twoA\ntwoB" },
+      context,
+    );
+    assert.equal(mixedRes.isError, false, mixedRes.output);
+    assert.equal(readFile(root, "mixed.txt"), "one\r\ntwoA\ntwoB\nthree\r\n");
+  } finally {
+    removeDir(root);
+  }
+});
