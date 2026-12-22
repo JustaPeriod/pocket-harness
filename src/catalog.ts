@@ -209,6 +209,7 @@ export interface CatalogLoadOptions {
 export interface CatalogLookup {
   ensureLoaded(options?: CatalogLoadOptions): Promise<CatalogModel[]>;
   hasLiveModels(): boolean;
+  invalidate?(): void;
 }
 
 interface CachedCatalogEntry {
@@ -249,10 +250,30 @@ export class ModelCatalog implements CatalogLookup {
   private lastFailureAt = 0;
   private retryTimer: NodeJS.Timeout | undefined;
   private disposed = false;
+  private generation = 0;
   private updatedListener: ((models: CatalogModel[]) => void) | undefined;
 
   setUpdatedListener(listener: (models: CatalogModel[]) => void): void {
     this.updatedListener = listener;
+  }
+
+  invalidate(): void {
+    this.generation += 1;
+    this.models = undefined;
+    this.diskCacheLoaded = false;
+    this.diskCachedRawModels = undefined;
+    this.pending = undefined;
+    this.live = false;
+    this.servedBeforeLive = false;
+    this.lastFailureAt = 0;
+    if (this.retryTimer !== undefined) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+    if (this.fetchController !== undefined) {
+      this.fetchController.abort();
+      this.fetchController = undefined;
+    }
   }
 
   dispose(): void {
@@ -465,7 +486,8 @@ export class ModelCatalog implements CatalogLookup {
     return { models: this.fallbackModels(), source: "fallback" };
   }
 
-  private async fetchModels(): Promise<CatalogModel[]> {
+  private async fetchModels(generation: number): Promise<CatalogModel[]> {
+    const apiStyle = this.config.apiStyle ?? "chat";
     const endpoint = providerUrl(
       this.config,
       `${this.config.baseUrl.replace(/\/+$/u, "")}/models`,
@@ -486,16 +508,19 @@ export class ModelCatalog implements CatalogLookup {
         throw new Error(`HTTP ${response.status}${detail.trim().length > 0 ? `: ${detail.trim()}` : ""}`);
       }
       const payload: unknown = await response.json();
+      if (controller.signal.aborted || this.generation !== generation) {
+        return [];
+      }
       const models: CatalogModel[] = [];
       const seen = new Set<string>();
       for (const entry of collectEntries(payload)) {
-        const model = parseModel(entry, this.config.apiStyle ?? "chat");
+        const model = parseModel(entry, apiStyle);
         if (model === undefined || seen.has(model.id)) continue;
         seen.add(model.id);
         models.push(model);
       }
       if (models.length === 0) {
-        const apiLabel = this.config.apiStyle === "responses" ? "responses" : "chat-completions";
+        const apiLabel = apiStyle === "responses" ? "responses" : "chat-completions";
         throw new Error(`The endpoint returned no ${apiLabel} models.`);
       }
       this.writeDiskCache(models);
@@ -507,14 +532,18 @@ export class ModelCatalog implements CatalogLookup {
 
   private startRefresh(): Promise<CatalogModel[]> {
     if (this.pending === undefined) {
+      const generation = this.generation;
       const started = performance.now();
       this.log?.("Performance: model catalog fetch started");
       if (this.retryTimer !== undefined) {
         clearTimeout(this.retryTimer);
         this.retryTimer = undefined;
       }
-      this.pending = this.fetchModels()
+      this.pending = this.fetchModels(generation)
         .then((models) => {
+          if (this.generation !== generation) {
+            return this.models ?? this.immediateModels().models;
+          }
           this.log?.(`Performance: model catalog fetch finished source=live models=${models.length} duration_ms=${Math.round(performance.now() - started)}`);
           const shouldNotify = (!this.live && this.models !== undefined) || this.servedBeforeLive;
           this.models = models;
@@ -526,6 +555,9 @@ export class ModelCatalog implements CatalogLookup {
           return models;
         })
         .catch((error: unknown) => {
+          if (this.generation !== generation) {
+            return this.models ?? this.immediateModels().models;
+          }
           this.pending = undefined;
           if (this.disposed) {
             return this.models ?? this.immediateModels().models;
@@ -541,7 +573,7 @@ export class ModelCatalog implements CatalogLookup {
           if (!this.disposed && this.updatedListener !== undefined) {
             this.retryTimer = setTimeout(() => {
               this.retryTimer = undefined;
-              if (!this.disposed && !this.live) void this.startRefresh();
+              if (!this.disposed && !this.live && this.generation === generation) void this.startRefresh();
             }, CATALOG_FAILURE_RETRY_COOLDOWN_MS);
             this.retryTimer.unref?.();
           }

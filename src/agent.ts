@@ -2,6 +2,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
 
 import { abortError, isAbortError, throwIfAborted } from "./abort.js";
+import { APP_TITLE } from "./version.js";
 import { STARTUP_CATALOG_GRACE_MS, type CatalogLookup, type CatalogModel } from "./catalog.js";
 import {
   resolveCompactionCandidates,
@@ -10,6 +11,7 @@ import {
 } from "./compaction.js";
 import {
   configIssues,
+  loadConfig,
   parseReasoningEffort,
   shouldUseResponsesChaining,
   type HarnessConfig,
@@ -254,6 +256,8 @@ export interface AgentSession {
   activePrompts?: number;
   pendingTokenUsagePersist?: boolean;
   isBackgroundSubagent?: boolean;
+  config?: HarnessConfig;
+  configGeneration?: number;
   deleted?: boolean;
 }
 
@@ -715,12 +719,21 @@ function attachTrailingLiveStateFallback(
 export class HarnessCore {
   private readonly runningSubagentIds = new Map<string, Promise<void>>();
   private readonly skillFileCache = new Map<string, CachedSkillFile>();
+  private configUiServer: import("./configUi.js").ConfigUiServer | undefined;
+  private configUiStarting: Promise<import("./configUi.js").ConfigUiServer | undefined> | undefined;
+  private configUiGeneration = 0;
+  private configReloadGeneration = 0;
+  private configUiStartupWaiters = new Set<{ signal: AbortSignal | undefined }>();
+  private readonly forceFullAccess: boolean;
 
   constructor(
     readonly config: HarnessConfig,
     readonly store: SessionStore,
     readonly catalog?: CatalogLookup,
-  ) {}
+    options?: { forceFullAccess?: boolean },
+  ) {
+    this.forceFullAccess = options?.forceFullAccess === true;
+  }
 
   private performanceLogger(): ((message: string) => void) | undefined {
     return this.config.debug ? (message) => writeDebugLog(this.config.dataDir, message, "debug") : undefined;
@@ -730,14 +743,15 @@ export class HarnessCore {
     cwd: string,
     additionalDirectories: readonly string[] = [],
     clientSystemPrompt?: ClientSystemPrompt,
-    options?: { disabledTools?: readonly string[]; fullAccess?: boolean; efficientMode?: boolean; subagentParentSessionId?: string; persist?: boolean },
+    options?: { disabledTools?: readonly string[]; fullAccess?: boolean; efficientMode?: boolean; subagentParentSessionId?: string; persist?: boolean; config?: HarnessConfig; configGeneration?: number },
   ): AgentSession {
+    const effectiveConfig = options?.config ?? this.config;
     const debug = this.performanceLogger();
     const started = performance.now();
     debug?.(`Performance: session setup started roots=${1 + additionalDirectories.length}`);
-    const fullAccess = options?.fullAccess ?? (this.config.fullAccess === true);
+    const fullAccess = options?.fullAccess ?? (effectiveConfig.fullAccess === true);
     const efficientModeOverride = options?.efficientMode;
-    const effectiveEfficientMode = efficientModeOverride ?? (this.config.efficientMode === true);
+    const effectiveEfficientMode = efficientModeOverride ?? (effectiveConfig.efficientMode === true);
     const workspaceStarted = performance.now();
     const workspace = new Workspace(cwd, additionalDirectories, {
       allowOutsideRoots: fullAccess,
@@ -771,14 +785,16 @@ export class HarnessCore {
       ...(clientSystemPrompt === undefined ? {} : { clientSystemPrompt }),
       ...(disabledTools === undefined ? {} : { disabledTools }),
       ...(options?.subagentParentSessionId === undefined ? {} : { subagentParentSessionId: options.subagentParentSessionId }),
-      model: this.config.model,
-      reasoningEffort: this.config.reasoningEffort ?? "off",
+      model: effectiveConfig.model,
+      reasoningEffort: effectiveConfig.reasoningEffort ?? "off",
+      config: structuredClone(effectiveConfig),
+      configGeneration: options?.configGeneration ?? this.configReloadGeneration,
       fullAccess,
       ...(efficientModeOverride === undefined ? {} : { efficientMode: efficientModeOverride }),
       efficientModeInjected: effectiveEfficientMode,
-      ...(this.config.contextWindow === undefined
+      ...(effectiveConfig.contextWindow === undefined
         ? {}
-        : { contextWindow: this.config.contextWindow }),
+        : { contextWindow: effectiveConfig.contextWindow }),
       messages: [],
       archivedMessages: [],
       transcript: [],
@@ -854,6 +870,8 @@ export class HarnessCore {
       model: stored.model ?? this.config.model,
       reasoningEffort:
         parseReasoningEffort(stored.reasoningEffort) ?? this.config.reasoningEffort ?? "off",
+      config: structuredClone(this.config),
+      configGeneration: this.configReloadGeneration,
       fullAccess,
       ...(efficientModeOverride === undefined ? { efficientMode: undefined } : { efficientMode: efficientModeOverride }),
       efficientModeInjected: effectiveEfficientMode,
@@ -930,9 +948,10 @@ export class HarnessCore {
     options?: { linkParent?: boolean; persist?: boolean },
   ): AgentSession {
     const now = new Date().toISOString();
+    const sourceCfg = this.configForSession(source);
     const fullAccess = source.fullAccess === true;
     const efficientModeOverride = source.efficientMode;
-    const effectiveEfficientMode = efficientModeOverride ?? (this.config.efficientMode === true);
+    const effectiveEfficientMode = efficientModeOverride ?? (sourceCfg.efficientMode === true);
     const workspace = new Workspace(
       cwd ?? source.cwd,
       additionalDirectories !== undefined
@@ -942,7 +961,7 @@ export class HarnessCore {
     );
     const effectiveSystemPrompt = clientSystemPrompt ?? source.clientSystemPrompt;
     const forkedArchived = structuredClone(source.archivedMessages);
-    trimArchivedMessages(forkedArchived, this.archivedMessageLimit());
+    trimArchivedMessages(forkedArchived, this.archivedMessageLimit(source));
     let instructionPaths: string[] = [];
     let discoveredSkills: SkillInfo[] = [];
     const session: AgentSession = {
@@ -1014,6 +1033,8 @@ export class HarnessCore {
       hooks: [],
       pluginTools: [],
       extensionsLoaded: false,
+      config: structuredClone(this.configForSession(source)),
+      configGeneration: source.configGeneration ?? this.configReloadGeneration,
       deleted: false,
     };
     if (options?.persist !== false) {
@@ -1151,8 +1172,34 @@ export class HarnessCore {
     }
   }
 
+  private configForSession(session: AgentSession): HarnessConfig {
+    return session.config ?? this.config;
+  }
+
+  isLiveConfigSession(session: AgentSession): boolean {
+    return (
+      session.configGeneration === undefined ||
+      session.configGeneration === this.configReloadGeneration
+    );
+  }
+
+  reloadConfig(nextConfig?: HarnessConfig): void {
+    const reloaded = nextConfig ?? loadConfig().config;
+    const currentDataDir = this.config.dataDir;
+    const mutable = this.config as unknown as Record<string, unknown>;
+    for (const key of Object.keys(mutable)) {
+      delete mutable[key];
+    }
+    Object.assign(this.config, reloaded, {
+      dataDir: currentDataDir,
+      ...(this.forceFullAccess ? { fullAccess: true } : {}),
+    });
+    this.configReloadGeneration += 1;
+    this.catalog?.invalidate?.();
+  }
+
   private effectiveEfficientMode(session: AgentSession): boolean {
-    return session.efficientMode ?? (this.config.efficientMode === true);
+    return session.efficientMode ?? (this.configForSession(session).efficientMode === true);
   }
 
   setSessionEfficientMode(session: AgentSession, efficientMode: boolean): void {
@@ -1177,6 +1224,95 @@ export class HarnessCore {
     for (const entry of session.subagents?.values() ?? []) {
       this.setSessionEfficientMode(entry.session, efficientMode);
     }
+  }
+
+  async closeConfigUi(): Promise<void> {
+    this.configUiGeneration += 1;
+    const starting = this.configUiStarting;
+    const existing = this.configUiServer;
+    this.configUiStarting = undefined;
+    this.configUiServer = undefined;
+    this.configUiStartupWaiters.clear();
+    const active = existing ?? (starting !== undefined ? await starting.catch(() => undefined) : undefined);
+    if (active !== undefined) {
+      await active.close();
+    }
+  }
+
+  async handleConfigCommand(arg?: string, signal?: AbortSignal): Promise<string> {
+    if (signal?.aborted) return "";
+    const normalized = (arg ?? "").trim().toLowerCase();
+    if (normalized === "close" || normalized === "stop") {
+      if (this.configUiServer === undefined && this.configUiStarting === undefined) {
+        return `${APP_TITLE} settings helper is not running.`;
+      }
+      await this.closeConfigUi();
+      return `Closed the ${APP_TITLE} settings helper.`;
+    }
+    const noOpen = normalized === "--no-open" || normalized === "no-open";
+    if (normalized.length > 0 && !noOpen) {
+      return "Usage: /config [--no-open|close]";
+    }
+    let handle = this.configUiServer;
+    if (handle === undefined) {
+      const waiter = { signal };
+      this.configUiStartupWaiters.add(waiter);
+      if (this.configUiStarting === undefined) {
+        const generation = this.configUiGeneration;
+        this.configUiStarting = (async () => {
+          const { startConfigUiServer } = await import("./configUi.js");
+          const started = await startConfigUiServer({
+            open: false,
+            allowSaveWhileRunning: true,
+            onSaved: () => {
+              this.reloadConfig();
+            },
+          });
+          const hasLiveWaiter = [...this.configUiStartupWaiters].some((entry) => !entry.signal?.aborted);
+          if (this.configUiGeneration !== generation || !hasLiveWaiter) {
+            await started.close();
+            return undefined;
+          }
+          this.configUiServer = started;
+          void started.waitUntilClosed().then(() => {
+            if (this.configUiServer === started) this.configUiServer = undefined;
+          });
+          return started;
+        })().finally(() => {
+          if (this.configUiGeneration === generation) {
+            this.configUiStarting = undefined;
+            this.configUiStartupWaiters.clear();
+          }
+        });
+      }
+      try {
+        handle = await this.configUiStarting;
+      } finally {
+        this.configUiStartupWaiters.delete(waiter);
+      }
+    }
+    if (signal?.aborted) return "";
+    if (handle === undefined || this.configUiServer !== handle) {
+      return `Closed the ${APP_TITLE} settings helper.`;
+    }
+    let opened = false;
+    if (!noOpen) {
+      const { openBrowser } = await import("./configUi.js");
+      if (signal?.aborted) return "";
+      if (this.configUiServer !== handle) {
+        return `Closed the ${APP_TITLE} settings helper.`;
+      }
+      opened = openBrowser(handle.url);
+    }
+    return (
+      `${APP_TITLE} settings helper running at ${handle.url}` +
+      (noOpen
+        ? ""
+        : opened
+          ? " (opened in your browser)."
+          : " (open this URL in your browser).") +
+      " Saved changes apply to new sessions (running sessions keep their current settings; changing dataDir requires a restart). Click 'Close helper' in the page or run /config close when finished."
+    );
   }
 
   handleEfficientModeCommand(session: AgentSession, arg?: string): { changed: boolean; notice: string } {
@@ -1248,22 +1384,32 @@ export class HarnessCore {
     host: AgentHost,
     signal: AbortSignal,
   ): Promise<StopReason> {
-    const issues = configIssues(this.config, []);
+    const originalUserText = prompt.text;
+    let userText = originalUserText;
+    const promptImages = prompt.images ?? [];
+    const hasAttachments = promptImages.length > 0 || (prompt.parts ?? []).some((part) => part.type !== "text");
+    const promptCancelled = () => signal.aborted || session.deleted === true;
+    if (promptCancelled()) {
+      return "cancelled";
+    }
+    if (!hasAttachments) {
+      const configMatch = /^\/config(?:\s+([\s\S]*))?$/u.exec(userText.trim());
+      if (configMatch !== null) {
+        const notice = await this.handleConfigCommand(configMatch[1], signal);
+        if (promptCancelled()) return "cancelled";
+        await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
+        return "end_turn";
+      }
+    }
+    const sessionCfg = this.configForSession(session);
+    const issues = configIssues(sessionCfg, []);
     if (issues.length > 0) {
       throw new HarnessError(
         `Pocket Harness is not configured. ${issues.join(" ")} Run "pocket-harness config" or edit ~/.pocket-harness/config.json, then run "pocket-harness doctor".`,
       );
     }
-    const originalUserText = prompt.text;
-    let userText = originalUserText;
-    const promptImages = prompt.images ?? [];
-    const hasAttachments = promptImages.length > 0 || (prompt.parts ?? []).some((part) => part.type !== "text");
     if (userText.trim().length === 0 && !hasAttachments) {
       throw new HarnessError("Prompt is empty.");
-    }
-    const promptCancelled = () => signal.aborted || session.deleted === true;
-    if (promptCancelled()) {
-      return "cancelled";
     }
     await this.store.assertAttachmentCapacityAsync(session.id, session, [
       ...(prompt.parts ?? []),
@@ -1441,8 +1587,8 @@ export class HarnessCore {
 
     try {
       while (true) {
-        if (this.config.maxSteps !== undefined && stepNumber >= this.config.maxSteps) {
-          const notice = `Stopped after reaching the configured max steps (${this.config.maxSteps}). Send another message to continue.`;
+        if (sessionCfg.maxSteps !== undefined && stepNumber >= sessionCfg.maxSteps) {
+          const notice = `Stopped after reaching the configured max steps (${sessionCfg.maxSteps}). Send another message to continue.`;
           const noticeId = newId("msg");
           await host.emit({ type: "message_delta", messageId: noticeId, text: notice });
           session.transcript.push({ id: noticeId, role: "assistant", text: notice });
@@ -1701,7 +1847,7 @@ export class HarnessCore {
         if (result.toolCalls.length > 0 && !incompleteToolCalls) {
           assistantMessage.tool_calls = toolCallsToWire(result.toolCalls);
         }
-        if (!incompleteToolCalls && this.config.replayReasoningItems !== false && Array.isArray(result.outputItems)) {
+        if (!incompleteToolCalls && sessionCfg.replayReasoningItems !== false && Array.isArray(result.outputItems)) {
           const reasoningItems = result.outputItems.filter(
             (item) => isPlainRecord(item) && item.type === "reasoning",
           );
@@ -2064,7 +2210,7 @@ export class HarnessCore {
 
   private sessionConfig(session: AgentSession): HarnessConfig {
     return {
-      ...this.config,
+      ...this.configForSession(session),
       model: session.model,
       reasoningEffort: session.reasoningEffort,
       sessionId: session.id,
@@ -2125,7 +2271,7 @@ export class HarnessCore {
   }
 
   private effectiveWindow(session: AgentSession): number {
-    return effectiveContextWindow(this.config.contextWindow, session.contextWindow);
+    return effectiveContextWindow(this.configForSession(session).contextWindow, session.contextWindow);
   }
 
   private async emitUsage(
@@ -2155,20 +2301,21 @@ export class HarnessCore {
     keepRecentTokens: number;
     summaryMaxTokens: number;
   } {
+    const sessionCfg = this.configForSession(session);
     const windowSize = this.effectiveWindow(session);
     const reserve = resolveCompactionReserve(
       windowSize,
-      this.config.compactBuffer,
-      this.config.maxTokens,
+      sessionCfg.compactBuffer,
+      sessionCfg.maxTokens,
     );
     const keepRecentTokens = resolveKeepRecentTokens(
       windowSize,
-      this.config.keepRecentTokens,
+      sessionCfg.keepRecentTokens,
     );
     const summaryMaxTokens = resolveSummaryMaxTokens(
       windowSize,
       keepRecentTokens,
-      this.config.summaryMaxTokens,
+      sessionCfg.summaryMaxTokens,
     );
     return {
       windowSize,
@@ -2297,15 +2444,16 @@ export class HarnessCore {
     return session.providerPromptTokens + extra;
   }
 
-  private archivedMessageLimit(): number {
+  private archivedMessageLimit(session?: AgentSession): number {
+    const cfg = session === undefined ? this.config : this.configForSession(session);
     return Math.max(
       1,
-      Math.floor(this.config.archivedMessageLimit ?? DEFAULT_ARCHIVED_MESSAGE_LIMIT),
+      Math.floor(cfg.archivedMessageLimit ?? DEFAULT_ARCHIVED_MESSAGE_LIMIT),
     );
   }
 
   private appendArchivedMessages(session: AgentSession, messages: readonly WireMessage[]): void {
-    const limit = this.archivedMessageLimit();
+    const limit = this.archivedMessageLimit(session);
     trimArchivedMessages(session.archivedMessages, limit);
     const archived = archiveMessagesForStorage(session.archivedMessages, messages);
     for (const message of archived) {
@@ -2344,15 +2492,19 @@ export class HarnessCore {
       throwIfAborted(signal);
       if (!silent) await host.emit({ type: "compaction_started", compactionId });
       throwIfAborted(signal);
-      const catalogModels: CatalogModel[] =
-        this.catalog === undefined
+      const useLiveCatalog = this.catalog !== undefined && this.isLiveConfigSession(session);
+      const loadedCatalogModels: CatalogModel[] =
+        !useLiveCatalog
           ? []
-          : await this.catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS });
+          : await this.catalog!.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS });
       throwIfAborted(signal);
-      const catalogLive = this.catalog?.hasLiveModels() ?? false;
+      const catalogStillLive = useLiveCatalog && this.isLiveConfigSession(session);
+      const catalogModels: CatalogModel[] = catalogStillLive ? loadedCatalogModels : [];
+      const catalogLive = catalogStillLive && (this.catalog?.hasLiveModels() ?? false);
+      const sessionCfg = this.configForSession(session);
       const candidates = resolveCompactionCandidates({
         activeModel: session.model,
-        config: this.config,
+        config: sessionCfg,
         catalogModels,
         catalogLive,
       });
@@ -2371,11 +2523,11 @@ export class HarnessCore {
         const catalogModel = catalogModels.find((model) => model.id === candidate);
         const supportedEfforts = supportedEffortsForModel(
           candidate,
-          this.config,
+          sessionCfg,
           catalogModel,
         );
         const effort = resolveCompactionEffort({
-          setting: this.config.compactionEffort,
+          setting: sessionCfg.compactionEffort,
           sessionThinkingLevel: session.reasoningEffort,
           supportedEfforts,
         });
@@ -2909,7 +3061,7 @@ export class HarnessCore {
         call: async (args, callSignal) => {
           const outcome = await tool.execute(args, {
             workspace: session.workspace,
-            config: this.config,
+            config: this.configForSession(session),
             signal: callSignal,
             jobs: session.shellJobs,
           });
@@ -2938,9 +3090,10 @@ export class HarnessCore {
     signal: AbortSignal,
   ): Promise<void> {
     if (session.extensionsLoaded !== true) {
+      const sessionCfg = this.configForSession(session);
       const warnExtension = (message: string): void => {
         host.debug?.(message);
-        if (!this.config.debug) {
+        if (!sessionCfg.debug) {
           process.stderr.write(`[pocket-harness] Warning: ${message}\n`);
         }
       };
@@ -2956,7 +3109,7 @@ export class HarnessCore {
 
       const trusted = isWorkspaceTrustedForExtensions(
         sources.rootsWithExtensions,
-        this.config.trustedExtensionDirs,
+        sessionCfg.trustedExtensionDirs,
       );
       if (!trusted) {
         const summaryParts: string[] = [];
@@ -3523,8 +3676,9 @@ export class HarnessCore {
     requestConfig: HarnessConfig,
     tools: readonly ToolDefinition[],
   ): void {
-    if (this.config.autoCompact === false) return;
-    if (this.config.precomputeCompaction === false) return;
+    const sessionCfg = this.configForSession(session);
+    if (sessionCfg.autoCompact === false) return;
+    if (sessionCfg.precomputeCompaction === false) return;
     if (session.deleted === true) return;
     const policy = this.compactionSettings(session);
     const estimate = this.currentContextTokens(session, tools);
@@ -3646,7 +3800,7 @@ export class HarnessCore {
     requestConfig: HarnessConfig,
     tools: readonly ToolDefinition[],
   ): Promise<void> {
-    if (this.config.autoCompact === false) return;
+    if (this.configForSession(session).autoCompact === false) return;
     const policy = this.compactionSettings(session);
     const initialEstimate = this.currentContextTokens(session, tools);
     if (initialEstimate <= policy.threshold) {
@@ -4915,6 +5069,8 @@ export class HarnessCore {
           fullAccess: session.fullAccess === true,
           ...(session.efficientMode === undefined ? {} : { efficientMode: session.efficientMode }),
           subagentParentSessionId: session.id,
+          config: this.configForSession(session),
+          ...(session.configGeneration === undefined ? {} : { configGeneration: session.configGeneration }),
         },
       );
       this.syncChildFromParent(session, child);
@@ -5004,7 +5160,7 @@ export class HarnessCore {
     const timeoutMs =
       typeof args.timeout_ms === "number" && Number.isInteger(args.timeout_ms)
         ? args.timeout_ms
-        : this.config.shellTimeoutMs;
+        : this.configForSession(session).shellTimeoutMs;
     await host.emit({
       type: "tool_call_update",
       toolCallId: call.id,
@@ -5568,7 +5724,7 @@ export class HarnessCore {
       }
       let result = await executeTool(descriptor.name, executionArgs, {
         workspace: session.workspace,
-        config: this.config,
+        config: this.configForSession(session),
         signal,
         jobs: session.shellJobs,
         onOutput: (stream, text) => {

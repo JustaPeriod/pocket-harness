@@ -25,6 +25,7 @@ import {
   type SavedModelCost,
   type SavedModelMetadata,
 } from "./config.js";
+import { acquireBakeryLock } from "./fileLock.js";
 import { listRunningAgents, runIfNoRunningAgents, type RunningAgentInfo } from "./runningAgents.js";
 import { APP_NAME, APP_TITLE, VERSION } from "./version.js";
 
@@ -33,12 +34,14 @@ export type ConfigScope = "personal" | "project";
 export interface ConfigUiOptions {
   port?: number;
   open?: boolean;
+  allowSaveWhileRunning?: boolean;
   projectDir?: string;
   userDir?: string;
   runningAgentsDir?: string;
   env?: NodeJS.ProcessEnv;
   providerCatalogUrl?: string;
   onReady?: (info: { url: string; port: number; token: string }) => void;
+  onSaved?: () => void;
 }
 
 export interface ConfigUiServer {
@@ -62,8 +65,8 @@ interface ConfigStateResponse {
   version: string;
   defaultScope: ConfigScope;
   scopes: {
-    personal: { path: string; exists: boolean; values: Record<string, unknown> };
-    project: { path: string; exists: boolean; values: Record<string, unknown> };
+    personal: { path: string; exists: boolean; revision: string; values: Record<string, unknown> };
+    project: { path: string; exists: boolean; revision: string; values: Record<string, unknown> };
   };
   effective: Record<string, unknown>;
   sources: Record<string, FieldOverrideInfo>;
@@ -592,17 +595,20 @@ function envKeyFor(key: string): string {
   return `POCKET_HARNESS_${key.replace(/[A-Z]/g, (letter) => `_${letter}`).toUpperCase()}`;
 }
 
-function readJsonFile(filePath: string): { exists: boolean; data: Record<string, unknown>; issue?: string } {
-  if (!fs.existsSync(filePath)) return { exists: false, data: {} };
+function readJsonFile(filePath: string): { exists: boolean; revision: string; data: Record<string, unknown>; issue?: string } {
+  if (!fs.existsSync(filePath)) return { exists: false, revision: "", data: {} };
   try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const raw = fs.readFileSync(filePath, "utf8");
+    const revision = crypto.createHash("sha256").update(raw).digest("hex");
+    const parsed: unknown = JSON.parse(raw);
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { exists: true, data: {}, issue: `${filePath} must contain a JSON object.` };
+      return { exists: true, revision, data: {}, issue: `${filePath} must contain a JSON object.` };
     }
-    return { exists: true, data: parsed as Record<string, unknown> };
+    return { exists: true, revision, data: parsed as Record<string, unknown> };
   } catch (error) {
     return {
       exists: true,
+      revision: "",
       data: {},
       issue: `Could not read ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
     };
@@ -1137,6 +1143,7 @@ async function buildState(
   userDir: string,
   env: NodeJS.ProcessEnv,
   runningAgentsDir: string,
+  allowSaveWhileRunning = false,
 ): Promise<ConfigStateResponse> {
   const personalJsonPath = path.join(userDir, "config.json");
   const projectJsonPath = path.join(projectDir, "config.json");
@@ -1202,11 +1209,13 @@ async function buildState(
       personal: {
         path: personalJsonPath,
         exists: personalJsonFile.exists,
+        revision: personalJsonFile.revision,
         values: personalJsonFile.data,
       },
       project: {
         path: projectJsonPath,
         exists: projectJsonFile.exists,
+        revision: projectJsonFile.revision,
         values: projectJsonFile.data,
       },
     },
@@ -1214,16 +1223,18 @@ async function buildState(
     sources,
     issues,
     warnings,
-    runningAgents: await (async () => {
-      try {
-        return await listRunningAgents(runningAgentsDir);
-      } catch (error) {
-        issues.push(
-          `Could not inspect running agents: ${error instanceof Error ? error.message : String(error)}`,
-        );
-        return [];
-      }
-    })(),
+    runningAgents: allowSaveWhileRunning
+      ? []
+      : await (async () => {
+          try {
+            return await listRunningAgents(runningAgentsDir);
+          } catch (error) {
+            issues.push(
+              `Could not inspect running agents: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            return [];
+          }
+        })(),
     defaultDataDir: path.join(os.homedir(), APP_NAME),
   };
 }
@@ -1383,6 +1394,7 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
   const runningAgentsDir = options.runningAgentsDir ?? path.join(userDir, "running");
   const env = options.env ?? process.env;
   const providerCatalogUrl = options.providerCatalogUrl ?? MODELS_DEV_URL;
+  const allowSaveWhileRunning = options.allowSaveWhileRunning === true;
   const requestedPort = options.port ?? 0;
   const token = crypto.randomBytes(24).toString("hex");
   const html = renderHtml(token);
@@ -1425,11 +1437,15 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
       }
 
       if (request.method === "GET" && pathname === "/api/config") {
-        sendJson(response, 200, await buildState(projectDir, userDir, env, runningAgentsDir));
+        sendJson(response, 200, await buildState(projectDir, userDir, env, runningAgentsDir, allowSaveWhileRunning));
         return;
       }
 
       if (request.method === "GET" && pathname === "/api/running-agents") {
+        if (allowSaveWhileRunning) {
+          sendJson(response, 200, { runningAgents: [] });
+          return;
+        }
         try {
           sendJson(response, 200, { runningAgents: await listRunningAgents(runningAgentsDir) });
         } catch (error) {
@@ -1476,32 +1492,54 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
           return;
         }
 
+        const expectedRevision = typeof body.expectedRevision === "string" ? body.expectedRevision : undefined;
         const targetPath = path.join(scope === "personal" ? userDir : projectDir, "config.json");
+        const saveConfig = () => {
+          const existing = readJsonFile(targetPath);
+          if (existing.issue) {
+            return { status: 409 as const, error: `Refusing to overwrite malformed settings file: ${existing.issue}` };
+          }
+          if (expectedRevision !== undefined && existing.revision !== expectedRevision) {
+            return {
+              status: 409 as const,
+              error: "Settings changed on disk since this page was loaded. Reload the page before saving.",
+            };
+          }
+          const merged: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(existing.data)) {
+            if (!KNOWN_KEY_SET.has(k)) merged[k] = v;
+          }
+          for (const [k, v] of Object.entries(sanitized)) {
+            merged[k] = v;
+          }
+          writeFileAtomic(targetPath, `${JSON.stringify(merged, null, 2)}\n`);
+          return { status: 200 as const };
+        };
         try {
-          const guarded = await runIfNoRunningAgents(runningAgentsDir, () => {
-            const existing = readJsonFile(targetPath);
-            if (existing.issue) {
-              return { status: 409 as const, error: `Refusing to overwrite malformed settings file: ${existing.issue}` };
-            }
-            const merged: Record<string, unknown> = {};
-            for (const [k, v] of Object.entries(existing.data)) {
-              if (!KNOWN_KEY_SET.has(k)) merged[k] = v;
-            }
-            for (const [k, v] of Object.entries(sanitized)) {
-              merged[k] = v;
-            }
-            writeFileAtomic(targetPath, `${JSON.stringify(merged, null, 2)}\n`);
-            return { status: 200 as const };
-          });
-          if (!guarded.ok) {
+          const result = allowSaveWhileRunning
+            ? await (async () => {
+                fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+                const releaseLock = await acquireBakeryLock(`${targetPath}.lock`, {
+                  lockTimeoutMs: 2_000,
+                  lockStaleMs: 10_000,
+                  timeoutMessage: "Timed out waiting for the settings file lock.",
+                });
+                try {
+                  return { ok: true as const, value: saveConfig() };
+                } finally {
+                  releaseLock();
+                }
+              })()
+            : await runIfNoRunningAgents(runningAgentsDir, saveConfig);
+          if (!result.ok) {
             sendJson(response, 409, {
-              error: `Settings cannot be changed while ${guarded.runningAgents.length} agent${guarded.runningAgents.length === 1 ? " is" : "s are"} running. Stop running agents first.`,
-              runningAgents: guarded.runningAgents,
+              error: `Settings cannot be changed while ${result.runningAgents.length} agent${result.runningAgents.length === 1 ? " is" : "s are"} running. Stop running agents first.`,
+              runningAgents: result.runningAgents,
             });
             return;
           }
-          if (guarded.value.status !== 200) {
-            sendJson(response, guarded.value.status, { error: guarded.value.error });
+          if (result.value.status !== 200) {
+            sendJson(response, result.value.status, { error: result.value.error });
             return;
           }
         } catch (error) {
@@ -1511,7 +1549,12 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
           return;
         }
 
-        sendJson(response, 200, await buildState(projectDir, userDir, env, runningAgentsDir));
+        try {
+          options.onSaved?.();
+        } catch {
+          // Settings were already persisted to disk; do not fail or hang the HTTP response.
+        }
+        sendJson(response, 200, await buildState(projectDir, userDir, env, runningAgentsDir, allowSaveWhileRunning));
         return;
       }
 

@@ -3603,7 +3603,11 @@ export function renderHtml(token: string): string {
     try {
       serverState = await api("/api/config", {
         method: "POST",
-        body: JSON.stringify({ scope: activeScope, values: payloadToSave }),
+        body: JSON.stringify({
+          scope: activeScope,
+          values: payloadToSave,
+          expectedRevision: serverState?.scopes?.[activeScope]?.revision,
+        }),
       });
       runningAgents = serverState.runningAgents || [];
       loadDraftFromScope();

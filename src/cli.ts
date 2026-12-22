@@ -64,7 +64,7 @@ Usage:
       Open a local browser settings page to view and edit configuration.
 
 Interactive commands:
-  /help, /clear, /model, /usage, /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit
+  /help, /clear, /config [--no-open|close], /model, /usage, /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit
 
 Config:
   POCKET_HARNESS_BASE_URL, POCKET_HARNESS_API_KEY, POCKET_HARNESS_MODEL
@@ -344,7 +344,11 @@ async function loadRuntimeModules() {
 
 type RuntimeModules = Awaited<ReturnType<typeof loadRuntimeModules>>;
 
-function createCore(loaded: LoadedConfig, runtime: RuntimeModules): HarnessCore {
+function createCore(
+  loaded: LoadedConfig,
+  runtime: RuntimeModules,
+  forceFullAccess = false,
+): HarnessCore {
   const catalog = new runtime.ModelCatalog(loaded.config, (message) => {
     if (loaded.config.debug) runtime.writeDebugLog(loaded.config.dataDir, message, "debug");
   });
@@ -352,6 +356,7 @@ function createCore(loaded: LoadedConfig, runtime: RuntimeModules): HarnessCore 
     loaded.config,
     new runtime.SessionStore(loaded.config.dataDir),
     catalog,
+    { forceFullAccess },
   );
 }
 
@@ -360,9 +365,10 @@ async function applyCatalogMetadata(
   session: AgentSession,
   runtime: RuntimeModules,
 ): Promise<void> {
-  if (core.catalog === undefined) return;
+  if (core.catalog === undefined || !core.isLiveConfigSession(session)) return;
   const models = await core.catalog.ensureLoaded({ maxWaitMs: runtime.STARTUP_CATALOG_GRACE_MS });
-  runtime.applyModelMetadata(session, core.config, models);
+  if (!core.isLiveConfigSession(session)) return;
+  runtime.applyModelMetadata(session, session.config ?? core.config, models);
 }
 
 function formatSessionLine(
@@ -433,14 +439,16 @@ async function runOneShot(
     throw new CliError("No prompt given. Try: pocket-harness run \"list the files\"");
   }
   const runtime = await loadRuntimeModules();
-  const core = createCore(loaded, runtime);
+  const core = createCore(loaded, runtime, options.fullAccess);
   const session =
     options.resume === undefined
       ? core.newSession(options.cwd)
       : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit, loaded.config.fullAccess === true);
   if (core.catalog instanceof runtime.ModelCatalog) {
     core.catalog.setUpdatedListener((models) => {
-      runtime.applyModelMetadata(session, core.config, models);
+      if (core.isLiveConfigSession(session)) {
+        runtime.applyModelMetadata(session, session.config ?? core.config, models);
+      }
     });
   }
   await applyCatalogMetadata(core, session, runtime);
@@ -475,6 +483,7 @@ async function runOneShot(
     throw error;
   } finally {
     core.cancelBackgroundWork(session);
+    await core.closeConfigUi();
     if (core.catalog instanceof runtime.ModelCatalog) core.catalog.dispose();
     process.removeListener("SIGINT", onSigint);
     rl?.close();
@@ -484,14 +493,16 @@ async function runOneShot(
 async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promise<void> {
   await assertConfigured(loaded.config, loaded.issues);
   const runtime = await loadRuntimeModules();
-  const core = createCore(loaded, runtime);
+  const core = createCore(loaded, runtime, options.fullAccess);
   let session: AgentSession =
     options.resume === undefined
       ? core.newSession(options.cwd)
       : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit, loaded.config.fullAccess === true);
   if (core.catalog instanceof runtime.ModelCatalog) {
     core.catalog.setUpdatedListener((models) => {
-      runtime.applyModelMetadata(session, core.config, models);
+      if (core.isLiveConfigSession(session)) {
+        runtime.applyModelMetadata(session, session.config ?? core.config, models);
+      }
     });
   }
   await applyCatalogMetadata(core, session, runtime);
@@ -543,7 +554,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
   process.stderr.write(
     `${APP_TITLE} ${VERSION} | model: ${session.model} | cwd: ${session.cwd}\n` +
       `${options.resume === undefined ? "Session" : "Resumed session"}: ${session.id}\n` +
-      `Type a prompt, or /help. Commands: /help, /clear, /model, /usage, /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit.\n`,
+      `Type a prompt, or /help. Commands: /help, /clear, /config [--no-open|close], /model, /usage, /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit.\n`,
   );
 
   try {
@@ -560,12 +571,17 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       if (trimmed === "/help") {
         const customCommands = runtime.discoverCommands(session.workspace.roots);
         process.stderr.write(
-          "Commands: /help, /clear (fresh session), /model (show model and session), /usage (show token usage), /efficient-mode [on|off|status], /image FILE (queue an image for the next prompt), /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit\n" +
+          "Commands: /help, /clear (fresh session), /config [--no-open|close] (open local settings page), /model (show model and session), /usage (show token usage), /efficient-mode [on|off|status], /image FILE (queue an image for the next prompt), /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit\n" +
             (customCommands.length > 0
               ? `Custom commands: ${customCommands.map((command) => `/${command.name}`).join(", ")}\n`
               : "") +
             "Permission prompts accept y/yes. Press Ctrl+C during a turn to cancel it. Question prompts accept a choice or text; leave blank to cancel.\n",
         );
+        continue;
+      }
+      if (trimmed === "/config" || trimmed.startsWith("/config ")) {
+        const arg = trimmed.slice("/config".length).trim();
+        process.stderr.write(`${await core.handleConfigCommand(arg)}\n`);
         continue;
       }
       if (trimmed === "/undo") {
@@ -604,7 +620,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       }
       if (trimmed === "/model") {
         process.stderr.write(
-          `model: ${session.model}\nreasoning_effort: ${session.reasoningEffort}\nsession: ${session.id}\nbaseUrl: ${loaded.config.baseUrl}\n`,
+          `model: ${session.model}\nreasoning_effort: ${session.reasoningEffort}\nsession: ${session.id}\nbaseUrl: ${(session.config ?? core.config).baseUrl}\n`,
         );
         continue;
       }
@@ -710,6 +726,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
   } finally {
     if (core.catalog instanceof runtime.ModelCatalog) core.catalog.dispose();
     core.cancelBackgroundWork(session);
+    await core.closeConfigUi();
     rl.close();
   }
 }
@@ -771,7 +788,7 @@ async function main(): Promise<void> {
       const loaded = loadConfig();
       if (loaded.config.debug) writeDebugLog(loaded.config.dataDir, `Performance: startup mode=acp registration_ms=${registrationMs} config_ms=${Math.round(performance.now() - configStarted)} process_uptime_ms=${Math.round(process.uptime() * 1000)}`, "debug");
       if (options.fullAccess) loaded.config.fullAccess = true;
-      await runAcpServer(loaded.config);
+      await runAcpServer(loaded.config, { forceFullAccess: options.fullAccess });
     } finally {
       release();
     }

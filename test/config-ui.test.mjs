@@ -7,9 +7,12 @@ import * as path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
+import { HarnessCore } from "../dist/agent.js";
 import { ModelCatalog } from "../dist/catalog.js";
+import { loadConfig } from "../dist/config.js";
 import { resolveKeepRecentTokens, resolveSummaryMaxTokens } from "../dist/context.js";
 import { registerRunningAgent } from "../dist/runningAgents.js";
+import { SessionStore } from "../dist/sessionStore.js";
 import { startConfigUiServer } from "../dist/configUi.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1161,6 +1164,168 @@ test("config UI blocks saving while agents are running, and cleans stale markers
     assert.equal(unlockedSave.status, 200);
     assert.equal(unlockedSave.body.runningAgents.length, 0);
   } finally {
+    await server.close();
+    dirs.cleanup();
+  }
+});
+
+test("/config slash command starts, reuses, and closes the config UI server even when unconfigured", async () => {
+  const dirs = makeTempDirs();
+  const dataDir = path.join(dirs.base, "data");
+  const store = new SessionStore(dataDir);
+  const baseConfig = loadConfig({ env: {}, projectDir: dirs.projectDir, userDir: dirs.userDir }).config;
+  const core = new HarnessCore({ ...baseConfig, dataDir, baseUrl: "", apiKey: "", model: "" }, store);
+  const session = core.newSession(dirs.projectDir, [], undefined, { persist: false });
+  const texts = [];
+  const host = {
+    emit(event) {
+      if (event.type === "message_delta") texts.push(event.text);
+    },
+    requestPermission: async () => "deny",
+  };
+  const controller = new AbortController();
+
+  try {
+    assert.equal(await core.prompt(session, { text: "/config --no-open" }, host, controller.signal), "end_turn");
+    const first = texts.at(-1) ?? "";
+    const match = /http:\/\/127\.0\.0\.1:\d+\//u.exec(first);
+    assert.ok(match, `expected config UI URL in response, got: ${first}`);
+    const url = match[0];
+
+    const res = await fetch(url);
+    assert.equal(res.status, 200);
+
+    // Second invocation reuses the same server URL
+    assert.equal(await core.prompt(session, { text: "/config --no-open" }, host, controller.signal), "end_turn");
+    assert.ok((texts.at(-1) ?? "").includes(url));
+
+    // Invalid arg returns usage
+    assert.equal(await core.prompt(session, { text: "/config bogus" }, host, controller.signal), "end_turn");
+    assert.equal(texts.at(-1), "Usage: /config [--no-open|close]");
+
+    // /config close shuts down the server
+    assert.equal(await core.prompt(session, { text: "/config close" }, host, controller.signal), "end_turn");
+    assert.match(texts.at(-1) ?? "", /Closed the Pocket Harness settings helper/u);
+    await assert.rejects(() => fetch(url));
+
+    // Closing again reports not running
+    assert.equal(await core.prompt(session, { text: "/config close" }, host, controller.signal), "end_turn");
+    assert.match(texts.at(-1) ?? "", /not running/u);
+
+    // Concurrent close during startup does not leak a running server
+    const startPromise = core.handleConfigCommand("--no-open");
+    await core.closeConfigUi();
+    const racedNotice = await startPromise;
+    assert.match(racedNotice, /Closed the Pocket Harness settings helper/u);
+
+    // Aborting during /config startup returns cancelled and does not leave a server running
+    const cancelController = new AbortController();
+    const cancelledPromise = core.prompt(session, { text: "/config --no-open" }, host, cancelController.signal);
+    cancelController.abort();
+    assert.equal(await cancelledPromise, "cancelled");
+    assert.equal(await core.prompt(session, { text: "/config close" }, host, controller.signal), "end_turn");
+    assert.match(texts.at(-1) ?? "", /not running/u);
+
+    // Cancelling one concurrent starter does not close the shared startup for another caller
+    const firstCancel = new AbortController();
+    const secondOk = new AbortController();
+    const firstCall = core.handleConfigCommand("--no-open", firstCancel.signal);
+    const secondCall = core.handleConfigCommand("--no-open", secondOk.signal);
+    firstCancel.abort();
+    assert.equal(await firstCall, "");
+    const secondNotice = await secondCall;
+    assert.match(secondNotice, /http:\/\/127\.0\.0\.1:\d+\//u);
+    await core.closeConfigUi();
+  } finally {
+    await core.closeConfigUi();
+    dirs.cleanup();
+  }
+});
+
+test("config UI with allowSaveWhileRunning allows saving while an ACP agent is running", async () => {
+  const dirs = makeTempDirs();
+  const runningDir = path.join(dirs.base, "running");
+  const release = await registerRunningAgent("acp", dirs.projectDir, runningDir);
+  const dataDir = path.join(dirs.base, "data");
+  const store = new SessionStore(dataDir);
+  const initialConfig = loadConfig({ env: {}, projectDir: dirs.projectDir, userDir: dirs.userDir }).config;
+  let catalogInvalidated = 0;
+  const fakeCatalog = {
+    async ensureLoaded() { return []; },
+    hasLiveModels() { return false; },
+    invalidate() { catalogInvalidated += 1; },
+  };
+  const core = new HarnessCore(
+    { ...initialConfig, dataDir, model: "initial-model", fullAccess: true },
+    store,
+    fakeCatalog,
+    { forceFullAccess: true },
+  );
+  const runningSession = core.newSession(dirs.projectDir, [], undefined, { persist: false });
+  let savedCallbackCount = 0;
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    runningAgentsDir: runningDir,
+    env: {},
+    allowSaveWhileRunning: true,
+    onSaved: () => {
+      savedCallbackCount += 1;
+      const savedFile = JSON.parse(fs.readFileSync(path.join(dirs.userDir, "config.json"), "utf8"));
+      core.reloadConfig({ ...initialConfig, ...savedFile });
+    },
+  });
+
+  try {
+    const state = await apiFetch(server, "/api/config");
+    assert.equal(state.status, 200);
+    assert.deepEqual(state.body.runningAgents, []);
+
+    const agents = await apiFetch(server, "/api/running-agents");
+    assert.equal(agents.status, 200);
+    assert.deepEqual(agents.body.runningAgents, []);
+
+    const saved = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        values: { model: "live-acp-model", efficientMode: true },
+        expectedRevision: state.body.scopes.personal.revision,
+      }),
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.body.scopes.personal.values.model, "live-acp-model");
+    assert.equal(savedCallbackCount, 1);
+
+    // Running session and its forks keep the original snapshot; new sessions pick up reloaded config
+    assert.equal(runningSession.model, "initial-model");
+    assert.equal(runningSession.config?.model, "initial-model");
+    assert.equal(runningSession.config?.efficientMode, false);
+    assert.equal(core.config.dataDir, dataDir);
+    assert.equal(core.config.fullAccess, true);
+    assert.equal(catalogInvalidated, 1);
+    const forkedSession = core.forkSession(runningSession, undefined, undefined, undefined, { persist: false, linkParent: false });
+    assert.equal(forkedSession.model, "initial-model");
+    assert.equal(forkedSession.config?.model, "initial-model");
+    const freshSession = core.newSession(dirs.projectDir, [], undefined, { persist: false });
+    assert.equal(freshSession.model, "live-acp-model");
+    assert.equal(freshSession.config?.model, "live-acp-model");
+    assert.equal(freshSession.config?.efficientMode, true);
+    assert.equal(freshSession.fullAccess, true);
+
+    // A stale expectedRevision is rejected with 409 instead of overwriting newer changes
+    const stale = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        values: { model: "stale-model" },
+        expectedRevision: state.body.scopes.personal.revision,
+      }),
+    });
+    assert.equal(stale.status, 409);
+    assert.match(stale.body.error, /changed on disk/i);
+  } finally {
+    release();
     await server.close();
     dirs.cleanup();
   }
