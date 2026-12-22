@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as sea from "node:sea";
 
 export const SCRIPT_LANGUAGES = ["node", "powershell", "bash", "python"] as const;
 export type ScriptLanguage = (typeof SCRIPT_LANGUAGES)[number];
@@ -220,15 +221,37 @@ export function detectScriptRuntime(language: ScriptLanguage): ScriptRuntimeInfo
 
   let runtime: ScriptRuntimeInfo | undefined;
   switch (language) {
-    case "node":
-      runtime = makeScriptRuntime(
-        "node",
-        process.execPath,
-        (filePath) => [filePath],
-        ".js",
-        "Node.js",
-      );
+    case "node": {
+      if (sea.isSea()) {
+        const nodeOnPath = findOnPath("node");
+        if (nodeOnPath !== undefined) {
+          runtime = makeScriptRuntime(
+            "node",
+            nodeOnPath,
+            (filePath) => [filePath],
+            ".js",
+            "Node.js",
+          );
+        } else {
+          runtime = makeScriptRuntime(
+            "node",
+            process.execPath,
+            (filePath) => ["--run-node-script", filePath],
+            ".js",
+            "Node.js (embedded)",
+          );
+        }
+      } else {
+        runtime = makeScriptRuntime(
+          "node",
+          process.execPath,
+          (filePath) => [filePath],
+          ".js",
+          "Node.js",
+        );
+      }
       break;
+    }
     case "powershell": {
       const ps = findPowerShellExecutable();
       if (ps !== undefined) {

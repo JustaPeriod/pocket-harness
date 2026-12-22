@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as sea from "node:sea";
 import { fileURLToPath } from "node:url";
 
 import type { CompactBuffer } from "./context.js";
@@ -137,7 +138,17 @@ export interface LoadedConfig {
   warnings: string[];
 }
 
-const PROJECT_ROOT = fileURLToPath(new URL("..", import.meta.url));
+function resolveProjectRoot(): string {
+  if (sea.isSea()) {
+    return path.dirname(process.execPath);
+  }
+  if (typeof import.meta.url === "string" && import.meta.url.length > 0) {
+    return fileURLToPath(new URL("..", import.meta.url));
+  }
+  return path.dirname(process.execPath);
+}
+
+const PROJECT_ROOT = resolveProjectRoot();
 const USER_HOME_DIR = path.join(os.homedir(), ".pocket-harness");
 
 function parseBoolean(value: string): boolean | undefined {
