@@ -1387,13 +1387,23 @@ export function createAcpApp(
     return false;
   };
 
-  const ensureNotSubagentAsync = async (sessionId: string): Promise<void> => {
+  const ensureNotSubagentAsync = async (
+    sessionId: string,
+    options?: { allowCorrupt?: boolean },
+  ): Promise<void> => {
     let child = sessions.get(sessionId)?.subagentParentSessionId !== undefined || isLiveSubagent(sessionId);
     if (!child) {
       try {
         child = (await store.getSummaryAsync(sessionId)).subagentParentSessionId !== undefined;
       } catch (error) {
-        if (!(error instanceof SessionNotFoundError)) throw error;
+        if (error instanceof SessionNotFoundError) {
+          // Non-existent session is not a subagent.
+        } else if (options?.allowCorrupt === true) {
+          // Allow deleting damaged top-level sessions, while still blocking direct deletion of damaged subagents.
+          child = await store.isCachedSubagentAsync(sessionId);
+        } else {
+          throw error;
+        }
       }
     }
     if (child) throw acp.RequestError.invalidParams({ sessionId }, "Subagent sessions cannot be changed directly.");
@@ -2165,6 +2175,7 @@ export function createAcpApp(
         if (archived === "exclude" && session.archived === true) return false;
         if (archived === "only" && session.archived !== true) return false;
         if (targetCwdKey === undefined) return true;
+        if (session.corrupt === true && session.cwd === "") return true;
         return cachedCwdKey(session.cwd) === targetCwdKey;
       });
       const page = all.slice(offset, offset + SESSION_LIST_PAGE_SIZE);
@@ -2172,13 +2183,16 @@ export function createAcpApp(
       return {
         sessions: page.map((session) => ({
           sessionId: session.id,
-          cwd: session.cwd,
+          cwd: session.cwd || (typeof cwd === "string" ? cwd : process.cwd()),
           ...(session.additionalDirectories.length > 0
             ? { additionalDirectories: session.additionalDirectories }
             : {}),
           ...(session.title === undefined ? {} : { title: session.title }),
           archived: session.archived === true,
           updatedAt: session.updatedAt,
+          ...(session.corrupt === true
+            ? { _meta: { corrupt: true, error: session.error } }
+            : {}),
         })),
         ...(nextOffset < all.length ? { nextCursor: String(nextOffset) } : {}),
       };
@@ -2200,7 +2214,7 @@ export function createAcpApp(
     })
     .onRequest("session/delete", async (context) => {
       const sessionId = context.params.sessionId;
-      await ensureNotSubagentAsync(sessionId);
+      await ensureNotSubagentAsync(sessionId, { allowCorrupt: true });
       ensureNoSessionTransition(sessionId);
       debugLog(config, `session/delete ${sessionId}`);
       const active = sessions.get(sessionId) ?? activePrompts.get(sessionId)?.session;

@@ -79,7 +79,10 @@ export interface StoredSession {
 export type SessionSummary = Omit<
   StoredSession,
   "messages" | "archivedMessages" | "transcript"
->;
+> & {
+  corrupt?: boolean;
+  error?: string;
+};
 
 export interface SessionStoreOptions {
   lockTimeoutMs?: number;
@@ -1179,6 +1182,70 @@ async function acquireLockAsync(
   });
 }
 
+const LOCK_RETRY_DELAYS_MS = [20, 40, 80, 160, 320] as const;
+const TRANSIENT_LOCK_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
+
+function isTransientLockError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "";
+  return TRANSIENT_LOCK_CODES.has(code);
+}
+
+async function retryWhileLockedAsync<T>(operation: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      const delay = LOCK_RETRY_DELAYS_MS[attempt];
+      if (delay === undefined || !isTransientLockError(error)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
+function retryWhileLockedSync<T>(operation: () => T): T {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return operation();
+    } catch (error) {
+      const delay = LOCK_RETRY_DELAYS_MS[attempt];
+      if (delay === undefined || !isTransientLockError(error)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+    }
+  }
+}
+
+const UNSUPPORTED_DIR_FSYNC_CODES = new Set(["EINVAL", "EBADF", "EPERM", "EROFS", "ENOTSUP", "EOPNOTSUPP"]);
+
+async function syncParentDirAsync(filePath: string): Promise<void> {
+  if (process.platform === "win32") return;
+  let handle: fs.promises.FileHandle | undefined;
+  try {
+    handle = await fs.promises.open(path.dirname(filePath), "r");
+    await handle.sync();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "";
+    if (!UNSUPPORTED_DIR_FSYNC_CODES.has(code)) throw error;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+function syncParentDirSync(filePath: string): void {
+  if (process.platform === "win32") return;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(path.dirname(filePath), "r");
+    fs.fsyncSync(fd);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "";
+    if (!UNSUPPORTED_DIR_FSYNC_CODES.has(code)) throw error;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* Ignore close errors. */ }
+    }
+  }
+}
+
 async function writeSnapshotAtomicAsync(
   filePath: string,
   text: string,
@@ -1200,7 +1267,7 @@ async function writeSnapshotAtomicAsync(
     } else {
       await fs.promises.writeFile(tempPath, text, "utf8");
     }
-    await fs.promises.rename(tempPath, filePath);
+    await retryWhileLockedAsync(() => fs.promises.rename(tempPath, filePath));
     renamed = true;
   } finally {
     if (!renamed) {
@@ -1218,7 +1285,7 @@ async function rewriteJournalAtomicAsync(journalPath: string, text: string): Pro
   let renamed = false;
   try {
     await fs.promises.writeFile(tempPath, text, "utf8");
-    await fs.promises.rename(tempPath, journalPath);
+    await retryWhileLockedAsync(() => fs.promises.rename(tempPath, journalPath));
     renamed = true;
   } finally {
     if (!renamed) {
@@ -1271,57 +1338,71 @@ async function appendJournalRecordAsync(
   let originalSize = 0;
   let existed = false;
   try {
-    const stat = await fs.promises.stat(journalPath);
+    const stat = await retryWhileLockedAsync(() => fs.promises.stat(journalPath));
     existed = true;
     originalSize = stat.size;
     if (stat.size > 0) {
-      const handle = await fs.promises.open(journalPath, "r");
-      try {
-        const lastByte = Buffer.alloc(1);
-        await handle.read(lastByte, 0, 1, stat.size - 1);
-        if (lastByte[0] !== 0x0a) {
-          throw new Error("Session journal has an incomplete record; reload the session before saving.");
+      const lastByteValue = await retryWhileLockedAsync(async () => {
+        const handle = await fs.promises.open(journalPath, "r");
+        try {
+          const lastByte = Buffer.alloc(1);
+          await handle.read(lastByte, 0, 1, stat.size - 1);
+          return lastByte[0];
+        } finally {
+          await handle.close();
         }
-      } finally {
-        await handle.close();
+      });
+      if (lastByteValue !== 0x0a) {
+        throw new Error("Session journal has an incomplete record; reload the session before saving.");
       }
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  try {
-    await fs.promises.appendFile(journalPath, line, "utf8");
-    return undefined;
-  } catch (error) {
+  for (let attempt = 0; ; attempt++) {
     try {
-      const bytes = Buffer.from(line, "utf8");
-      const size = (await fs.promises.stat(journalPath)).size;
-      const appended = size - originalSize;
-      if (appended >= 0 && appended <= bytes.length) {
-        const handle = await fs.promises.open(journalPath, "r");
-        const actual = Buffer.alloc(appended);
-        let offset = 0;
-        try {
-          while (offset < appended) {
-            const { bytesRead } = await handle.read(actual, offset, appended - offset, originalSize + offset);
-            if (bytesRead === 0) break;
-            offset += bytesRead;
+      await fs.promises.appendFile(journalPath, line, "utf8");
+      return undefined;
+    } catch (error) {
+      let restored = false;
+      try {
+        const bytes = Buffer.from(line, "utf8");
+        const size = (await retryWhileLockedAsync(() => fs.promises.stat(journalPath))).size;
+        const appended = size - originalSize;
+        if (appended >= 0 && appended <= bytes.length) {
+          const actual = await retryWhileLockedAsync(async () => {
+            const handle = await fs.promises.open(journalPath, "r");
+            const buf = Buffer.alloc(appended);
+            let offset = 0;
+            try {
+              while (offset < appended) {
+                const { bytesRead } = await handle.read(buf, offset, appended - offset, originalSize + offset);
+                if (bytesRead === 0) break;
+                offset += bytesRead;
+              }
+            } finally {
+              await handle.close();
+            }
+            return { buf, offset };
+          });
+          if (actual.offset === appended && actual.buf.equals(bytes.subarray(0, appended))) {
+            if (appended === bytes.length) return undefined;
+            if (appended > 0) await retryWhileLockedAsync(() => fs.promises.truncate(journalPath, originalSize));
+            restored = true;
           }
-        } finally {
-          await handle.close();
         }
-        if (offset === appended && actual.equals(bytes.subarray(0, appended))) {
-          if (appended === bytes.length) return undefined;
-          await fs.promises.truncate(journalPath, originalSize);
-          return { error, restored: true };
+      } catch (inspectionError) {
+        if (!existed && (inspectionError as NodeJS.ErrnoException).code === "ENOENT") {
+          restored = true;
         }
       }
-    } catch (inspectionError) {
-      if (!existed && (inspectionError as NodeJS.ErrnoException).code === "ENOENT") {
-        return { error, restored: true };
+      const delay = LOCK_RETRY_DELAYS_MS[attempt];
+      if (restored && delay !== undefined && isTransientLockError(error)) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        continue;
       }
+      return { error, restored };
     }
-    return { error, restored: false };
   }
 }
 
@@ -1348,7 +1429,7 @@ function writeSnapshotAtomic(
     } else {
       fs.writeFileSync(tempPath, text, "utf8");
     }
-    fs.renameSync(tempPath, filePath);
+    retryWhileLockedSync(() => fs.renameSync(tempPath, filePath));
     renamed = true;
   } finally {
     if (!renamed) {
@@ -1366,7 +1447,7 @@ function rewriteJournalAtomic(journalPath: string, text: string): void {
   let renamed = false;
   try {
     fs.writeFileSync(tempPath, text, "utf8");
-    fs.renameSync(tempPath, journalPath);
+    retryWhileLockedSync(() => fs.renameSync(tempPath, journalPath));
     renamed = true;
   } finally {
     if (!renamed) {
@@ -1380,61 +1461,75 @@ function appendJournalRecord(journalPath: string, line: string): { error: unknow
   let originalSize = 0;
   let existed = false;
   try {
-    const stat = fs.statSync(journalPath);
+    const stat = retryWhileLockedSync(() => fs.statSync(journalPath));
     existed = true;
     originalSize = stat.size;
     if (stat.size > 0) {
-      const fd = fs.openSync(journalPath, "r");
-      try {
-        const lastByte = Buffer.alloc(1);
-        fs.readSync(fd, lastByte, 0, 1, stat.size - 1);
-        if (lastByte[0] !== 0x0a) {
-          throw new Error("Session journal has an incomplete record; reload the session before saving.");
+      const lastByteValue = retryWhileLockedSync(() => {
+        const fd = fs.openSync(journalPath, "r");
+        try {
+          const lastByte = Buffer.alloc(1);
+          fs.readSync(fd, lastByte, 0, 1, stat.size - 1);
+          return lastByte[0];
+        } finally {
+          fs.closeSync(fd);
         }
-      } finally {
-        fs.closeSync(fd);
+      });
+      if (lastByteValue !== 0x0a) {
+        throw new Error("Session journal has an incomplete record; reload the session before saving.");
       }
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  try {
-    fs.appendFileSync(journalPath, line, "utf8");
-    return undefined;
-  } catch (error) {
-    // An append can fail after writing some or all of the record. The
-    // terminating newline is the commit marker; confirm the actual bytes
-    // before deciding whether to report failure or roll the append back.
+  for (let attempt = 0; ; attempt++) {
     try {
-      const bytes = Buffer.from(line, "utf8");
-      const size = fs.statSync(journalPath).size;
-      const appended = size - originalSize;
-      if (appended >= 0 && appended <= bytes.length) {
-        const fd = fs.openSync(journalPath, "r");
-        const actual = Buffer.alloc(appended);
-        let offset = 0;
-        try {
-          while (offset < appended) {
-            const read = fs.readSync(fd, actual, offset, appended - offset, originalSize + offset);
-            if (read === 0) break;
-            offset += read;
+      fs.appendFileSync(journalPath, line, "utf8");
+      return undefined;
+    } catch (error) {
+      // An append can fail after writing some or all of the record. The
+      // terminating newline is the commit marker; confirm the actual bytes
+      // before deciding whether to report failure or roll the append back.
+      let restored = false;
+      try {
+        const bytes = Buffer.from(line, "utf8");
+        const size = retryWhileLockedSync(() => fs.statSync(journalPath)).size;
+        const appended = size - originalSize;
+        if (appended >= 0 && appended <= bytes.length) {
+          const actual = retryWhileLockedSync(() => {
+            const fd = fs.openSync(journalPath, "r");
+            const buf = Buffer.alloc(appended);
+            let offset = 0;
+            try {
+              while (offset < appended) {
+                const read = fs.readSync(fd, buf, offset, appended - offset, originalSize + offset);
+                if (read === 0) break;
+                offset += read;
+              }
+            } finally {
+              fs.closeSync(fd);
+            }
+            return { buf, offset };
+          });
+          if (actual.offset === appended && actual.buf.equals(bytes.subarray(0, appended))) {
+            if (appended === bytes.length) return undefined;
+            if (appended > 0) retryWhileLockedSync(() => fs.truncateSync(journalPath, originalSize));
+            restored = true;
           }
-        } finally {
-          fs.closeSync(fd);
         }
-        if (offset === appended && actual.equals(bytes.subarray(0, appended))) {
-          if (appended === bytes.length) return undefined;
-          fs.truncateSync(journalPath, originalSize);
-          return { error, restored: true };
+      } catch (inspectionError) {
+        if (!existed && (inspectionError as NodeJS.ErrnoException).code === "ENOENT") {
+          restored = true;
         }
+        // A later load will discard an incomplete final record.
       }
-    } catch (inspectionError) {
-      if (!existed && (inspectionError as NodeJS.ErrnoException).code === "ENOENT") {
-        return { error, restored: true };
+      const delay = LOCK_RETRY_DELAYS_MS[attempt];
+      if (restored && delay !== undefined && isTransientLockError(error)) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+        continue;
       }
-      // A later load will discard an incomplete final record.
+      return { error, restored };
     }
-    return { error, restored: false };
   }
 }
 
@@ -1461,7 +1556,7 @@ export class SessionStore {
     this.lockStaleMs = options.lockStaleMs ?? DEFAULT_LOCK_STALE_MS;
     this.journalMaxBytes = options.journalMaxBytes ?? DEFAULT_JOURNAL_MAX_BYTES;
     this.journalMaxRecords = options.journalMaxRecords ?? DEFAULT_JOURNAL_MAX_RECORDS;
-    this.snapshotFsync = options.snapshotFsync ?? false;
+    this.snapshotFsync = options.snapshotFsync ?? true;
     this.maxAttachmentBytes = options.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
     this.maxSessionAttachmentBytes = options.maxSessionAttachmentBytes ?? DEFAULT_MAX_SESSION_ATTACHMENT_BYTES;
   }
@@ -2263,6 +2358,36 @@ export class SessionStore {
     }
   }
 
+  private snapshotStartsWithNul(id: string): boolean {
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(this.snapshotPath(id), "r");
+      const first = Buffer.alloc(1);
+      const read = fs.readSync(fd, first, 0, 1, 0);
+      return read === 0 || first[0] === 0x00;
+    } catch {
+      return true;
+    } finally {
+      if (fd !== undefined) {
+        try { fs.closeSync(fd); } catch { /* Ignore close errors. */ }
+      }
+    }
+  }
+
+  private async snapshotStartsWithNulAsync(id: string): Promise<boolean> {
+    let handle: fs.promises.FileHandle | undefined;
+    try {
+      handle = await fs.promises.open(this.snapshotPath(id), "r");
+      const first = Buffer.alloc(1);
+      const { bytesRead } = await handle.read(first, 0, 1, 0);
+      return bytesRead === 0 || first[0] === 0x00;
+    } catch {
+      return true;
+    } finally {
+      await handle?.close().catch(() => {});
+    }
+  }
+
   private readSummary(
     id: string,
     knownFiles?: { hasSummary?: boolean },
@@ -2272,7 +2397,9 @@ export class SessionStore {
       try {
         const raw: unknown = JSON.parse(fs.readFileSync(this.summaryPath(id), "utf8"));
         const parsed = parseSummaryFile(raw, id);
-        if (parsed.sourceSignature === signature) return parsed.summary;
+        if (parsed.sourceSignature === signature && !this.snapshotStartsWithNul(id)) {
+          return parsed.summary;
+        }
       } catch {
         // Missing or stale summary; rebuild it from the snapshot and journal below.
       }
@@ -2340,7 +2467,9 @@ export class SessionStore {
       try {
         const raw: unknown = JSON.parse(await fs.promises.readFile(this.summaryPath(id), "utf8"));
         const parsed = parseSummaryFile(raw, id);
-        if (parsed.sourceSignature === signature) return parsed.summary;
+        if (parsed.sourceSignature === signature && !(await this.snapshotStartsWithNulAsync(id))) {
+          return parsed.summary;
+        }
       } catch {
         // Missing or stale summary; rebuild it from the snapshot and journal below.
       }
@@ -2773,6 +2902,73 @@ export class SessionStore {
     return SESSION_ID_PATTERN.test(id) && fs.existsSync(this.snapshotPath(id));
   }
 
+  private tryReadCachedSummarySync(id: string): SessionSummary | undefined {
+    try {
+      const raw: unknown = JSON.parse(fs.readFileSync(this.summaryPath(id), "utf8"));
+      return parseSummaryFile(raw, id).summary;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async tryReadCachedSummaryAsync(id: string): Promise<SessionSummary | undefined> {
+    try {
+      const raw: unknown = JSON.parse(await fs.promises.readFile(this.summaryPath(id), "utf8"));
+      return parseSummaryFile(raw, id).summary;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async isCachedSubagentAsync(id: string): Promise<boolean> {
+    if (!SESSION_ID_PATTERN.test(id)) return false;
+    return (await this.tryReadCachedSummaryAsync(id))?.subagentParentSessionId !== undefined;
+  }
+
+  private makeCorruptSummary(id: string, error: unknown): SessionSummary {
+    const cached = this.tryReadCachedSummarySync(id);
+    let mtimeIso = cached?.updatedAt ?? new Date(0).toISOString();
+    try {
+      mtimeIso = fs.statSync(this.snapshotPath(id)).mtime.toISOString();
+    } catch {
+      // Keep cached or epoch timestamp if stat fails.
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    return {
+      ...(cached ?? {}),
+      id,
+      cwd: cached?.cwd ?? "",
+      additionalDirectories: cached?.additionalDirectories ?? [],
+      createdAt: cached?.createdAt ?? mtimeIso,
+      updatedAt: mtimeIso,
+      title: `[Damaged session: ${id}]`,
+      corrupt: true,
+      error: reason,
+    };
+  }
+
+  private async makeCorruptSummaryAsync(id: string, error: unknown): Promise<SessionSummary> {
+    const cached = await this.tryReadCachedSummaryAsync(id);
+    let mtimeIso = cached?.updatedAt ?? new Date(0).toISOString();
+    try {
+      mtimeIso = (await fs.promises.stat(this.snapshotPath(id))).mtime.toISOString();
+    } catch {
+      // Keep cached or epoch timestamp if stat fails.
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    return {
+      ...(cached ?? {}),
+      id,
+      cwd: cached?.cwd ?? "",
+      additionalDirectories: cached?.additionalDirectories ?? [],
+      createdAt: cached?.createdAt ?? mtimeIso,
+      updatedAt: mtimeIso,
+      title: `[Damaged session: ${id}]`,
+      corrupt: true,
+      error: reason,
+    };
+  }
+
   list(): SessionSummary[] {
     let names: string[];
     try {
@@ -2793,11 +2989,25 @@ export class SessionStore {
             hasSummary: existingFiles.has(`${id}.json.meta`),
           }),
         );
-      } catch {
-        // Skip corrupt or unreadable session files instead of failing the list.
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof SessionNotFoundError) {
+          continue;
+        }
+        // Avoid falsely marking a healthy session as corrupt when an async save in this process holds the lock.
+        if (error instanceof Error && error.message.startsWith("Cannot acquire synchronous lock for session ")) {
+          if (!this.snapshotStartsWithNul(id)) {
+            const cached = this.tryReadCachedSummarySync(id);
+            if (cached !== undefined) sessions.push(cached);
+            continue;
+          }
+        }
+        sessions.push(this.makeCorruptSummary(id, error));
       }
     }
     sessions.sort((left, right) => {
+      const leftCorrupt = left.corrupt === true ? 1 : 0;
+      const rightCorrupt = right.corrupt === true ? 1 : 0;
+      if (leftCorrupt !== rightCorrupt) return leftCorrupt - rightCorrupt;
       const updated = right.updatedAt.localeCompare(left.updatedAt);
       if (updated !== 0) return updated;
       return left.id.localeCompare(right.id);
@@ -2835,13 +3045,19 @@ export class SessionStore {
               hasSummary: existingFiles.has(`${id}.json.meta`),
             }),
           );
-        } catch {
-          // Skip corrupt or unreadable session files instead of failing the list.
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof SessionNotFoundError) {
+            continue;
+          }
+          sessions.push(await this.makeCorruptSummaryAsync(id, error));
         }
       }
     });
     await Promise.all(workers);
     sessions.sort((left, right) => {
+      const leftCorrupt = left.corrupt === true ? 1 : 0;
+      const rightCorrupt = right.corrupt === true ? 1 : 0;
+      if (leftCorrupt !== rightCorrupt) return leftCorrupt - rightCorrupt;
       const updated = right.updatedAt.localeCompare(left.updatedAt);
       if (updated !== 0) return updated;
       return left.id.localeCompare(right.id);
@@ -3069,6 +3285,7 @@ export class SessionStore {
             generation = nextGeneration;
             committedRecords = 0;
             try {
+              if (this.snapshotFsync) syncParentDirSync(snapshotPath);
               fs.unlinkSync(journalPath);
               finalJournalStat = null;
             } catch {
@@ -3222,6 +3439,7 @@ export class SessionStore {
           generation = nextGeneration;
           committedRecords = 0;
           try {
+            if (this.snapshotFsync) await syncParentDirAsync(snapshotPath);
             await fs.promises.unlink(journalPath);
             finalJournalStat = null;
           } catch {

@@ -1179,13 +1179,16 @@ test("saveAsync, saveCursorAsync, deleteCursorAsync, and listAsync work without 
     await store.deleteCursorAsync("async-a", "cur_1");
     assert.throws(() => store.loadCursor("async-a", "cur_1"));
 
-    // listAsync skips corrupt session files, rebuilds missing summaries, and matches sync list() order.
+    // listAsync reports corrupt session files as damaged, rebuilds missing summaries, and matches sync list() order.
     fs.writeFileSync(path.join(dataDir, "sessions", "corrupt.json"), "{bad json", "utf8");
     fs.unlinkSync(path.join(dataDir, "sessions", "async-b.json.meta"));
     const asyncList = await store.listAsync();
     const syncList = store.list();
     assert.deepEqual(asyncList, syncList);
-    assert.deepEqual(asyncList.map((entry) => entry.id), ["async-b", "async-a"]);
+    assert.deepEqual(asyncList.map((entry) => entry.id), ["async-b", "async-a", "corrupt"]);
+    assert.equal(asyncList[2].corrupt, true);
+    assert.match(asyncList[2].title, /Damaged session: corrupt/);
+    assert.ok(typeof asyncList[2].error === "string" && asyncList[2].error.length > 0);
   } finally {
     removeDir(dataDir);
   }
@@ -1274,6 +1277,81 @@ test("deleteAsync prevents queued saveAsync from recreating a deleted session an
     const finalMeta = await store.loadAsync("meta-atomic-1");
     assert.equal(finalMeta.title, "Renamed");
     assert.equal(finalMeta.archived, true);
+  } finally {
+    removeDir(dataDir);
+  }
+});
+
+test("PH-11: snapshots flush by default, journal writes retry transient EBUSY locks, and zeroed snapshots appear as damaged", async () => {
+  const dataDir = tempDir("ph11-durability");
+  try {
+    // 1. Default SessionStore enables snapshotFsync (flushes via open + sync).
+    const defaultStore = new SessionStore(dataDir);
+    let syncCalled = false;
+    const origOpen = fs.promises.open;
+    fs.promises.open = async (...openArgs) => {
+      const handle = await origOpen.apply(fs.promises, openArgs);
+      if (String(openArgs[0]).endsWith(".tmp")) {
+        const origSync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          syncCalled = true;
+          return origSync();
+        };
+      }
+      return handle;
+    };
+    try {
+      const initial = makeSession("durable-1", { title: "Step 1" });
+      await defaultStore.saveAsync(initial);
+    } finally {
+      fs.promises.open = origOpen;
+    }
+    assert.equal(syncCalled, true, "default SessionStore must fsync snapshots");
+
+    // 2. Transient EBUSY on journal appendFile is retried and saveAsync completes cleanly.
+    let ebusyInjected = false;
+    const origAppendFile = fs.promises.appendFile;
+    fs.promises.appendFile = async (...appendArgs) => {
+      if (!ebusyInjected && String(appendArgs[0]).endsWith(".jsonl")) {
+        ebusyInjected = true;
+        const err = new Error("EBUSY: resource busy or locked");
+        err.code = "EBUSY";
+        throw err;
+      }
+      return origAppendFile.apply(fs.promises, appendArgs);
+    };
+    try {
+      const current = await defaultStore.loadAsync("durable-1");
+      current.title = "Step 2";
+      current.updatedAt = "2026-01-01T00:00:10.000Z";
+      current.messages.push({ role: "user", content: "hello after transient lock" });
+      await defaultStore.saveAsync(current);
+    } finally {
+      fs.promises.appendFile = origAppendFile;
+    }
+    assert.equal(ebusyInjected, true);
+    const reloaded = await defaultStore.loadAsync("durable-1");
+    assert.equal(reloaded.title, "Step 2");
+    assert.equal(reloaded.messages.at(-1).content, "hello after transient lock");
+
+    // 3. Replacing a snapshot with zeros (even preserving exact size and mtime) causes list() and listAsync()
+    // to report the thread as damaged while preserving cached archive/cwd metadata.
+    const archivedSession = makeSession("zeroed-1", { title: "Archived thread", archived: true });
+    await defaultStore.saveAsync(archivedSession);
+    const damagedPath = path.join(dataDir, "sessions", "zeroed-1.json");
+    const origStat = fs.statSync(damagedPath);
+    fs.writeFileSync(damagedPath, Buffer.alloc(origStat.size, 0));
+    fs.utimesSync(damagedPath, origStat.atime, origStat.mtime);
+    const listedAsync = await defaultStore.listAsync();
+    const listedSync = defaultStore.list();
+    assert.deepEqual(listedAsync, listedSync);
+    const damaged = listedAsync.find((entry) => entry.id === "zeroed-1");
+    assert.ok(damaged, "zeroed snapshot must appear in list instead of being silently omitted");
+    assert.equal(damaged.corrupt, true);
+    assert.equal(damaged.archived, true);
+    assert.equal(damaged.cwd, archivedSession.cwd);
+    assert.match(damaged.title, /Damaged session: zeroed-1/);
+    assert.ok(typeof damaged.error === "string" && damaged.error.length > 0);
   } finally {
     removeDir(dataDir);
   }
