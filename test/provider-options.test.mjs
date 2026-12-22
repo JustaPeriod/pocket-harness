@@ -278,7 +278,7 @@ test("provider headers, auth, query keys, body fields, max token field, and stre
     const responsesConfig = {
       ...config,
       apiStyle: "responses",
-      responseStore: true,
+      responsesPreviousResponseId: true,
       previousResponseId: "resp_previous",
       extraHeaders: { "X-Session": "{sessionId}" },
     };
@@ -558,6 +558,15 @@ test("previous response id errors are classified narrowly", () => {
     isPreviousResponseIdError(
       new LlmError("Previous response with id 'resp_1' was not stored or has expired.", {
         status: 404,
+        code: "invalid_request_error",
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    isExplicitPreviousResponseIdError(
+      new LlmError("Unsupported parameter: 'previous_response_id'", {
+        status: 400,
         code: "invalid_request_error",
       }),
     ),
@@ -1370,7 +1379,7 @@ test("model catalog caches live list on disk, uses grace window when cached, and
   }
 });
 
-test("generic provider rejection retries once with full history without permanently disabling chaining", async () => {
+test("generic provider rejection retries with full history and persists chaining disabled per session", async () => {
   const workspace = tempDir("provider-generic-reject-ws");
   const dataDir = tempDir("provider-generic-reject-data");
   let rejectNextChain = true;
@@ -1428,13 +1437,20 @@ test("generic provider rejection retries once with full history without permanen
     assert.equal(server.requests.length, 3);
     assert.equal(server.requests[1].body.previous_response_id, "resp_1");
     assert.equal(server.requests[2].body.previous_response_id, undefined);
-    assert.notEqual(session.responsesChainingDisabled, true);
-    assert.equal(session.providerResponseState.responseId, "resp_3");
-    assert.ok(debug.some((message) => message.includes("without disabling chaining")));
+    assert.equal(server.requests[2].body.store, false);
+    assert.equal(session.responsesChainingDisabled, true);
+    assert.equal(session.providerResponseState, undefined);
+    assert.ok(debug.some((message) => message.includes("retrying with full history")));
 
-    assert.equal(await core.prompt(session, { text: "Third" }, host, signal), "end_turn");
+    // Persisted across session reload so subsequent turns do not retry chaining
+    const reloaded = core.loadSession(session.id);
+    assert.equal(reloaded.responsesChainingDisabled, true);
+    assert.equal(reloaded.providerResponseState, undefined);
+
+    assert.equal(await core.prompt(reloaded, { text: "Third" }, host, signal), "end_turn");
     assert.equal(server.requests.length, 4);
-    assert.equal(server.requests[3].body.previous_response_id, "resp_3");
+    assert.equal(server.requests[3].body.previous_response_id, undefined);
+    assert.equal(server.requests[3].body.store, false);
   } finally {
     await server.close();
     removeDir(workspace);
@@ -1800,5 +1816,298 @@ test("automatic session prompt_cache_key is sent by default, respects overrides,
     await server.close();
     fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("Responses API server storage and turn chaining default to off and are tied to one setting", async () => {
+  const workspace = tempDir("provider-default-stateless-ws");
+  const dataDir = tempDir("provider-default-stateless-data");
+  let counter = 0;
+  const server = await startRecordingServer(async (_record, response) => {
+    counter += 1;
+    sendResponsesJson(response, {
+      id: `resp_${counter}`,
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: `Reply ${counter}` }],
+        },
+      ],
+      usage: { input_tokens: 40, output_tokens: 5, total_tokens: 45 },
+    });
+  });
+  try {
+    // Default (unset): stateless, store=false, no previous_response_id chaining
+    const defaultConfig = makeConfig(server.baseUrl, dataDir, {
+      apiStyle: "responses",
+      reasoningEffort: "low",
+      responsesPreviousResponseId: undefined,
+    });
+    const core = new HarnessCore(defaultConfig, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    const signal = new AbortController().signal;
+    assert.equal(await core.prompt(session, { text: "First" }, makeHost([]), signal), "end_turn");
+    assert.equal(await core.prompt(session, { text: "Second" }, makeHost([]), signal), "end_turn");
+    assert.equal(server.requests.length, 2);
+    assert.equal(server.requests[0].body.store, false);
+    assert.equal(server.requests[0].body.previous_response_id, undefined);
+    assert.deepEqual(server.requests[0].body.include, ["reasoning.encrypted_content"]);
+    assert.equal(server.requests[1].body.store, false);
+    assert.equal(server.requests[1].body.previous_response_id, undefined);
+    assert.deepEqual(server.requests[1].body.include, ["reasoning.encrypted_content"]);
+    assert.ok(
+      server.requests[1].body.input.some(
+        (item) => item.role === "assistant" && item.content === "Reply 1",
+      ),
+    );
+  } finally {
+    await server.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("Responses API retries without include when rejected and does not falsely disable chaining on unrelated generic errors", async () => {
+  const workspace = tempDir("provider-include-fallback-ws");
+  const dataDir = tempDir("provider-include-fallback-data");
+  const server = await startRecordingServer(async (record, response) => {
+    if (Array.isArray(record.body.include)) {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          error: {
+            type: "invalid_request_error",
+            message: "Unsupported parameter: 'include'",
+          },
+        }),
+      );
+      return;
+    }
+    sendResponsesJson(response, {
+      id: `resp_${server.requests.length}`,
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: `Reply ${server.requests.length}` }],
+        },
+      ],
+      usage: { input_tokens: 30, output_tokens: 5, total_tokens: 35 },
+    });
+  });
+  try {
+    const config = makeConfig(server.baseUrl, dataDir, {
+      apiStyle: "responses",
+      reasoningEffort: "off",
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    const signal = new AbortController().signal;
+    assert.equal(await core.prompt(session, { text: "First" }, makeHost([]), signal), "end_turn");
+    assert.equal(server.requests.length, 2);
+    assert.deepEqual(server.requests[0].body.include, ["reasoning.encrypted_content"]);
+    assert.equal(server.requests[1].body.include, undefined);
+    assert.equal(session.reasoningIncludeDisabled, true);
+
+    // Subsequent turn skips include without another rejected request
+    assert.equal(await core.prompt(session, { text: "Second" }, makeHost([]), signal), "end_turn");
+    assert.equal(server.requests.length, 3);
+    assert.equal(server.requests[2].body.include, undefined);
+
+    // Switching models resets reasoningIncludeDisabled so a new model gets encrypted reasoning
+    core.setSessionModel(session, "new-model");
+    assert.equal(session.reasoningIncludeDisabled, false);
+  } finally {
+    await server.close();
+  }
+
+  // Generic error caused by prompt_cache_key (not chaining) must not disable chaining or save an unstored response ID
+  let turn = 0;
+  const genericServer = await startRecordingServer(async (record, response) => {
+    if (turn >= 2 && record.body.prompt_cache_key !== undefined) {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          error: {
+            type: "invalid_request_error",
+            message: "The provider rejected this request (type: invalid_request_error).",
+          },
+        }),
+      );
+      return;
+    }
+    sendResponsesJson(response, {
+      id: `resp_g_${genericServer.requests.length}`,
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: `Generic ${genericServer.requests.length}` }],
+        },
+      ],
+      usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 },
+    });
+  });
+  try {
+    const config = makeConfig(genericServer.baseUrl, dataDir, {
+      apiStyle: "responses",
+      responsesPreviousResponseId: true,
+      replayReasoningItems: false,
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    const signal = new AbortController().signal;
+    turn = 1;
+    assert.equal(await core.prompt(session, { text: "First" }, makeHost([]), signal), "end_turn");
+    turn = 2;
+    assert.equal(await core.prompt(session, { text: "Second" }, makeHost([]), signal), "end_turn");
+    assert.notEqual(session.responsesChainingDisabled, true);
+    assert.equal(session.promptCacheKeyDisabled, true);
+    assert.equal(session.providerResponseState, undefined);
+  } finally {
+    await genericServer.close();
+  }
+
+  // Generic cache-key rejection must restore include on the winning retry so encrypted reasoning is still requested
+  const includePreservedServer = await startRecordingServer(async (record, response) => {
+    if (record.body.prompt_cache_key !== undefined) {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          error: {
+            type: "invalid_request_error",
+            message: "The provider rejected this request (type: invalid_request_error).",
+          },
+        }),
+      );
+      return;
+    }
+    sendResponsesJson(response, {
+      id: `resp_ip_${includePreservedServer.requests.length}`,
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "ok" }],
+        },
+      ],
+      usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 },
+    });
+  });
+  try {
+    const config = makeConfig(includePreservedServer.baseUrl, dataDir, {
+      apiStyle: "responses",
+      replayReasoningItems: true,
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    const signal = new AbortController().signal;
+    assert.equal(await core.prompt(session, { text: "Hi" }, makeHost([]), signal), "end_turn");
+    const winning = includePreservedServer.requests.at(-1);
+    assert.equal(winning.body.prompt_cache_key, undefined);
+    assert.deepEqual(winning.body.include, ["reasoning.encrypted_content"]);
+    assert.equal(session.promptCacheKeyDisabled, true);
+    assert.notEqual(session.reasoningIncludeDisabled, true);
+  } finally {
+    await includePreservedServer.close();
+  }
+
+  // Provider that generically rejects BOTH include and prompt_cache_key succeeds by dropping both and remembers both
+  const rejectBothServer = await startRecordingServer(async (record, response) => {
+    if (record.body.prompt_cache_key !== undefined || Array.isArray(record.body.include)) {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          error: {
+            type: "invalid_request_error",
+            message: "The provider rejected this request (type: invalid_request_error).",
+          },
+        }),
+      );
+      return;
+    }
+    sendResponsesJson(response, {
+      id: `resp_both_${rejectBothServer.requests.length}`,
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "both ok" }],
+        },
+      ],
+      usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 },
+    });
+  });
+  try {
+    const config = makeConfig(rejectBothServer.baseUrl, dataDir, {
+      apiStyle: "responses",
+      replayReasoningItems: true,
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    const signal = new AbortController().signal;
+    assert.equal(await core.prompt(session, { text: "Both" }, makeHost([]), signal), "end_turn");
+    const winning = rejectBothServer.requests.at(-1);
+    assert.equal(winning.body.prompt_cache_key, undefined);
+    assert.equal(winning.body.include, undefined);
+    assert.equal(session.promptCacheKeyDisabled, true);
+    assert.equal(session.reasoningIncludeDisabled, true);
+  } finally {
+    await rejectBothServer.close();
+  }
+
+  // Provider that generically rejects BOTH include and trailing system messages succeeds without both
+  const rejectIncludeAndTrailingServer = await startRecordingServer(async (record, response) => {
+    const hasDeveloper = Array.isArray(record.body.input) && record.body.input.some((item) => item.role === "developer");
+    if (hasDeveloper || Array.isArray(record.body.include)) {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          error: {
+            type: "invalid_request_error",
+            message: "The provider rejected this request (type: invalid_request_error).",
+          },
+        }),
+      );
+      return;
+    }
+    sendResponsesJson(response, {
+      id: `resp_it_${rejectIncludeAndTrailingServer.requests.length}`,
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "both trailing ok" }],
+        },
+      ],
+      usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 },
+    });
+  });
+  try {
+    const config = makeConfig(rejectIncludeAndTrailingServer.baseUrl, dataDir, {
+      apiStyle: "responses",
+      replayReasoningItems: true,
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    session.historySummary = "Earlier summary.";
+    session.todos = [{ content: "Check", status: "in_progress", priority: "high" }];
+    const signal = new AbortController().signal;
+    assert.equal(await core.prompt(session, { text: "Trailing" }, makeHost([]), signal), "end_turn");
+    const winning = rejectIncludeAndTrailingServer.requests.at(-1);
+    assert.equal(winning.body.include, undefined);
+    assert.equal(session.trailingSystemDisabled, true);
+    assert.equal(session.reasoningIncludeDisabled, true);
+  } finally {
+    await rejectIncludeAndTrailingServer.close();
+    removeDir(workspace);
+    removeDir(dataDir);
   }
 });

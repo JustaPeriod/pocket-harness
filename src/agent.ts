@@ -69,9 +69,11 @@ import {
   isContextOverflowError,
   isExplicitPreviousResponseIdError,
   isExplicitPromptCacheKeyRejectionError,
+  isExplicitReasoningIncludeRejectionError,
   isExplicitTrailingSystemRejectionError,
   isPreviousResponseIdError,
   isPromptCacheKeyRejectionError,
+  isReasoningIncludeRejectionError,
   isModelUnavailableError,
   isOutputLimitError,
   isTrailingSystemRejectionError,
@@ -249,6 +251,7 @@ export interface AgentSession {
   };
   trailingSystemDisabled?: boolean;
   promptCacheKeyDisabled?: boolean;
+  reasoningIncludeDisabled?: boolean;
   responsesChainingDisabled?: boolean;
   fullAccessToggledMidSession?: boolean;
   lastCacheUsage?: CacheUsage;
@@ -626,6 +629,7 @@ function toStoredSession(session: AgentSession): StoredSession {
           providerResponseId: session.providerResponseState.responseId,
           providerResponseNextInputIndex: session.providerResponseState.nextInputIndex,
         }),
+    ...(session.responsesChainingDisabled === true ? { responsesChainingDisabled: true } : {}),
     messages: session.messages,
     ...(session.archivedMessages.length === 0
       ? {}
@@ -899,6 +903,7 @@ export class HarnessCore {
       pluginTools: [],
       extensionsLoaded: false,
       providerResponseState:
+        stored.responsesChainingDisabled !== true &&
         stored.providerResponseId !== undefined &&
         stored.providerResponseNextInputIndex !== undefined
           ? {
@@ -906,6 +911,7 @@ export class HarnessCore {
               nextInputIndex: stored.providerResponseNextInputIndex,
             }
           : undefined,
+      ...(stored.responsesChainingDisabled === true ? { responsesChainingDisabled: true } : {}),
       deleted: false,
     };
   }
@@ -1146,6 +1152,7 @@ export class HarnessCore {
     session.tokenEstimateRatio = undefined;
     session.providerResponseState = undefined;
     session.responsesChainingDisabled = false;
+    session.reasoningIncludeDisabled = false;
     session.promptCacheKeyDisabled = false;
     this.resetPrecompute(session, true);
   }
@@ -1618,6 +1625,11 @@ export class HarnessCore {
         let overflowRecoveries = 0;
         let localRequestTokens = 0;
         let chainFallbackUsed = false;
+        let chainFallbackWasGeneric = false;
+        let reasoningIncludeFallbackUsed = false;
+        let reasoningIncludeFallbackWasGeneric = false;
+        let suppressReasoningInclude = false;
+        let includeRetriedAfterOtherFallback = false;
         let promptCacheKeyFallbackUsed = false;
         let promptCacheKeyFallbackWasGeneric = false;
         let trailingSystemFallbackUsed = false;
@@ -1636,6 +1648,13 @@ export class HarnessCore {
           const messagesForRequest = useResponsesChain
             ? session.messages.slice(session.providerResponseState!.nextInputIndex)
             : session.messages;
+          const hasExplicitInclude = Object.hasOwn(requestConfig.extraBody ?? {}, "include");
+          const sendAutoReasoningInclude =
+            (requestConfig.apiStyle ?? "chat") === "responses" &&
+            !hasExplicitInclude &&
+            !suppressReasoningInclude &&
+            session.reasoningIncludeDisabled !== true &&
+            requestConfig.replayReasoningItems !== false;
           const hasExplicitPromptCacheKey = Object.hasOwn(requestConfig.extraBody ?? {}, "prompt_cache_key");
           const sendAutoPromptCacheKey =
             !hasExplicitPromptCacheKey &&
@@ -1648,16 +1667,20 @@ export class HarnessCore {
                 ...requestConfig,
                 previousResponseId: session.providerResponseState!.responseId,
               }
-            : session.responsesChainingDisabled === true
+            : session.responsesChainingDisabled === true || chainFallbackUsed
               ? {
                   ...requestConfig,
                   responsesPreviousResponseId: false,
                 }
               : requestConfig;
+          const includeCallConfig: HarnessConfig =
+            sendAutoReasoningInclude
+              ? { ...baseCallConfig, includeEncryptedReasoning: true }
+              : baseCallConfig;
           const modelCallConfig: HarnessConfig =
             sendAutoPromptCacheKey || hasExplicitPromptCacheKey
-              ? baseCallConfig
-              : { ...baseCallConfig, sendPromptCacheKey: false };
+              ? includeCallConfig
+              : { ...includeCallConfig, sendPromptCacheKey: false };
           const compactionLiveState = formatPostCompactionLiveState(session.historySummary, summaryCtx);
           const unreadNotices = [
             this.formatUnreadSubagentNotice(session, summaryCtx.subagents),
@@ -1714,17 +1737,26 @@ export class HarnessCore {
             );
             committedLiveState =
               sendTrailingLiveState || attachLiveStateToTail ? liveState : previousLiveState;
-            if (
-              promptCacheKeyFallbackWasGeneric &&
-              !trailingSystemFallbackUsed &&
-              !chainFallbackUsed
-            ) {
+            if (chainFallbackWasGeneric) {
+              session.responsesChainingDisabled = true;
+              session.providerResponseState = undefined;
+            }
+            if (reasoningIncludeFallbackWasGeneric) {
+              session.reasoningIncludeDisabled = true;
+            }
+            if (promptCacheKeyFallbackWasGeneric) {
               session.promptCacheKeyDisabled = true;
             }
             if (this.config.debug) host.debug?.(`Performance: model finished session=${session.id} step=${stepNumber + 1} status=completed duration_ms=${Math.round(performance.now() - modelStarted)} first_text_ms=${firstDeltaMs ?? "none"} tool_calls=${result.toolCalls.length}`);
           } catch (error) {
             if (this.config.debug) host.debug?.(`Performance: model finished session=${session.id} step=${stepNumber + 1} status=${signal.aborted ? "cancelled" : "failed"} duration_ms=${Math.round(performance.now() - modelStarted)} first_text_ms=${firstDeltaMs ?? "none"}`);
             if (signal.aborted) throw error;
+            if (!useResponsesChain) chainFallbackWasGeneric = false;
+            if (!sendAutoReasoningInclude) {
+              reasoningIncludeFallbackWasGeneric = false;
+              suppressReasoningInclude = false;
+            }
+            if (!sendAutoPromptCacheKey) promptCacheKeyFallbackWasGeneric = false;
             if (
               useResponsesChain &&
               !chainFallbackUsed &&
@@ -1732,12 +1764,27 @@ export class HarnessCore {
               isExplicitPreviousResponseIdError(error)
             ) {
               chainFallbackUsed = true;
+              includeRetriedAfterOtherFallback = false;
               host.debug?.(
                 `Responses previous_response_id was rejected; retrying with full history: ${errorMessage(error)}`,
               );
               session.providerResponseState = undefined;
               session.responsesChainingDisabled = true;
               await this.persistSessionAsync(session, host);
+              continue;
+            }
+            if (
+              sendAutoReasoningInclude &&
+              !reasoningIncludeFallbackUsed &&
+              !emittedOutput &&
+              isExplicitReasoningIncludeRejectionError(error)
+            ) {
+              reasoningIncludeFallbackUsed = true;
+              reasoningIncludeFallbackWasGeneric = false;
+              session.reasoningIncludeDisabled = true;
+              host.debug?.(
+                `Provider rejected reasoning.encrypted_content include; retrying without it: ${errorMessage(error)}`,
+              );
               continue;
             }
             if (
@@ -1748,6 +1795,7 @@ export class HarnessCore {
             ) {
               promptCacheKeyFallbackUsed = true;
               promptCacheKeyFallbackWasGeneric = false;
+              includeRetriedAfterOtherFallback = false;
               session.promptCacheKeyDisabled = true;
               host.debug?.(
                 `Provider rejected prompt_cache_key; retrying without it: ${errorMessage(error)}`,
@@ -1761,6 +1809,7 @@ export class HarnessCore {
               isExplicitTrailingSystemRejectionError(error)
             ) {
               trailingSystemFallbackUsed = true;
+              includeRetriedAfterOtherFallback = false;
               session.trailingSystemDisabled = true;
               host.debug?.(
                 `Provider rejected trailing system message; attaching live session state to the tail message instead: ${errorMessage(error)}`,
@@ -1774,11 +1823,26 @@ export class HarnessCore {
               isPreviousResponseIdError(error)
             ) {
               chainFallbackUsed = true;
+              chainFallbackWasGeneric = true;
               host.debug?.(
-                `Responses request was rejected generically; retrying once with full history without disabling chaining: ${errorMessage(error)}`,
+                `Responses request was rejected generically; retrying with full history: ${errorMessage(error)}`,
               );
               session.providerResponseState = undefined;
               await this.persistSessionAsync(session, host);
+              continue;
+            }
+            if (
+              sendAutoReasoningInclude &&
+              !reasoningIncludeFallbackUsed &&
+              !emittedOutput &&
+              isReasoningIncludeRejectionError(error)
+            ) {
+              reasoningIncludeFallbackUsed = true;
+              reasoningIncludeFallbackWasGeneric = true;
+              suppressReasoningInclude = true;
+              host.debug?.(
+                `Provider rejected request generically while sending reasoning.encrypted_content include; retrying once without it: ${errorMessage(error)}`,
+              );
               continue;
             }
             if (
@@ -1789,8 +1853,28 @@ export class HarnessCore {
             ) {
               promptCacheKeyFallbackUsed = true;
               promptCacheKeyFallbackWasGeneric = true;
+              includeRetriedAfterOtherFallback = false;
               host.debug?.(
                 `Provider rejected request generically while sending prompt_cache_key; retrying once without it: ${errorMessage(error)}`,
+              );
+              continue;
+            }
+            if (
+              sendAutoReasoningInclude &&
+              reasoningIncludeFallbackUsed &&
+              (promptCacheKeyFallbackUsed || trailingSystemFallbackUsed || chainFallbackUsed) &&
+              !includeRetriedAfterOtherFallback &&
+              !emittedOutput &&
+              isReasoningIncludeRejectionError(error)
+            ) {
+              includeRetriedAfterOtherFallback = true;
+              reasoningIncludeFallbackWasGeneric = true;
+              if (promptCacheKeyFallbackUsed && !trailingSystemFallbackUsed) {
+                promptCacheKeyFallbackWasGeneric = true;
+              }
+              suppressReasoningInclude = true;
+              host.debug?.(
+                `Provider rejected request generically while sending reasoning.encrypted_content include after another fallback; retrying once without it: ${errorMessage(error)}`,
               );
               continue;
             }
@@ -1801,6 +1885,7 @@ export class HarnessCore {
               isTrailingSystemRejectionError(error)
             ) {
               trailingSystemFallbackUsed = true;
+              includeRetriedAfterOtherFallback = false;
               session.trailingSystemDisabled = true;
               host.debug?.(
                 `Provider rejected request generically while sending trailing system message; attaching live session state to the tail message instead: ${errorMessage(error)}`,
@@ -1868,6 +1953,7 @@ export class HarnessCore {
         if ((requestConfig.apiStyle ?? "chat") === "responses") {
           if (
             !incompleteToolCalls &&
+            !chainFallbackUsed &&
             shouldUseResponsesChaining(requestConfig) &&
             session.responsesChainingDisabled !== true &&
             typeof result.responseId === "string" &&

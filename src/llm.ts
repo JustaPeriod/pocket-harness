@@ -125,7 +125,7 @@ export function isExplicitPreviousResponseIdError(error: unknown): boolean {
   const text = `${code} ${message}`;
   if (
     /previous[_ ]?response(?:[_ ]?id)?/iu.test(text) &&
-    /(?:not[_ ]?found|does not exist|doesn't exist|not exist|no such|expired|invalid|unknown|missing|stale|deleted|not stored|was not stored|cannot be found|could not be found|belongs to another|mismatch)/iu.test(
+    /(?:not[_ ]?found|does not exist|doesn't exist|not exist|no such|expired|invalid|unknown|missing|stale|deleted|not stored|was not stored|cannot be found|could not be found|belongs to another|mismatch|unsupported|not supported|unrecognized|not allowed|unexpected)/iu.test(
       text,
     )
   ) {
@@ -174,6 +174,27 @@ export function isExplicitPromptCacheKeyRejectionError(error: unknown): boolean 
 
 export function isPromptCacheKeyRejectionError(error: unknown): boolean {
   if (isExplicitPromptCacheKeyRejectionError(error)) return true;
+  if (!(error instanceof LlmError)) return false;
+  if (isContextOverflowError(error) || isOutputLimitError(error) || isModelUnavailableError(error)) {
+    return false;
+  }
+  if (error.status !== undefined && error.status !== 400 && error.status !== 422) return false;
+  return isGenericProviderRejectionError(error, error.code ?? "");
+}
+
+export function isExplicitReasoningIncludeRejectionError(error: unknown): boolean {
+  if (!(error instanceof LlmError)) return false;
+  if (isContextOverflowError(error) || isOutputLimitError(error) || isModelUnavailableError(error)) {
+    return false;
+  }
+  if (error.status !== undefined && error.status !== 400 && error.status !== 422) return false;
+  const text = `${error.code ?? ""} ${errorClassificationMessage(error)}`;
+  return /\breasoning\.encrypted_content\b/iu.test(text) ||
+    (/\binclude\b/iu.test(text) && /(?:unsupported|not supported|unrecognized|unknown|invalid|unexpected|not allowed)/iu.test(text));
+}
+
+export function isReasoningIncludeRejectionError(error: unknown): boolean {
+  if (isExplicitReasoningIncludeRejectionError(error)) return true;
   if (!(error instanceof LlmError)) return false;
   if (isContextOverflowError(error) || isOutputLimitError(error) || isModelUnavailableError(error)) {
     return false;
@@ -1644,11 +1665,12 @@ function buildResponsesBody(
     }
   }
 
+  const useChaining = shouldUseResponsesChaining(config);
   const body: Record<string, unknown> = {
     model: config.model,
     input,
     stream: true,
-    store: config.responseStore ?? shouldUseResponsesChaining(config),
+    store: useChaining,
   };
   if (
     typeof config.previousResponseId === "string" &&
@@ -1669,6 +1691,9 @@ function buildResponsesBody(
   }
   if (config.reasoningEffort !== undefined && config.reasoningEffort !== "off") {
     body.reasoning = { effort: config.reasoningEffort, summary: "auto" };
+  }
+  if (config.replayReasoningItems !== false && config.includeEncryptedReasoning === true) {
+    body.include = ["reasoning.encrypted_content"];
   }
   if (config.maxTokens !== undefined) body.max_output_tokens = config.maxTokens;
   if (config.temperature !== undefined) body.temperature = config.temperature;

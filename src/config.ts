@@ -116,6 +116,7 @@ export interface HarnessConfig {
   sessionId?: string;
   previousResponseId?: string;
   sendPromptCacheKey?: boolean;
+  includeEncryptedReasoning?: boolean;
   sessionIdHeaders: string[];
   extraHeaders: Record<string, string>;
   extraBody: Record<string, unknown>;
@@ -125,7 +126,6 @@ export interface HarnessConfig {
   apiKeyPrefix: string;
   apiKeyQueryParam?: string;
   includeStreamUsage: boolean;
-  responseStore?: boolean;
   responsesPreviousResponseId?: boolean;
   replayReasoningItems: boolean;
 }
@@ -601,12 +601,10 @@ function pickRawString(
 }
 
 export function shouldUseResponsesChaining(
-  config: Pick<HarnessConfig, "apiStyle" | "responseStore" | "responsesPreviousResponseId">,
+  config: Pick<HarnessConfig, "apiStyle" | "responsesPreviousResponseId">,
 ): boolean {
   if ((config.apiStyle ?? "chat") !== "responses") return false;
-  if (config.responsesPreviousResponseId === false) return false;
-  if (config.responsesPreviousResponseId === true) return true;
-  return config.responseStore !== false;
+  return config.responsesPreviousResponseId === true;
 }
 
 export function loadConfig(): LoadedConfig {
@@ -641,7 +639,6 @@ export function loadConfig(): LoadedConfig {
     pickRawString("apiKeyPrefix", raw, issues) ??
     (apiKeyHeader.toLowerCase() === "authorization" ? "Bearer " : "");
   const providerRouting = pickJsonObject("providerRouting", raw, issues);
-  const responseStore = pickBoolean("responseStore", raw, issues);
   const responsesPreviousResponseId = pickBoolean("responsesPreviousResponseId", raw, issues);
 
   const availableModelsRaw = pickStringList("availableModels", raw, issues, []);
@@ -660,7 +657,6 @@ export function loadConfig(): LoadedConfig {
       ? {}
       : { apiKeyQueryParam: pickString("apiKeyQueryParam", raw, issues)! }),
     includeStreamUsage: pickBoolean("includeStreamUsage", raw, issues) ?? true,
-    ...(responseStore === undefined ? {} : { responseStore }),
     ...(responsesPreviousResponseId === undefined ? {} : { responsesPreviousResponseId }),
     replayReasoningItems: pickBoolean("replayReasoningItems", raw, issues) ?? true,
     sessionIdHeaders: pickStringList("sessionIdHeaders", raw, issues, [
@@ -805,8 +801,7 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `apiKeyPrefix:       ${JSON.stringify(config.apiKeyPrefix)}`,
     `apiKeyQueryParam:   ${config.apiKeyQueryParam ?? "(unset)"}`,
     `includeStreamUsage: ${config.includeStreamUsage}`,
-    `responseStore:      ${config.responseStore === undefined ? "(unset)" : String(config.responseStore)}`,
-    `responsesPreviousResponseId: ${config.responsesPreviousResponseId === undefined ? "(automatic)" : String(config.responsesPreviousResponseId)}`,
+    `responsesPreviousResponseId: ${String(config.responsesPreviousResponseId === true)}`,
     `replayReasoningItems: ${config.replayReasoningItems}`,
     `sessionIdHeaders:   ${config.sessionIdHeaders.join(", ") || "(none)"}`,
     `extraHeaders:       ${Object.keys(config.extraHeaders).join(", ") || "(none)"}`,

@@ -1330,3 +1330,39 @@ test("config UI with allowSaveWhileRunning allows saving while an ACP agent is r
     dirs.cleanup();
   }
 });
+
+test("config UI ties Responses API storage and chaining to one boolean toggle defaulting to off", async () => {
+  const dirs = makeTempDirs();
+  fs.writeFileSync(
+    path.join(dirs.userDir, "config.json"),
+    JSON.stringify({ apiStyle: "responses" }, null, 2),
+  );
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {},
+    runningAgentsDir: dirs.runningDir,
+  });
+  try {
+    const htmlRes = await fetch(server.url);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.match(html, /Store & Chain Responses API Turns/);
+    assert.doesNotMatch(html, /Responses API Server Storage/);
+    assert.doesNotMatch(html, /Chain Previous Response IDs/);
+
+    const saveRes = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        values: { apiStyle: "responses", responsesPreviousResponseId: true },
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+    const onDisk = JSON.parse(fs.readFileSync(path.join(dirs.userDir, "config.json"), "utf8"));
+    assert.equal(onDisk.responsesPreviousResponseId, true);
+  } finally {
+    await server.close();
+    dirs.cleanup();
+  }
+});

@@ -562,7 +562,6 @@ const ALL_CONFIG_KEYS = [
   "apiKeyPrefix",
   "apiKeyQueryParam",
   "includeStreamUsage",
-  "responseStore",
   "responsesPreviousResponseId",
   "replayReasoningItems",
   "sessionIdHeaders",
@@ -583,7 +582,6 @@ const BOOLEAN_KEYS = new Set<string>([
   "autoCompact",
   "precomputeCompaction",
   "includeStreamUsage",
-  "responseStore",
   "responsesPreviousResponseId",
   "replayReasoningItems",
   "fullAccess",
@@ -1118,7 +1116,6 @@ function validateAndSanitizePatch(
   checkString("apiKeyQueryParam");
 
   checkBoolean("includeStreamUsage");
-  checkBoolean("responseStore");
   checkBoolean("responsesPreviousResponseId");
   checkBoolean("replayReasoningItems");
   checkStringList("sessionIdHeaders");
@@ -1272,7 +1269,6 @@ function buildTestConfig(draft: Record<string, unknown>): { config?: HarnessConf
       ? { apiKeyQueryParam: sanitized.apiKeyQueryParam }
       : {}),
     includeStreamUsage: typeof sanitized.includeStreamUsage === "boolean" ? sanitized.includeStreamUsage : true,
-    ...(typeof sanitized.responseStore === "boolean" ? { responseStore: sanitized.responseStore } : {}),
     ...(typeof sanitized.responsesPreviousResponseId === "boolean"
       ? { responsesPreviousResponseId: sanitized.responsesPreviousResponseId }
       : {}),

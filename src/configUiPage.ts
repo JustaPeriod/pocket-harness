@@ -751,8 +751,7 @@ export function renderHtml(token: string): string {
       defaultOpen: true,
       fields: [
         { key: "includeStreamUsage", label: "Request Streaming Usage Stats", type: "boolean", defaultVal: true, help: "Ask the provider to include token counts during streamed replies." },
-        { key: "responseStore", label: "Responses API Server Storage", type: "tribool", help: "Controls whether the provider stores Responses API turns on its side." },
-        { key: "responsesPreviousResponseId", label: "Chain Previous Response IDs", type: "tribool", help: "Automatic on Responses API unless server storage is disabled; falls back to full history if unsupported." },
+        { key: "responsesPreviousResponseId", label: "Store & Chain Responses API Turns", type: "boolean", defaultVal: false, help: "Store Responses API turns on the provider and chain from the previous response ID (retries with full history if rejected). Off by default." },
         { key: "replayReasoningItems", label: "Replay Reasoning Items", type: "boolean", defaultVal: true, help: "Include prior reasoning items when replaying full history on Responses API." },
       ],
     },

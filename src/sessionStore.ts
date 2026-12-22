@@ -70,6 +70,7 @@ export interface StoredSession {
   cursors?: StoredCursor[];
   providerResponseId?: string;
   providerResponseNextInputIndex?: number;
+  responsesChainingDisabled?: boolean;
   messages: WireMessage[];
   archivedMessages?: WireMessage[];
   transcript: TranscriptEntry[];
@@ -636,6 +637,7 @@ function parseStoredSession(value: unknown): StoredSession {
     record.providerResponseNextInputIndex >= 0
       ? { providerResponseNextInputIndex: record.providerResponseNextInputIndex }
       : {}),
+    ...(record.responsesChainingDisabled === true ? { responsesChainingDisabled: true } : {}),
     messages: record.messages as WireMessage[],
     ...(Array.isArray(record.archivedMessages)
       ? { archivedMessages: record.archivedMessages as WireMessage[] }
@@ -677,6 +679,9 @@ function metaFromSession(session: StoredSession): Record<string, unknown> {
   if (session.providerResponseId !== undefined) meta.providerResponseId = session.providerResponseId;
   if (session.providerResponseNextInputIndex !== undefined) {
     meta.providerResponseNextInputIndex = session.providerResponseNextInputIndex;
+  }
+  if (session.responsesChainingDisabled === true) {
+    meta.responsesChainingDisabled = true;
   }
   return meta;
 }
