@@ -109,6 +109,7 @@ export interface CompactionSkillSummary {
   description?: string;
   path?: string;
   body?: string;
+  inRecentMessages?: boolean;
 }
 
 export interface PostCompactionLiveState {
@@ -273,6 +274,7 @@ export function estimateMessageTokens(message: WireMessage, tokenScale = 1): num
 
 const MAX_SUMMARY_JOBS = 20;
 const MAX_SUMMARY_JOB_COMMAND_CHARS = 200;
+const MAX_SUMMARY_SKILL_DESCRIPTION_CHARS = 200;
 export const SUMMARY_SKILLS_TOTAL_SHARE = 0.08;
 export const SUMMARY_SKILL_PER_SKILL_SHARE = 0.04;
 const MAX_SUMMARY_INSTRUCTION_PATHS = 10;
@@ -434,9 +436,14 @@ function formatSummarySkills(
   for (let index = skills.length - 1; index >= 0; index--) {
     const skill = skills[index]!;
     const body = skill.body?.trim();
-    const description = skill.description?.trim();
-    const descriptionPart =
-      description !== undefined && description.length > 0 ? ` — ${description}` : "";
+    const rawDescription = skill.description?.replace(/\s+/gu, " ").trim();
+    const description =
+      rawDescription !== undefined && rawDescription.length > 0
+        ? rawDescription.length <= MAX_SUMMARY_SKILL_DESCRIPTION_CHARS
+          ? rawDescription
+          : `${rawDescription.slice(0, MAX_SUMMARY_SKILL_DESCRIPTION_CHARS - 1).trimEnd()}…`
+        : undefined;
+    const descriptionPart = description !== undefined ? ` — ${description}` : "";
     const location = skill.path === undefined ? "" : ` (${skill.path})`;
     if (body === undefined || body.length === 0) {
       entries.push(`- ${skill.id}${location}: (skill no longer available on disk; reload if restored)`);
@@ -445,6 +452,10 @@ function formatSummarySkills(
     if (body.length <= perSkillChars && body.length <= remainingChars) {
       remainingChars -= body.length;
       entries.push(`### Skill ${skill.id}${location}\n${body}`);
+    } else if (skill.inRecentMessages === true) {
+      entries.push(
+        `- ${skill.id}${descriptionPart}${location}: Already loaded in the recent messages above.`,
+      );
     } else {
       entries.push(
         `- ${skill.id}${descriptionPart}${location}: Full text was cut for space. Call the skill tool with id "${skill.id}" before your next step if you are still on the same task or working on the same files/topic.`,

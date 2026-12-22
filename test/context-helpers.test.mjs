@@ -511,6 +511,28 @@ test("post-compaction skills scale 8% total / 4% per skill with no cap and prior
     skills: [{ id: "custom-skill", path: "/skills/custom/SKILL.md", body: "x".repeat(18_000) }],
   });
   assert.match(customOverrideState, /### Skill custom-skill \(\/skills\/custom\/SKILL\.md\)\nx{18000}/);
+
+  // Omitted skill already reloaded in recent messages does not instruct another reload,
+  // and long descriptions are truncated so they cannot bypass the skill budget.
+  const longDescription = `Intro ${"D".repeat(5_000)} Outro`;
+  const reloadedHugeState = formatPostCompactionLiveState("summary", {
+    contextWindow: 100_000,
+    skills: [
+      {
+        id: "huge-reloaded",
+        description: longDescription,
+        path: "/skills/huge-reloaded/SKILL.md",
+        body: "h".repeat(30_000),
+        inRecentMessages: true,
+      },
+    ],
+  });
+  assert.match(
+    reloadedHugeState,
+    /- huge-reloaded — Intro D+… \(\/skills\/huge-reloaded\/SKILL\.md\): Already loaded in the recent messages above\./,
+  );
+  assert.ok(!reloadedHugeState.includes("Call the skill tool"));
+  assert.ok(reloadedHugeState.length < 1_000, "long description should be bounded");
 });
 
 test("tool pruning protects loaded skill outputs while pruning other older tool outputs", () => {

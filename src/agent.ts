@@ -2451,14 +2451,17 @@ export class HarnessCore {
                 session.loadedSkills.map((ref) => ref.path),
                 this.skillFileCache,
               );
+        const recentSkillOutputs = this.skillsPresentInMessages(session.messages);
         skills = session.loadedSkills.map((ref) => {
           const loaded = byPath.get(ref.path);
           if (loaded === undefined) return { id: ref.id, path: ref.path };
+          const inRecentMessages = recentSkillOutputs.has(`Skill ${loaded.id} (${loaded.path}):`);
           return {
             id: loaded.id,
             ...(loaded.description.trim().length > 0 ? { description: loaded.description } : {}),
             path: loaded.path,
             body: loaded.body,
+            ...(inRecentMessages ? { inRecentMessages: true } : {}),
           };
         });
       }
@@ -2490,6 +2493,34 @@ export class HarnessCore {
         ? {}
         : { instructionPaths: session.instructionPaths }),
     };
+  }
+
+  private skillsPresentInMessages(messages: readonly WireMessage[]): Set<string> {
+    const skillCallIds = new Set<string>();
+    for (const message of messages) {
+      if (message.role !== "assistant" || message.tool_calls === undefined) continue;
+      for (const toolCall of message.tool_calls) {
+        if (toolCall.function.name === "skill") skillCallIds.add(toolCall.id);
+      }
+    }
+    const headers = new Set<string>();
+    if (skillCallIds.size === 0) return headers;
+    for (const message of messages) {
+      if (
+        message.role !== "tool" ||
+        message.tool_call_id === undefined ||
+        !skillCallIds.has(message.tool_call_id)
+      ) {
+        continue;
+      }
+      const text = wireContentText(message.content);
+      if (isPrunedToolOutput(text)) continue;
+      const firstLine = text.split("\n", 1)[0]?.trim();
+      if (firstLine !== undefined && firstLine.startsWith("Skill ")) {
+        headers.add(firstLine);
+      }
+    }
+    return headers;
   }
 
   private recordLoadedSkill(session: AgentSession, skillId: string, skillPath: string): void {
