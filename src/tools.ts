@@ -39,8 +39,11 @@ const MAX_READ_LINES = 1000;
 const DEFAULT_READ_LINES = 200;
 const MAX_SEARCH_MATCHES = 300;
 const DEFAULT_SEARCH_MATCHES = 100;
-const DEFAULT_SEARCH_CONTEXT_LINES = 10;
+const MAX_SEARCH_MATCHES_PER_FILE = 15;
+const DEFAULT_SEARCH_CONTEXT_LINES = 5;
 const MAX_SEARCH_CONTEXT_LINES = 10;
+const DEFAULT_SEARCH_CONTEXT_BUDGET_CHARS = 8_000;
+const DEFAULT_SEARCH_CONTEXT_LADDER = [5, 2, 1, 0] as const;
 const MAX_SEARCH_LINE_CHARS = 260;
 const MAX_SEARCH_OUTPUT_CHARS = Math.min(MAX_MODEL_OUTPUT_CHARS, MAX_ACP_TEXT_CHARS);
 const MAX_SEARCH_FILE_BYTES = 1_000_000;
@@ -119,7 +122,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "search_files",
       description:
-        "Search text files under a workspace path with a single-line regular expression or literal text. Returns matching lines with surrounding context by default, or matching file paths when output_mode is \"files\". Honors .gitignore and nested ignore files, skips binary or large files, and reports when results are incomplete.",
+        "Search text files under a workspace path with a single-line regular expression or literal text. Returns matching lines with surrounding context by default, or matching file paths when output_mode is \"files\". Honors .gitignore and nested ignore files, skips binary or large files, caps matches per file when searching directories, and reports when results are incomplete.",
       parameters: {
         type: "object",
         properties: {
@@ -145,7 +148,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
             type: "integer",
             minimum: 0,
             maximum: MAX_SEARCH_CONTEXT_LINES,
-            description: `Surrounding context lines before and after each match in content mode (0-${MAX_SEARCH_CONTEXT_LINES}). Defaults to ${DEFAULT_SEARCH_CONTEXT_LINES}. Set to 0 for compact match-only lines. Must be omitted or 0 when output_mode is "files".`,
+            description: `Surrounding context lines before and after each match in content mode (0-${MAX_SEARCH_CONTEXT_LINES}). Defaults to ${DEFAULT_SEARCH_CONTEXT_LINES} (automatically reduced to fit output budget when omitted). Set to 0 for compact match-only lines. Must be omitted or 0 when output_mode is "files".`,
           },
           literal: {
             type: "boolean",
@@ -1791,6 +1794,7 @@ interface ParsedSearchFilesArgs {
   caseSensitive: boolean;
   maxResults: number;
   contextLines: number;
+  explicitContextLines: boolean;
   literal: boolean;
   include?: string;
   outputMode: "content" | "files";
@@ -1822,6 +1826,7 @@ function parseSearchFilesArgs(args: Record<string, unknown>): ParsedSearchFilesA
     throw new ToolInputError('Argument "context_lines" must be omitted or 0 when output_mode is "files".');
   }
   const contextLines = rawOutputMode === "files" ? 0 : (rawContextLines ?? DEFAULT_SEARCH_CONTEXT_LINES);
+  const explicitContextLines = rawContextLines !== undefined;
   const literal = booleanArg(args, "literal") ?? false;
   const rawInclude = stringArg(args, "include", { optional: true });
   let include: string | undefined;
@@ -1838,6 +1843,7 @@ function parseSearchFilesArgs(args: Record<string, unknown>): ParsedSearchFilesA
     caseSensitive,
     maxResults,
     contextLines,
+    explicitContextLines,
     literal,
     ...(include === undefined ? {} : { include }),
     outputMode: rawOutputMode,
@@ -1862,45 +1868,94 @@ interface BudgetedBlock {
   matchFlags?: boolean[];
 }
 
-function buildContextBlocks(
+interface SearchFileMatches {
+  relative: string;
+  lineCount: number;
+  selectedIndices: number[];
+  lineMap: Map<number, string>;
+  omittedInFile: number;
+  omittedInFileInconclusive: boolean;
+}
+
+function captureFileMatches(
   relative: string,
   lines: readonly string[],
   selectedIndices: readonly number[],
+  maxContextLines: number,
+  omittedInFile: number,
+  omittedInFileInconclusive: boolean,
+): SearchFileMatches {
+  const lineMap = new Map<number, string>();
+  for (const index of selectedIndices) {
+    const start = Math.max(0, index - maxContextLines);
+    const end = Math.min(lines.length - 1, index + maxContextLines);
+    for (let i = start; i <= end; i++) {
+      if (!lineMap.has(i)) {
+        lineMap.set(i, formatSearchLine(lines[i]!));
+      }
+    }
+  }
+  return {
+    relative,
+    lineCount: lines.length,
+    selectedIndices: [...selectedIndices],
+    lineMap,
+    omittedInFile,
+    omittedInFileInconclusive,
+  };
+}
+
+function buildContextBlocksFromMatches(
+  entry: SearchFileMatches,
   contextLines: number,
 ): BudgetedBlock[] {
+  const { relative, lineCount, selectedIndices, lineMap, omittedInFile, omittedInFileInconclusive } = entry;
   if (selectedIndices.length === 0) return [];
+  let blocks: BudgetedBlock[];
   if (contextLines === 0) {
-    return selectedIndices.map((index) => ({
-      lines: [`${relative}:${index + 1}: ${formatSearchLine(lines[index]!)}`],
+    blocks = selectedIndices.map((index) => ({
+      lines: [`${relative}:${index + 1}: ${lineMap.get(index) ?? ""}`],
       matchCount: 1,
       matchFlags: [true],
     }));
+  } else {
+    const selectedSet = new Set(selectedIndices);
+    const ranges: Array<{ start: number; end: number }> = [];
+    for (const index of selectedIndices) {
+      const start = Math.max(0, index - contextLines);
+      const end = Math.min(lineCount - 1, index + contextLines);
+      const previous = ranges[ranges.length - 1];
+      if (previous !== undefined && start <= previous.end + 1) {
+        previous.end = Math.max(previous.end, end);
+      } else {
+        ranges.push({ start, end });
+      }
+    }
+    blocks = ranges.map((range) => {
+      const blockLines: string[] = [];
+      const matchFlags: boolean[] = [];
+      let matchCount = 0;
+      for (let i = range.start; i <= range.end; i++) {
+        const isMatch = selectedSet.has(i);
+        const formatted = lineMap.get(i) ?? "";
+        blockLines.push(isMatch ? `${relative}:${i + 1}: ${formatted}` : `${relative}-${i + 1}- ${formatted}`);
+        matchFlags.push(isMatch);
+        if (isMatch) matchCount += 1;
+      }
+      return { lines: blockLines, matchCount, matchFlags };
+    });
   }
-  const selectedSet = new Set(selectedIndices);
-  const ranges: Array<{ start: number; end: number }> = [];
-  for (const index of selectedIndices) {
-    const start = Math.max(0, index - contextLines);
-    const end = Math.min(lines.length - 1, index + contextLines);
-    const previous = ranges[ranges.length - 1];
-    if (previous !== undefined && start <= previous.end + 1) {
-      previous.end = Math.max(previous.end, end);
-    } else {
-      ranges.push({ start, end });
+  if (omittedInFile > 0) {
+    const countLabel = omittedInFileInconclusive
+      ? `${omittedInFile}+ more matches`
+      : `${omittedInFile} more ${omittedInFile === 1 ? "match" : "matches"}`;
+    const last = blocks[blocks.length - 1]!;
+    last.lines.push(`... ${countLabel} in ${relative}; narrow with path, include, or pattern`);
+    if (last.matchFlags !== undefined) {
+      last.matchFlags.push(false);
     }
   }
-  return ranges.map((range) => {
-    const blockLines: string[] = [];
-    const matchFlags: boolean[] = [];
-    let matchCount = 0;
-    for (let i = range.start; i <= range.end; i++) {
-      const isMatch = selectedSet.has(i);
-      const formatted = formatSearchLine(lines[i]!);
-      blockLines.push(isMatch ? `${relative}:${i + 1}: ${formatted}` : `${relative}-${i + 1}- ${formatted}`);
-      matchFlags.push(isMatch);
-      if (isMatch) matchCount += 1;
-    }
-    return { lines: blockLines, matchCount, matchFlags };
-  });
+  return blocks;
 }
 
 function formatBudgetedBlocks(
@@ -2072,6 +2127,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     caseSensitive,
     maxResults,
     contextLines,
+    explicitContextLines,
     literal,
     include,
     outputMode,
@@ -2134,13 +2190,18 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
 
   const blocks: BudgetedBlock[] = [];
   const blockPaths: string[] = [];
+  const contentEntries: SearchFileMatches[] = [];
   const matchedFiles: string[] = [];
   let selectedCount = 0;
   let resultLimitHit = false;
+  let perFileLimitHit = false;
+  let perFileProbeInconclusive = false;
   let probeInconclusive = false;
   let skippedOversized = 0;
   let skippedUnreadable = 0;
   let skippedBinary = 0;
+  let includedFiles = 0;
+  let searchedFiles = 0;
   const walkState = { truncated: false, visitedFiles: 0, unreadableDirs: 0 };
 
   const lineMatchCache = new Map<string, boolean>();
@@ -2196,6 +2257,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     consumedVisitedFiles = item.visitedFilesAtEntry;
     consumedUnreadableDirs = item.unreadableDirsAtEntry;
     if (item.kind === "skip") return;
+    includedFiles += 1;
     if (item.kind === "oversized") {
       skippedOversized += 1;
       return;
@@ -2209,6 +2271,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       return;
     }
     const { filePath, buffer } = item;
+    searchedFiles += 1;
     if (literalNeedleBuffer !== undefined && buffer.indexOf(literalNeedleBuffer) < 0) return;
     const text = buffer.toString("utf8");
     if (text.length === 0) return;
@@ -2394,28 +2457,70 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       return;
     }
 
+    const perFileCap = stat.isDirectory() ? MAX_SEARCH_MATCHES_PER_FILE : maxResults;
+    const targetFileHits = Math.min(maxResults - selectedCount, perFileCap);
     const fileSelectedIndices: number[] = [];
     let resumeLine = lines.length;
-    for (let start = 0; start < lines.length && selectedCount + fileSelectedIndices.length < maxResults; start += CHUNK_LINES) {
-      const need = maxResults - (selectedCount + fileSelectedIndices.length);
+    for (let start = 0; start < lines.length && fileSelectedIndices.length < targetFileHits; start += CHUNK_LINES) {
+      const need = targetFileHits - fileSelectedIndices.length;
       const before = fileSelectedIndices.length;
       await runChunk(start, need, false, fileSelectedIndices);
-      if (selectedCount + fileSelectedIndices.length >= maxResults) {
+      if (fileSelectedIndices.length >= targetFileHits) {
         const lastHit = fileSelectedIndices.length > before ? fileSelectedIndices[fileSelectedIndices.length - 1]! : -1;
         resumeLine = lastHit >= 0 ? lastHit + 1 : start + CHUNK_LINES;
         break;
       }
     }
 
+    let omittedInFile = 0;
+    let omittedInFileInconclusive = false;
+    const hitGlobalLimit = selectedCount + fileSelectedIndices.length >= maxResults;
+    if (!hitGlobalLimit && stat.isDirectory() && fileSelectedIndices.length >= perFileCap && resumeLine < lines.length) {
+      const extraHits: number[] = [];
+      // First probe for a single extra match so a timeout on a later line in the same chunk
+      // cannot hide an already-confirmed omission.
+      let countResumeLine = lines.length;
+      for (let start = resumeLine; start < lines.length; start += CHUNK_LINES) {
+        await runChunk(start, 1, true, extraHits);
+        if (probeTimedOut) {
+          omittedInFileInconclusive = true;
+          break;
+        }
+        if (extraHits.length > 0) {
+          countResumeLine = extraHits[0]! + 1;
+          break;
+        }
+      }
+      if (!omittedInFileInconclusive && extraHits.length > 0 && countResumeLine < lines.length) {
+        for (let start = countResumeLine; start < lines.length; start += CHUNK_LINES) {
+          await runChunk(start, lines.length, true, extraHits);
+          if (probeTimedOut) {
+            omittedInFileInconclusive = true;
+            break;
+          }
+        }
+      }
+      omittedInFile = extraHits.length;
+      if (omittedInFile > 0) perFileLimitHit = true;
+      if (omittedInFileInconclusive) perFileProbeInconclusive = true;
+    }
+
     if (fileSelectedIndices.length > 0) {
       matchedFiles.push(relative);
       selectedCount += fileSelectedIndices.length;
-      const fileBlocks = buildContextBlocks(relative, lines, fileSelectedIndices, contextLines);
-      blocks.push(...fileBlocks);
-      blockPaths.push(...fileBlocks.map(() => relative));
+      contentEntries.push(
+        captureFileMatches(
+          relative,
+          lines,
+          fileSelectedIndices,
+          contextLines,
+          omittedInFile,
+          omittedInFileInconclusive,
+        ),
+      );
     }
 
-    if (selectedCount >= maxResults && resumeLine < lines.length) {
+    if (hitGlobalLimit && resumeLine < lines.length) {
       // Probe separately after committing maxResults so a timeout on a later line
       // never discards already-found matches.
       await probeFrom(resumeLine);
@@ -2500,7 +2605,8 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     incompleteReasons: string[];
     notes: string[];
   } => {
-    const truncated = resultLimitHit || walkTruncated || outputBudgetTruncated;
+    const truncated = resultLimitHit || perFileLimitHit || walkTruncated || outputBudgetTruncated;
+    const anyProbeInconclusive = probeInconclusive || perFileProbeInconclusive;
     const incompleteReasons: string[] = [];
     const notes: string[] = [];
     if (resultLimitHit) {
@@ -2511,6 +2617,10 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           : `stopped at ${maxResults} matches`,
       );
     }
+    if (perFileLimitHit) {
+      incompleteReasons.push("per_file_limit");
+      notes.push(`capped at ${MAX_SEARCH_MATCHES_PER_FILE} matches per file`);
+    }
     if (outputBudgetTruncated) {
       incompleteReasons.push("output_budget");
       notes.push("output limit reached");
@@ -2519,7 +2629,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       incompleteReasons.push("visited_file_limit");
       notes.push(`stopped after visiting ${MAX_SEARCH_VISITED_FILES} files before traversal completed`);
     }
-    if (probeInconclusive) {
+    if (anyProbeInconclusive) {
       incompleteReasons.push("probe_inconclusive");
       notes.push("completeness unknown (probing for additional matches timed out)");
     }
@@ -2533,8 +2643,12 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       incompleteReasons.push("unreadable_entries");
       notes.push(`skipped ${skippedUnreadable} unreadable ${skippedUnreadable === 1 ? "entry" : "entries"}`);
     }
-    if (truncated || probeInconclusive) {
-      notes.push("narrow path, include, or pattern for complete results");
+    if (truncated || anyProbeInconclusive) {
+      const lowerContextHint =
+        outputMode === "content" && explicitContextLines && contextLines > 0 && outputBudgetTruncated
+          ? ", or lower context_lines"
+          : "";
+      notes.push(`narrow path, include, or pattern${lowerContextHint} for complete results`);
     }
     const complete = incompleteReasons.length === 0;
     return { truncated, complete, incompleteReasons, notes };
@@ -2546,13 +2660,47 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     binary: skippedBinary,
   };
 
-  if (blocks.length === 0) {
+  const hasMatches = outputMode === "files" ? blocks.length > 0 : contentEntries.length > 0;
+  if (!hasMatches) {
     const info = buildSearchIncompleteInfo(false);
     const boundedPattern = pattern.length > 200 ? `${pattern.slice(0, 197)}...` : pattern;
+    const boundedDisplayRoot = displayRoot.length > 400 ? `${displayRoot.slice(0, 397)}...` : displayRoot;
     const patternLabel = literal ? JSON.stringify(boundedPattern) : `/${boundedPattern}/`;
     const suffix = info.notes.length > 0 ? ` (incomplete: ${info.notes.join("; ")})` : "";
+    let rawPrefix: string;
+    if (include !== undefined && includedFiles === 0) {
+      const boundedInclude = include.length > 200 ? `${include.slice(0, 197)}...` : include;
+      const traversalIncomplete = walkTruncated || skippedUnreadable > 0;
+      const zeroFilesPhrase = traversalIncomplete ? "matched 0 checked files" : "matched 0 files";
+      let hint = "";
+      if (stat.isFile()) {
+        if (/[\\/]/.test(include)) {
+          hint = " Note: for an explicit file, include matches its basename.";
+        }
+      } else {
+        const suggested = suggestRelativeInclude(include, searchPath, displayRoot);
+        if (suggested !== undefined) {
+          const boundedSuggested = suggested.length > 200 ? `${suggested.slice(0, 197)}...` : suggested;
+          hint = ` Note: include is relative to path; try ${JSON.stringify(boundedSuggested)}.`;
+        } else if (displayRoot !== "." && !traversalIncomplete) {
+          hint = ` Note: include is relative to ${boundedDisplayRoot}.`;
+        }
+      }
+      rawPrefix = `No matches for ${patternLabel} in ${boundedDisplayRoot}: include ${JSON.stringify(boundedInclude)} ${zeroFilesPhrase}.${hint}`;
+    } else {
+      const searchedLabel = `${searchedFiles} ${searchedFiles === 1 ? "file" : "files"}`;
+      rawPrefix = `No matches for ${patternLabel} in ${boundedDisplayRoot} (searched ${searchedLabel}).`;
+    }
+    const maxPrefixChars = Math.max(0, MAX_SEARCH_OUTPUT_CHARS - suffix.length);
+    const prefix =
+      rawPrefix.length <= maxPrefixChars
+        ? rawPrefix
+        : maxPrefixChars > 3
+          ? `${rawPrefix.slice(0, maxPrefixChars - 3)}...`
+          : rawPrefix.slice(0, maxPrefixChars);
+    const output = `${prefix}${suffix}`;
     return {
-      output: `No matches for ${patternLabel} in ${displayRoot}.${suffix}`,
+      output,
       isError: false,
       rawOutput: {
         path: searchPath,
@@ -2563,38 +2711,128 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         complete: info.complete,
         incompleteReasons: info.incompleteReasons,
         visitedFiles,
+        includedFiles,
+        searchedFiles,
         skipped,
       },
     };
   }
 
-  const separator = outputMode === "content" && contextLines > 0 ? "\n--\n" : "\n";
-  const budgeted = formatBudgetedBlocks(
-    blocks,
-    separator,
-    MAX_SEARCH_OUTPUT_CHARS,
-    (outputBudgetTruncated) => {
-      const info = buildSearchIncompleteInfo(outputBudgetTruncated);
-      return info.notes.length > 0 ? `... (${info.notes.join("; ")})` : undefined;
-    },
-  );
+  const buildFooter = (outputBudgetTruncated: boolean, appliedContextLines: number): string | undefined => {
+    const info = buildSearchIncompleteInfo(outputBudgetTruncated);
+    const footerNotes = [...info.notes];
+    if (outputMode === "content" && appliedContextLines < contextLines) {
+      footerNotes.push(
+        appliedContextLines === 0
+          ? "context omitted to fit; re-run with context_lines and a narrower path for context"
+          : `context reduced to ${appliedContextLines} ${appliedContextLines === 1 ? "line" : "lines"} to fit; re-run with context_lines and a narrower path for more context`,
+      );
+    }
+    return footerNotes.length > 0 ? `... (${footerNotes.join("; ")})` : undefined;
+  };
+
+  const renderContentForContext = (ctx: number): { blocks: BudgetedBlock[]; blockPaths: string[] } => {
+    const renderedBlocks: BudgetedBlock[] = [];
+    const renderedPaths: string[] = [];
+    for (const entry of contentEntries) {
+      const fileBlocks = buildContextBlocksFromMatches(entry, ctx);
+      renderedBlocks.push(...fileBlocks);
+      for (let i = 0; i < fileBlocks.length; i++) renderedPaths.push(entry.relative);
+    }
+    return { blocks: renderedBlocks, blockPaths: renderedPaths };
+  };
+
+  let effectiveContextLines = contextLines;
+  let finalBlockPaths: string[];
+  let budgeted: ReturnType<typeof formatBudgetedBlocks>;
+
+  if (outputMode === "content" && !explicitContextLines) {
+    let chosen:
+      | {
+          ctx: number;
+          blockPaths: string[];
+          budgeted: ReturnType<typeof formatBudgetedBlocks>;
+        }
+      | undefined;
+    for (const candidateCtx of DEFAULT_SEARCH_CONTEXT_LADDER) {
+      const rendered = renderContentForContext(candidateCtx);
+      const sep = candidateCtx > 0 ? "\n--\n" : "\n";
+      const charLimit = candidateCtx > 0 ? DEFAULT_SEARCH_CONTEXT_BUDGET_CHARS : MAX_SEARCH_OUTPUT_CHARS;
+      const attempt = formatBudgetedBlocks(rendered.blocks, sep, charLimit, (outputBudgetTruncated) =>
+        buildFooter(outputBudgetTruncated, candidateCtx),
+      );
+      if (!attempt.outputBudgetTruncated || candidateCtx === 0) {
+        chosen = { ctx: candidateCtx, blockPaths: rendered.blockPaths, budgeted: attempt };
+        break;
+      }
+    }
+    effectiveContextLines = chosen!.ctx;
+    finalBlockPaths = chosen!.blockPaths;
+    budgeted = chosen!.budgeted;
+  } else if (outputMode === "content") {
+    const rendered = renderContentForContext(contextLines);
+    const sep = contextLines > 0 ? "\n--\n" : "\n";
+    finalBlockPaths = rendered.blockPaths;
+    budgeted = formatBudgetedBlocks(rendered.blocks, sep, MAX_SEARCH_OUTPUT_CHARS, (outputBudgetTruncated) =>
+      buildFooter(outputBudgetTruncated, contextLines),
+    );
+  } else {
+    finalBlockPaths = blockPaths;
+    budgeted = formatBudgetedBlocks(blocks, "\n", MAX_SEARCH_OUTPUT_CHARS, (outputBudgetTruncated) =>
+      buildFooter(outputBudgetTruncated, 0),
+    );
+  }
+
   const finalInfo = buildSearchIncompleteInfo(budgeted.outputBudgetTruncated);
   return {
     output: budgeted.text,
     isError: false,
-    instructionTargets: [...new Set(blockPaths.slice(0, budgeted.emittedBlocks))],
+    instructionTargets: [...new Set(finalBlockPaths.slice(0, budgeted.emittedBlocks))],
     rawOutput: {
       path: searchPath,
       matches: budgeted.emittedMatches,
-      ...(outputMode === "files" ? { files: matchedFiles.slice(0, budgeted.emittedBlocks) } : {}),
+      ...(outputMode === "files" ? { files: matchedFiles.slice(0, budgeted.emittedBlocks) } : { contextLines: effectiveContextLines }),
       outputMode,
       truncated: finalInfo.truncated,
       complete: finalInfo.complete,
       incompleteReasons: finalInfo.incompleteReasons,
       visitedFiles,
+      includedFiles,
+      searchedFiles,
       skipped,
     },
   };
+}
+
+function suggestRelativeInclude(
+  include: string,
+  searchPath: string,
+  displayRoot: string,
+): string | undefined {
+  const normalizedInclude = include.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+  const normalizedDisplay = displayRoot.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+  const isCaseInsensitiveFs = process.platform === "win32" || process.platform === "darwin";
+
+  const prefixes: string[] = [];
+  if (normalizedDisplay.length > 0 && normalizedDisplay !== ".") {
+    prefixes.push(normalizedDisplay);
+  }
+  const baseName = path.basename(searchPath);
+  if (baseName.length > 0 && baseName !== "." && baseName !== ".." && !prefixes.includes(baseName)) {
+    prefixes.push(baseName);
+  }
+
+  for (const prefix of prefixes) {
+    const prefixWithSlash = `${prefix}/`;
+    const matches = isCaseInsensitiveFs
+      ? normalizedInclude.toLowerCase().startsWith(prefixWithSlash.toLowerCase())
+      : normalizedInclude.startsWith(prefixWithSlash);
+    if (matches) {
+      const stripped = normalizedInclude.slice(prefixWithSlash.length);
+      if (stripped.length > 0) return stripped;
+    }
+  }
+  return undefined;
 }
 
 const DEFAULT_GLOB_LIMIT = 200;

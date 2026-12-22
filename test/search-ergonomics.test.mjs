@@ -34,7 +34,7 @@ function makeContext(root) {
   };
 }
 
-test("search_files returns 10 context lines by default, merges blocks, clips cleanly, and supports context_lines: 0", async () => {
+test("search_files returns 5 context lines by default, merges blocks, clips cleanly, and supports context_lines: 0", async () => {
   const root = tempDir("search-context");
   try {
     const defaultLines = Array.from({ length: 30 }, (_, index) => `row ${index + 1}`);
@@ -45,11 +45,12 @@ test("search_files returns 10 context lines by default, merges blocks, clips cle
     const defaultRes = await executeTool("search_files", { pattern: "default target", path: "src/default-ctx.ts" }, ctx);
     assert.equal(defaultRes.isError, false);
     assert.equal(defaultRes.rawOutput.matches, 1);
-    assert.match(defaultRes.output, /default-ctx\.ts-5- row 5/);
-    assert.doesNotMatch(defaultRes.output, /default-ctx\.ts-4- row 4/);
+    assert.equal(defaultRes.rawOutput.contextLines, 5);
+    assert.match(defaultRes.output, /default-ctx\.ts-10- row 10/);
+    assert.doesNotMatch(defaultRes.output, /default-ctx\.ts-9- row 9/);
     assert.match(defaultRes.output, /default-ctx\.ts:15: default target/);
-    assert.match(defaultRes.output, /default-ctx\.ts-25- row 25/);
-    assert.doesNotMatch(defaultRes.output, /default-ctx\.ts-26- row 26/);
+    assert.match(defaultRes.output, /default-ctx\.ts-20- row 20/);
+    assert.doesNotMatch(defaultRes.output, /default-ctx\.ts-21- row 21/);
 
     writeFile(
       root,
@@ -521,6 +522,298 @@ test("search_files handles Unicode case folding, replacement chars, and does not
     } finally {
       removeDir(stopRoot);
     }
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("search_files distinguishes zero-file include filters, hints on repeated folder prefixes, and reports searched file counts", async () => {
+  const root = tempDir("search-empty-diagnostics");
+  try {
+    writeFile(root, "src/shell.ts", "export const isWin = process.platform === 'win32';\n");
+    writeFile(root, "src/nested/deep.ts", "export const deep = true;\n");
+    fs.mkdirSync(path.join(root, "empty"), { recursive: true });
+    fs.writeFileSync(path.join(root, "src/data.bin"), Buffer.from([0x00, 0x01, 0x02, 0x77, 0x69, 0x6e]));
+
+    const ctx = makeContext(root);
+
+    // Repeating the search folder in include reports 0 matched files and suggests the relative filter.
+    const repeated = await executeTool(
+      "search_files",
+      { pattern: "win32", path: "src", include: "src/*.ts" },
+      ctx,
+    );
+    assert.equal(repeated.isError, false);
+    assert.equal(repeated.rawOutput.matches, 0);
+    assert.equal(repeated.rawOutput.includedFiles, 0);
+    assert.equal(repeated.rawOutput.searchedFiles, 0);
+    assert.match(repeated.output, /include "src\/\*\.ts" matched 0 files/);
+    assert.match(repeated.output, /include is relative to path; try "\*\.ts"/);
+
+    // Leading ./ in repeated prefix is also caught.
+    const dotSlashRepeated = await executeTool(
+      "search_files",
+      { pattern: "win32", path: "src", include: "./src/**/*.ts" },
+      ctx,
+    );
+    assert.equal(dotSlashRepeated.isError, false);
+    assert.match(dotSlashRepeated.output, /include "\.\/src\/\*\*\/\*\.ts" matched 0 files/);
+    assert.match(dotSlashRepeated.output, /try "\*\*\/\*\.ts"/);
+
+    // Nested folder repeated in full or by basename.
+    const nestedFull = await executeTool(
+      "search_files",
+      { pattern: "deep", path: "src/nested", include: "src/nested/*.ts" },
+      ctx,
+    );
+    assert.match(nestedFull.output, /matched 0 files/);
+    assert.match(nestedFull.output, /try "\*\.ts"/);
+
+    const nestedBase = await executeTool(
+      "search_files",
+      { pattern: "deep", path: "src/nested", include: "nested/*.ts" },
+      ctx,
+    );
+    assert.match(nestedBase.output, /matched 0 files/);
+    assert.match(nestedBase.output, /try "\*\.ts"/);
+
+    // Partial name prefix (src-other vs src) does not trigger a false stripped suggestion.
+    const partialPrefix = await executeTool(
+      "search_files",
+      { pattern: "win32", path: "src", include: "src-other/*.ts" },
+      ctx,
+    );
+    assert.match(partialPrefix.output, /include "src-other\/\*\.ts" matched 0 files/);
+    assert.doesNotMatch(partialPrefix.output, /try "/);
+    assert.match(partialPrefix.output, /include is relative to src/);
+
+    // Non-matching include at workspace root reports 0 files without a misleading suggestion.
+    const rootNoIncludeMatch = await executeTool(
+      "search_files",
+      { pattern: "win32", include: "*.py" },
+      ctx,
+    );
+    assert.match(rootNoIncludeMatch.output, /include "\*\.py" matched 0 files/);
+    assert.doesNotMatch(rootNoIncludeMatch.output, /try "/);
+
+    // Explicit file with a directory path in include notes basename matching.
+    const fileWithSlashInclude = await executeTool(
+      "search_files",
+      { pattern: "win32", path: "src/shell.ts", include: "src/*.ts" },
+      ctx,
+    );
+    assert.equal(fileWithSlashInclude.rawOutput.includedFiles, 0);
+    assert.match(fileWithSlashInclude.output, /include "src\/\*\.ts" matched 0 files/);
+    assert.match(fileWithSlashInclude.output, /matches its basename/);
+
+    // Normal empty search reports how many files were actually searched.
+    const normalMiss = await executeTool(
+      "search_files",
+      { pattern: "does-not-exist", path: "src" },
+      ctx,
+    );
+    assert.equal(normalMiss.isError, false);
+    assert.equal(normalMiss.rawOutput.matches, 0);
+    assert.equal(normalMiss.rawOutput.searchedFiles, 2);
+    assert.equal(normalMiss.rawOutput.includedFiles, 3);
+    assert.match(normalMiss.output, /\(searched 2 files\)/);
+
+    const singleFileMiss = await executeTool(
+      "search_files",
+      { pattern: "does-not-exist", path: "src/shell.ts" },
+      ctx,
+    );
+    assert.equal(singleFileMiss.rawOutput.searchedFiles, 1);
+    assert.match(singleFileMiss.output, /\(searched 1 file\)/);
+
+    // Include matching only a binary file does not falsely say include matched 0 files.
+    const binaryOnlyInclude = await executeTool(
+      "search_files",
+      { pattern: "win", path: "src", include: "*.bin" },
+      ctx,
+    );
+    assert.equal(binaryOnlyInclude.rawOutput.includedFiles, 1);
+    assert.equal(binaryOnlyInclude.rawOutput.searchedFiles, 0);
+    assert.equal(binaryOnlyInclude.rawOutput.skipped.binary, 1);
+    assert.doesNotMatch(binaryOnlyInclude.output, /matched 0 files/);
+    assert.match(binaryOnlyInclude.output, /\(searched 0 files\)/);
+
+    // Empty directory without include reports searched 0 files.
+    const emptyDirRes = await executeTool(
+      "search_files",
+      { pattern: "anything", path: "empty" },
+      ctx,
+    );
+    assert.equal(emptyDirRes.rawOutput.searchedFiles, 0);
+    assert.match(emptyDirRes.output, /\(searched 0 files\)/);
+
+    // Very long include string is bounded in output.
+    const hugeInclude = `${"a".repeat(250)}/*.ts`;
+    const hugeRes = await executeTool(
+      "search_files",
+      { pattern: "anything", path: "src", include: hugeInclude },
+      ctx,
+    );
+    assert.equal(hugeRes.isError, false);
+    assert.ok(hugeRes.output.length < 400);
+    assert.match(hugeRes.output, /\.\.\." matched 0 files/);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("search_files steps down default context to preserve coverage and honors explicit context_lines", async () => {
+  const root = tempDir("search-budget-stepdown");
+  try {
+    const pad = "x".repeat(70);
+    // Create 8 files with 1 match each surrounded by 10 lines -> at ±5 (~11 lines * ~90 chars * 8 = ~8KB),
+    // tune slightly larger so ±5 exceeds 8KB while ±2 fits easily.
+    for (let i = 0; i < 12; i++) {
+      const lines = Array.from({ length: 21 }, (_, idx) => `ctx ${idx + 1} ${pad}`);
+      lines[10] = `STEP_MED_${i} ${pad}`;
+      writeFile(root, `med/f_${String(i).padStart(2, "0")}.ts`, lines.join("\n") + "\n");
+    }
+    const ctx = makeContext(root);
+    const medRes = await executeTool("search_files", { pattern: "STEP_MED_", path: "med", literal: true }, ctx);
+    assert.equal(medRes.isError, false);
+    assert.equal(medRes.rawOutput.matches, 12);
+    assert.equal(medRes.rawOutput.complete, true);
+    assert.equal(medRes.rawOutput.truncated, false);
+    assert.ok(medRes.rawOutput.contextLines === 2 || medRes.rawOutput.contextLines === 1, `expected reduced context 2 or 1, got ${medRes.rawOutput.contextLines}`);
+    assert.match(medRes.output, /context reduced to \d+ lines? to fit/);
+    assert.match(medRes.output, /STEP_MED_0/);
+    assert.match(medRes.output, /STEP_MED_11/);
+
+    // Many matches across files: even ±1 exceeds 8KB, so default steps down to 0 and keeps all matches.
+    for (let i = 0; i < 40; i++) {
+      const lines = Array.from({ length: 15 }, (_, idx) => `wide ${idx + 1} ${pad}`);
+      lines[7] = `STEP_WIDE_${i} ${pad}`;
+      writeFile(root, `wide/w_${String(i).padStart(2, "0")}.ts`, lines.join("\n") + "\n");
+    }
+    const wideRes = await executeTool("search_files", { pattern: "STEP_WIDE_", path: "wide", literal: true }, ctx);
+    assert.equal(wideRes.isError, false);
+    assert.equal(wideRes.rawOutput.matches, 40);
+    assert.equal(wideRes.rawOutput.contextLines, 0);
+    assert.equal(wideRes.rawOutput.complete, true);
+    assert.equal(wideRes.rawOutput.truncated, false);
+    assert.match(wideRes.output, /context omitted to fit; re-run with context_lines and a narrower path for context/);
+    assert.match(wideRes.output, /STEP_WIDE_0/);
+    assert.match(wideRes.output, /STEP_WIDE_39/);
+
+    // Explicit context_lines is honored and truncates at the hard output budget with a lower-context hint.
+    const explicitRes = await executeTool(
+      "search_files",
+      { pattern: "STEP_WIDE_", path: "wide", literal: true, context_lines: 10 },
+      ctx,
+    );
+    assert.equal(explicitRes.isError, false);
+    assert.equal(explicitRes.rawOutput.contextLines, 10);
+    assert.equal(explicitRes.rawOutput.truncated, true);
+    assert.ok(explicitRes.rawOutput.incompleteReasons.includes("output_budget"));
+    assert.ok(explicitRes.rawOutput.matches < 40);
+    assert.match(explicitRes.output, /lower context_lines/);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("search_files caps matches per file in directory searches without starving later files or single-file searches", async () => {
+  const root = tempDir("search-per-file-cap");
+  try {
+    const denseLines = Array.from({ length: 40 }, (_, i) => `CAP_NEEDLE dense line ${i + 1}`);
+    writeFile(root, "a_dense.ts", denseLines.join("\n") + "\n");
+    writeFile(root, "b_exact15.ts", Array.from({ length: 15 }, (_, i) => `EXACT_NEEDLE ${i + 1}`).join("\n") + "\n");
+    writeFile(root, "c_later.ts", "CAP_NEEDLE later one\nCAP_NEEDLE later two\n");
+
+    const ctx = makeContext(root);
+
+    // Directory search caps a_dense.ts at 15, reports 25 more, and still returns c_later.ts.
+    const dirRes = await executeTool("search_files", { pattern: "CAP_NEEDLE", literal: true, context_lines: 0 }, ctx);
+    assert.equal(dirRes.isError, false);
+    assert.equal(dirRes.rawOutput.matches, 17);
+    assert.equal(dirRes.rawOutput.truncated, true);
+    assert.equal(dirRes.rawOutput.complete, false);
+    assert.deepEqual(dirRes.rawOutput.incompleteReasons, ["per_file_limit"]);
+    assert.match(dirRes.output, /\.\.\. 25 more matches in a_dense\.ts; narrow with path, include, or pattern/);
+    assert.match(dirRes.output, /c_later\.ts:1: CAP_NEEDLE later one/);
+    assert.match(dirRes.output, /c_later\.ts:2: CAP_NEEDLE later two/);
+    assert.match(dirRes.output, /capped at 15 matches per file/);
+
+    // Exactly 15 matches in a file during a directory search is complete (not capped).
+    const exactRes = await executeTool("search_files", { pattern: "EXACT_NEEDLE", literal: true, context_lines: 0 }, ctx);
+    assert.equal(exactRes.isError, false);
+    assert.equal(exactRes.rawOutput.matches, 15);
+    assert.equal(exactRes.rawOutput.truncated, false);
+    assert.equal(exactRes.rawOutput.complete, true);
+    assert.deepEqual(exactRes.rawOutput.incompleteReasons, []);
+    assert.doesNotMatch(exactRes.output, /more matches/);
+
+    // Single-file search is NOT subject to the per-file directory cap.
+    const singleFileRes = await executeTool(
+      "search_files",
+      { pattern: "CAP_NEEDLE", path: "a_dense.ts", literal: true, context_lines: 0 },
+      ctx,
+    );
+    assert.equal(singleFileRes.isError, false);
+    assert.equal(singleFileRes.rawOutput.matches, 40);
+    assert.equal(singleFileRes.rawOutput.truncated, false);
+    assert.equal(singleFileRes.rawOutput.complete, true);
+    assert.deepEqual(singleFileRes.rawOutput.incompleteReasons, []);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("search_files handles per-file probe timeout after confirmed hit, incomplete zero-file traversal, and long empty-search paths", async () => {
+  const root = tempDir("search-review-edge-cases");
+  try {
+    // 16 matches followed by a pathological line in the same chunk must still confirm per_file_limit.
+    const trickyLines = [
+      ...Array.from({ length: 16 }, () => "MATCH"),
+      `${"a".repeat(30)}!`,
+    ];
+    writeFile(root, "tricky/a.txt", trickyLines.join("\n") + "\n");
+    const ctx = makeContext(root);
+    const trickyRes = await executeTool(
+      "search_files",
+      { pattern: "^MATCH$|(a+)+$", path: "tricky", context_lines: 0 },
+      ctx,
+    );
+    assert.equal(trickyRes.isError, false);
+    assert.equal(trickyRes.rawOutput.matches, 15);
+    assert.equal(trickyRes.rawOutput.truncated, true);
+    assert.equal(trickyRes.rawOutput.complete, false);
+    assert.ok(trickyRes.rawOutput.incompleteReasons.includes("per_file_limit"));
+    assert.ok(trickyRes.rawOutput.incompleteReasons.includes("probe_inconclusive"));
+    assert.match(trickyRes.output, /\.\.\. 1\+ more matches in tricky[\\/]a\.txt/);
+
+    // Unreadable directory during include-filtered zero-match search qualifies the diagnosis.
+    fs.mkdirSync(path.join(root, "blocked", "sub", ".gitignore"), { recursive: true });
+    const blockedRes = await executeTool(
+      "search_files",
+      { pattern: "needle", path: "blocked", include: "*.ts" },
+      ctx,
+    );
+    assert.equal(blockedRes.isError, false);
+    assert.equal(blockedRes.rawOutput.matches, 0);
+    assert.equal(blockedRes.rawOutput.complete, false);
+    assert.ok(blockedRes.rawOutput.incompleteReasons.includes("unreadable_entries"));
+    assert.match(blockedRes.output, /matched 0 checked files/);
+    assert.doesNotMatch(blockedRes.output, /matched 0 files\./);
+
+    // Long nested path on empty search is bounded well within MAX_ACP_TEXT_CHARS.
+    const segments = Array.from({ length: 10 }, (_, i) => `segment_${i}_${"p".repeat(45)}`);
+    const longRel = segments.join("/");
+    fs.mkdirSync(path.join(root, ...segments), { recursive: true });
+    const longPathRes = await executeTool(
+      "search_files",
+      { pattern: "needle", path: longRel, include: "*.ts" },
+      ctx,
+    );
+    assert.equal(longPathRes.isError, false);
+    assert.ok(longPathRes.output.length <= MAX_ACP_TEXT_CHARS);
+    assert.ok(longPathRes.output.length < 1_000, `expected bounded empty response, got ${longPathRes.output.length}`);
+    assert.match(longPathRes.output, /matched 0 files/);
   } finally {
     removeDir(root);
   }
