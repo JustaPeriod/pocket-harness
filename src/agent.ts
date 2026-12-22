@@ -829,21 +829,26 @@ export class HarnessCore {
     cwd?: string,
     additionalDirectories?: readonly string[],
     clientSystemPrompt?: ClientSystemPrompt,
+    options?: { config?: HarnessConfig; configGeneration?: number },
   ): AgentSession {
+    const effectiveConfig = options?.config ?? this.config;
     const effectiveCwd = cwd ?? stored.cwd;
     const effectiveAdditional =
       additionalDirectories !== undefined
         ? additionalDirectories
         : stored.additionalDirectories;
-    const fullAccess = stored.fullAccess ?? (this.config.fullAccess === true);
+    const fullAccess = stored.fullAccess ?? (effectiveConfig.fullAccess === true);
     const efficientModeOverride = stored.efficientMode;
-    const effectiveEfficientMode = efficientModeOverride ?? (this.config.efficientMode === true);
+    const effectiveEfficientMode = efficientModeOverride ?? (effectiveConfig.efficientMode === true);
     const workspace = new Workspace(effectiveCwd, effectiveAdditional, {
       allowOutsideRoots: fullAccess,
     });
     const effectiveSystemPrompt = clientSystemPrompt ?? stored.clientSystemPrompt;
     const archivedMessages = [...(stored.archivedMessages ?? [])];
-    trimArchivedMessages(archivedMessages, this.archivedMessageLimit());
+    trimArchivedMessages(
+      archivedMessages,
+      Math.max(1, Math.floor(effectiveConfig.archivedMessageLimit ?? DEFAULT_ARCHIVED_MESSAGE_LIMIT)),
+    );
     let instructionPaths: string[] = [];
     let discoveredSkills: SkillInfo[] = [];
     return {
@@ -867,17 +872,17 @@ export class HarnessCore {
       ...(effectiveSystemPrompt === undefined
         ? { clientSystemPrompt: undefined }
         : { clientSystemPrompt: effectiveSystemPrompt }),
-      model: stored.model ?? this.config.model,
+      model: stored.model ?? effectiveConfig.model,
       reasoningEffort:
-        parseReasoningEffort(stored.reasoningEffort) ?? this.config.reasoningEffort ?? "off",
-      config: structuredClone(this.config),
-      configGeneration: this.configReloadGeneration,
+        parseReasoningEffort(stored.reasoningEffort) ?? effectiveConfig.reasoningEffort ?? "off",
+      config: structuredClone(effectiveConfig),
+      configGeneration: options?.configGeneration ?? this.configReloadGeneration,
       fullAccess,
       ...(efficientModeOverride === undefined ? { efficientMode: undefined } : { efficientMode: efficientModeOverride }),
       efficientModeInjected: effectiveEfficientMode,
-      ...(this.config.contextWindow === undefined
+      ...(effectiveConfig.contextWindow === undefined
         ? {}
-        : { contextWindow: this.config.contextWindow }),
+        : { contextWindow: effectiveConfig.contextWindow }),
       ...(stored.tokenUsage === undefined ? {} : { tokenUsage: { ...stored.tokenUsage } }),
       messages: stored.messages,
       archivedMessages: [...archivedMessages],
@@ -910,10 +915,16 @@ export class HarnessCore {
     cwd?: string,
     additionalDirectories?: readonly string[],
     clientSystemPrompt?: ClientSystemPrompt,
-    options?: { persist?: boolean },
+    options?: { persist?: boolean; config?: HarnessConfig; configGeneration?: number },
   ): AgentSession {
     const stored = this.store.load(id);
-    const session = this.hydrateLoadedSession(stored, cwd, additionalDirectories, clientSystemPrompt);
+    const session = this.hydrateLoadedSession(
+      stored,
+      cwd,
+      additionalDirectories,
+      clientSystemPrompt,
+      options,
+    );
     if (options?.persist !== false) this.persistSession(session);
     return session;
   }
@@ -4272,6 +4283,8 @@ export class HarnessCore {
     }
     child.model = session.model;
     child.reasoningEffort = session.reasoningEffort;
+    child.config = structuredClone(this.configForSession(session));
+    if (session.configGeneration !== undefined) child.configGeneration = session.configGeneration;
     if (session.contextWindow !== undefined) child.contextWindow = session.contextWindow;
     if (session.maxOutputTokens !== undefined) child.maxOutputTokens = session.maxOutputTokens;
     child.mcpTools = [...session.mcpTools];
@@ -4382,6 +4395,10 @@ export class HarnessCore {
         session.cwd,
         session.additionalDirectories,
         session.clientSystemPrompt,
+        {
+          config: this.configForSession(session),
+          ...(session.configGeneration === undefined ? {} : { configGeneration: session.configGeneration }),
+        },
       );
       if (loaded.subagentParentSessionId !== session.id) return undefined;
       this.syncChildFromParent(session, loaded);

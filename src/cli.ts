@@ -443,7 +443,7 @@ async function runOneShot(
   const session =
     options.resume === undefined
       ? core.newSession(options.cwd)
-      : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit, loaded.config.fullAccess === true);
+      : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit, core.config.fullAccess === true);
   if (core.catalog instanceof runtime.ModelCatalog) {
     core.catalog.setUpdatedListener((models) => {
       if (core.isLiveConfigSession(session)) {
@@ -497,7 +497,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
   let session: AgentSession =
     options.resume === undefined
       ? core.newSession(options.cwd)
-      : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit, loaded.config.fullAccess === true);
+      : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit, core.config.fullAccess === true);
   if (core.catalog instanceof runtime.ModelCatalog) {
     core.catalog.setUpdatedListener((models) => {
       if (core.isLiveConfigSession(session)) {
@@ -680,7 +680,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
           continue;
         }
         try {
-          const resumed = loadSessionForCli(core, sessionId, options.cwd, false, loaded.config.fullAccess === true);
+          const resumed = loadSessionForCli(core, sessionId, options.cwd, false, core.config.fullAccess === true);
           core.cancelBackgroundWork(session);
           await applyCatalogMetadata(core, resumed, runtime);
           session = resumed;

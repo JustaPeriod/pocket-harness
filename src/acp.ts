@@ -1060,7 +1060,7 @@ export function createAcpApp(
         return models;
       }
     }
-    return sessionModels.get(session.id) ?? [{ id: session.model, name: session.model }];
+    return sessionModels.get(session.id) ?? (session.model.length > 0 ? [{ id: session.model, name: session.model }] : []);
   };
   let activeClient: acp.AgentContext | undefined;
   catalog.setUpdatedListener((models) => {
@@ -1648,7 +1648,7 @@ export function createAcpApp(
       // A full replay rebuilds the client's cursor and anchor state.
       cursorDeliveries.delete(session.id);
       const cursorDelivery = cursorDeliveryFor(session.id);
-      const replayHost = makeAcpHost(context.client, session.id, config, {
+      const replayHost = makeAcpHost(context.client, session.id, session.config ?? config, {
         supportsCompaction: clientSupportsCompaction,
         supportsElicitationForm: clientSupportsElicitationForm,
         supportsElicitationUrl: clientSupportsElicitationUrl,
