@@ -949,6 +949,10 @@ const AVAILABLE_COMMANDS: acp.AvailableCommand[] = [
     name: "branch",
     description: "Create a branched session copy from this conversation",
   },
+  {
+    name: "efficient-mode",
+    description: "Toggle efficient thinking mode (on/off/status) to minimize thinking tokens",
+  },
 ];
 
 function availableCommandsForSession(session: AgentSession): acp.AvailableCommand[] {

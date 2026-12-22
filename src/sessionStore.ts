@@ -52,6 +52,7 @@ export interface StoredSession {
   model?: string;
   reasoningEffort?: string;
   fullAccess?: boolean;
+  efficientMode?: boolean;
   historySummary?: string;
   lastCompaction?: CompactionMetadata;
   contextUsedTokens?: number;
@@ -514,6 +515,7 @@ function parseStoredSession(value: unknown): StoredSession {
       ? { reasoningEffort: record.reasoningEffort }
       : {}),
     ...(typeof record.fullAccess === "boolean" ? { fullAccess: record.fullAccess } : {}),
+    ...(typeof record.efficientMode === "boolean" ? { efficientMode: record.efficientMode } : {}),
     ...(typeof record.historySummary === "string" && record.historySummary.trim().length > 0
       ? { historySummary: record.historySummary }
       : {}),
@@ -656,6 +658,7 @@ function metaFromSession(session: StoredSession): Record<string, unknown> {
   if (session.model !== undefined) meta.model = session.model;
   if (session.reasoningEffort !== undefined) meta.reasoningEffort = session.reasoningEffort;
   if (session.fullAccess !== undefined) meta.fullAccess = session.fullAccess;
+  if (session.efficientMode !== undefined) meta.efficientMode = session.efficientMode;
   if (session.historySummary !== undefined) meta.historySummary = session.historySummary;
   if (session.lastCompaction !== undefined) meta.lastCompaction = session.lastCompaction;
   if (session.contextUsedTokens !== undefined) meta.contextUsedTokens = session.contextUsedTokens;

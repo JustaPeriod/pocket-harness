@@ -111,6 +111,7 @@ export interface HarnessConfig {
   dataDir: string;
   trustedExtensionDirs?: string[];
   fullAccess?: boolean;
+  efficientMode?: boolean;
   debug: boolean;
   sessionId?: string;
   previousResponseId?: string;
@@ -715,6 +716,7 @@ export function loadConfig(): LoadedConfig {
       allowJsonString: true,
     }),
     fullAccess: pickBoolean("fullAccess", raw, issues) ?? false,
+    efficientMode: pickBoolean("efficientMode", raw, issues) ?? false,
     debug: pickBoolean("debug", raw, issues) ?? false,
   };
 
@@ -814,6 +816,7 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `dataDir:            ${config.dataDir}`,
     `trustedExtensionDirs: ${config.trustedExtensionDirs?.join(", ") || "(none)"}`,
     `fullAccess:         ${config.fullAccess === true}`,
+    `efficientMode:      ${config.efficientMode === true}`,
     `debug:              ${config.debug}`,
     `config sources:     ${loaded.sources.length > 0 ? loaded.sources.join(", ") : "(none)"}`,
   ];

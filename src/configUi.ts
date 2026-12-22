@@ -570,6 +570,7 @@ const ALL_CONFIG_KEYS = [
   "dataDir",
   "trustedExtensionDirs",
   "fullAccess",
+  "efficientMode",
   "debug",
 ] as const;
 
@@ -583,6 +584,7 @@ const BOOLEAN_KEYS = new Set<string>([
   "responsesPreviousResponseId",
   "replayReasoningItems",
   "fullAccess",
+  "efficientMode",
   "debug",
 ]);
 
@@ -1124,6 +1126,7 @@ function validateAndSanitizePatch(
   checkString("dataDir");
   checkStringList("trustedExtensionDirs");
   checkBoolean("fullAccess");
+  checkBoolean("efficientMode");
   checkBoolean("debug");
 
   return { sanitized, errors };
@@ -1303,6 +1306,7 @@ function buildTestConfig(draft: Record<string, unknown>): { config?: HarnessConf
         : "https://html.duckduckgo.com/html/?q={query}",
     dataDir: typeof sanitized.dataDir === "string" ? sanitized.dataDir : path.join(os.homedir(), APP_NAME),
     fullAccess: typeof sanitized.fullAccess === "boolean" ? sanitized.fullAccess : false,
+    efficientMode: typeof sanitized.efficientMode === "boolean" ? sanitized.efficientMode : false,
     debug: typeof sanitized.debug === "boolean" ? sanitized.debug : false,
   };
   return { config };

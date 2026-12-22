@@ -81,7 +81,7 @@ import {
 } from "./llm.js";
 import { limitToolName, sanitizeToolName, uniqueModelToolName } from "./mcp.js";
 import { writeDebugLog } from "./debugLog.js";
-import { buildSystemPrompt, discoverNestedInstructions, instructionPathKey } from "./prompt.js";
+import { applyEfficientModeToPrompt, buildSystemPrompt, discoverNestedInstructions, instructionPathKey } from "./prompt.js";
 import { SessionAttachmentLimitError, SessionNotFoundError, SessionStore, type CacheUsage, type PersistedSubagentState, type SessionSummary, type StoredCursor, type StoredSession, type TranscriptEntry } from "./sessionStore.js";
 import {
   MAX_ACP_TEXT_CHARS,
@@ -200,6 +200,8 @@ export interface AgentSession {
   model: string;
   reasoningEffort: ReasoningEffort;
   fullAccess?: boolean;
+  efficientMode?: boolean;
+  efficientModeInjected?: boolean;
   contextWindow?: number;
   maxOutputTokens?: number;
   compactionOutputCap?: { model: string; tokens: number };
@@ -588,6 +590,7 @@ function toStoredSession(session: AgentSession): StoredSession {
     model: session.model,
     reasoningEffort: session.reasoningEffort,
     ...(session.fullAccess === undefined ? {} : { fullAccess: session.fullAccess }),
+    ...(session.efficientMode === undefined ? {} : { efficientMode: session.efficientMode }),
     ...(session.historySummary === undefined
       ? {}
       : { historySummary: session.historySummary }),
@@ -727,12 +730,14 @@ export class HarnessCore {
     cwd: string,
     additionalDirectories: readonly string[] = [],
     clientSystemPrompt?: ClientSystemPrompt,
-    options?: { disabledTools?: readonly string[]; fullAccess?: boolean; subagentParentSessionId?: string; persist?: boolean },
+    options?: { disabledTools?: readonly string[]; fullAccess?: boolean; efficientMode?: boolean; subagentParentSessionId?: string; persist?: boolean },
   ): AgentSession {
     const debug = this.performanceLogger();
     const started = performance.now();
     debug?.(`Performance: session setup started roots=${1 + additionalDirectories.length}`);
     const fullAccess = options?.fullAccess ?? (this.config.fullAccess === true);
+    const efficientModeOverride = options?.efficientMode;
+    const effectiveEfficientMode = efficientModeOverride ?? (this.config.efficientMode === true);
     const workspaceStarted = performance.now();
     const workspace = new Workspace(cwd, additionalDirectories, {
       allowOutsideRoots: fullAccess,
@@ -750,6 +755,7 @@ export class HarnessCore {
       systemPrompt: buildSystemPrompt(workspace, clientSystemPrompt, {
         ...(disabledTools === undefined ? {} : { disabledTools }),
         fullAccess,
+        efficientMode: effectiveEfficientMode,
         debug,
         onInstructionPaths: (paths) => {
           instructionPaths = paths;
@@ -768,6 +774,8 @@ export class HarnessCore {
       model: this.config.model,
       reasoningEffort: this.config.reasoningEffort ?? "off",
       fullAccess,
+      ...(efficientModeOverride === undefined ? {} : { efficientMode: efficientModeOverride }),
+      efficientModeInjected: effectiveEfficientMode,
       ...(this.config.contextWindow === undefined
         ? {}
         : { contextWindow: this.config.contextWindow }),
@@ -812,6 +820,8 @@ export class HarnessCore {
         ? additionalDirectories
         : stored.additionalDirectories;
     const fullAccess = stored.fullAccess ?? (this.config.fullAccess === true);
+    const efficientModeOverride = stored.efficientMode;
+    const effectiveEfficientMode = efficientModeOverride ?? (this.config.efficientMode === true);
     const workspace = new Workspace(effectiveCwd, effectiveAdditional, {
       allowOutsideRoots: fullAccess,
     });
@@ -827,6 +837,7 @@ export class HarnessCore {
       workspace,
       systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, {
         fullAccess,
+        efficientMode: effectiveEfficientMode,
         debug: this.performanceLogger(),
         onInstructionPaths: (paths) => {
           instructionPaths = paths;
@@ -844,6 +855,8 @@ export class HarnessCore {
       reasoningEffort:
         parseReasoningEffort(stored.reasoningEffort) ?? this.config.reasoningEffort ?? "off",
       fullAccess,
+      ...(efficientModeOverride === undefined ? { efficientMode: undefined } : { efficientMode: efficientModeOverride }),
+      efficientModeInjected: effectiveEfficientMode,
       ...(this.config.contextWindow === undefined
         ? {}
         : { contextWindow: this.config.contextWindow }),
@@ -918,6 +931,8 @@ export class HarnessCore {
   ): AgentSession {
     const now = new Date().toISOString();
     const fullAccess = source.fullAccess === true;
+    const efficientModeOverride = source.efficientMode;
+    const effectiveEfficientMode = efficientModeOverride ?? (this.config.efficientMode === true);
     const workspace = new Workspace(
       cwd ?? source.cwd,
       additionalDirectories !== undefined
@@ -937,6 +952,7 @@ export class HarnessCore {
       workspace,
       systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, {
         fullAccess,
+        efficientMode: effectiveEfficientMode,
         debug: this.performanceLogger(),
         onInstructionPaths: (paths) => {
           instructionPaths = paths;
@@ -956,6 +972,8 @@ export class HarnessCore {
       model: source.model,
       reasoningEffort: source.reasoningEffort,
       fullAccess,
+      ...(efficientModeOverride === undefined ? {} : { efficientMode: efficientModeOverride }),
+      efficientModeInjected: effectiveEfficientMode,
       ...(source.contextWindow === undefined ? {} : { contextWindow: source.contextWindow }),
       ...(source.maxOutputTokens === undefined
         ? {}
@@ -1108,9 +1126,11 @@ export class HarnessCore {
     session.workspace.allowOutsideRoots = fullAccess;
     if (session.messages.length === 0) {
       session.fullAccessToggledMidSession = undefined;
+      const effectiveEfficientMode = this.effectiveEfficientMode(session);
       session.systemPrompt = buildSystemPrompt(session.workspace, session.clientSystemPrompt, {
         ...(session.disabledTools === undefined ? {} : { disabledTools: session.disabledTools }),
         fullAccess,
+        efficientMode: effectiveEfficientMode,
         debug: this.performanceLogger(),
         onInstructionPaths: (paths) => {
           session.instructionPaths = paths;
@@ -1119,6 +1139,7 @@ export class HarnessCore {
           session.discoveredSkills = skills;
         },
       });
+      session.efficientModeInjected = effectiveEfficientMode;
     } else {
       session.fullAccessToggledMidSession = true;
     }
@@ -1128,6 +1149,64 @@ export class HarnessCore {
     for (const entry of session.subagents?.values() ?? []) {
       this.setSessionFullAccess(entry.session, fullAccess);
     }
+  }
+
+  private effectiveEfficientMode(session: AgentSession): boolean {
+    return session.efficientMode ?? (this.config.efficientMode === true);
+  }
+
+  setSessionEfficientMode(session: AgentSession, efficientMode: boolean): void {
+    const updated = applyEfficientModeToPrompt(
+      session.systemPrompt,
+      efficientMode,
+      session.efficientModeInjected === true,
+    );
+    if (
+      session.efficientMode === efficientMode &&
+      session.systemPrompt === updated.systemPrompt &&
+      session.efficientModeInjected === updated.injected
+    ) {
+      return;
+    }
+    session.efficientMode = efficientMode;
+    session.systemPrompt = updated.systemPrompt;
+    session.efficientModeInjected = updated.injected;
+    for (const child of session.activeSubagents ?? []) {
+      this.setSessionEfficientMode(child, efficientMode);
+    }
+    for (const entry of session.subagents?.values() ?? []) {
+      this.setSessionEfficientMode(entry.session, efficientMode);
+    }
+  }
+
+  handleEfficientModeCommand(session: AgentSession, arg?: string): { changed: boolean; notice: string } {
+    const normalized = (arg ?? "").trim().toLowerCase();
+    const current = this.effectiveEfficientMode(session);
+    if (normalized === "status") {
+      return {
+        changed: false,
+        notice: `Efficient mode is currently ${current ? "enabled" : "disabled"}.`,
+      };
+    }
+    let next: boolean;
+    if (normalized.length === 0) {
+      next = !current;
+    } else if (normalized === "on" || normalized === "enable" || normalized === "true") {
+      next = true;
+    } else if (normalized === "off" || normalized === "disable" || normalized === "false") {
+      next = false;
+    } else {
+      return {
+        changed: false,
+        notice: "Usage: /efficient-mode [on|off|status]",
+      };
+    }
+    const previousOverride = session.efficientMode;
+    this.setSessionEfficientMode(session, next);
+    return {
+      changed: previousOverride !== next,
+      notice: `Efficient mode ${next ? "enabled" : "disabled"}.`,
+    };
   }
 
   async prompt(
@@ -1221,6 +1300,13 @@ export class HarnessCore {
         const branch = await this.branchSessionAsync(session, branchMatch[1]?.trim());
         const notice = `Created branch session ${branch.id}${branch.title === undefined ? "" : ` (${branch.title})`}.`;
         await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
+        await this.persistSessionAsync(session, host);
+        return "end_turn";
+      }
+      const efficientModeMatch = /^\/efficient-mode(?:\s+([\s\S]*))?$/u.exec(commandText);
+      if (efficientModeMatch !== null) {
+        const outcome = this.handleEfficientModeCommand(session, efficientModeMatch[1]);
+        await host.emit({ type: "message_delta", messageId: newId("msg"), text: outcome.notice });
         await this.persistSessionAsync(session, host);
         return "end_turn";
       }
@@ -4018,6 +4104,18 @@ export class HarnessCore {
     ];
     child.disabledTools = childDisabledTools;
     this.setSessionFullAccess(child, session.fullAccess === true);
+    if (session.efficientMode !== undefined) {
+      this.setSessionEfficientMode(child, session.efficientMode);
+    } else {
+      child.efficientMode = undefined;
+      const updated = applyEfficientModeToPrompt(
+        child.systemPrompt,
+        this.effectiveEfficientMode(session),
+        child.efficientModeInjected === true,
+      );
+      child.systemPrompt = updated.systemPrompt;
+      child.efficientModeInjected = updated.injected;
+    }
     child.model = session.model;
     child.reasoningEffort = session.reasoningEffort;
     if (session.contextWindow !== undefined) child.contextWindow = session.contextWindow;
@@ -4133,14 +4231,17 @@ export class HarnessCore {
       );
       if (loaded.subagentParentSessionId !== session.id) return undefined;
       this.syncChildFromParent(session, loaded);
+      const effectiveEfficientMode = this.effectiveEfficientMode(loaded);
       loaded.systemPrompt = buildSystemPrompt(loaded.workspace, session.clientSystemPrompt, {
         disabledTools: loaded.disabledTools,
         fullAccess: loaded.fullAccess === true,
+        efficientMode: effectiveEfficientMode,
         debug: this.performanceLogger(),
         onSkills: (skills) => {
           loaded.discoveredSkills = skills;
         },
       });
+      loaded.efficientModeInjected = effectiveEfficientMode;
       const fallbackTurns = loaded.transcript.filter((entry) => entry.role === "user").length;
       const restored = this.persistedStatusFromSaved(
         loaded.subagentState,
@@ -4812,6 +4913,7 @@ export class HarnessCore {
         {
           disabledTools: childDisabledTools,
           fullAccess: session.fullAccess === true,
+          ...(session.efficientMode === undefined ? {} : { efficientMode: session.efficientMode }),
           subagentParentSessionId: session.id,
         },
       );

@@ -560,7 +560,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       if (trimmed === "/help") {
         const customCommands = runtime.discoverCommands(session.workspace.roots);
         process.stderr.write(
-          "Commands: /help, /clear (fresh session), /model (show model and session), /usage (show token usage), /image FILE (queue an image for the next prompt), /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit\n" +
+          "Commands: /help, /clear (fresh session), /model (show model and session), /usage (show token usage), /efficient-mode [on|off|status], /image FILE (queue an image for the next prompt), /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit\n" +
             (customCommands.length > 0
               ? `Custom commands: ${customCommands.map((command) => `/${command.name}`).join(", ")}\n`
               : "") +
@@ -574,6 +574,13 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       }
       if (trimmed === "/redo") {
         process.stderr.write(`${core.redoSession(session)}\n`);
+        continue;
+      }
+      if (trimmed === "/efficient-mode" || trimmed.startsWith("/efficient-mode ")) {
+        const arg = trimmed.slice("/efficient-mode".length).trim();
+        const outcome = core.handleEfficientModeCommand(session, arg);
+        if (outcome.changed) core.persistSession(session);
+        process.stderr.write(`${outcome.notice}\n`);
         continue;
       }
       if (trimmed === "/branch" || trimmed.startsWith("/branch ")) {

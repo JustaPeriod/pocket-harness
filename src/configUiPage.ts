@@ -673,6 +673,16 @@ export function renderHtml(token: string): string {
     { key: "extraHeaders", label: "Extra Request Headers", type: "kv-map", keyPlaceholder: "Header name (e.g. X-Custom-Header)", valPlaceholder: "Header value (supports {sessionId}, {model})", addLabel: "Add header", help: "Additional HTTP headers merged into every request." },
   ];
 
+  const MODEL_GLOBAL_SETTINGS_FIELDS = [
+    {
+      key: "efficientMode",
+      label: "Efficient Mode",
+      type: "boolean",
+      defaultVal: false,
+      help: "Prepend a concise-thinking instruction as the first line of the system prompt to minimize thinking tokens and avoid over-deliberation. Can also be toggled per session with /efficient-mode.",
+    },
+  ];
+
   const MODEL_GLOBAL_FALLBACK_FIELDS = [
     { key: "contextWindow", label: "Global Context Window Override (tokens)", type: "number", placeholder: "Use per-model or provider value", help: "Only set this if you want to override the context window for every model." },
     { key: "maxTokens", label: "Global Max Output Tokens", type: "number", placeholder: "Use per-model or provider default", help: "Optional cap on output tokens applied to every model." },
@@ -1953,6 +1963,24 @@ export function renderHtml(token: string): string {
 
   function renderModelSettings() {
     const frag = document.createDocumentFragment();
+
+    // Global Settings card on top
+    const globalCard = document.createElement("section");
+    globalCard.className = "card";
+    const globalHeader = document.createElement("div");
+    globalHeader.className = "card-header";
+    globalHeader.innerHTML =
+      "<div><h2>Global Settings</h2>" +
+      "<p>Global model behavior settings applied across all models.</p></div>";
+    globalCard.appendChild(globalHeader);
+    const globalList = document.createElement("div");
+    globalList.className = "field-list";
+    for (const field of MODEL_GLOBAL_SETTINGS_FIELDS) {
+      globalList.appendChild(renderField(field));
+    }
+    globalCard.appendChild(globalList);
+    frag.appendChild(globalCard);
+
     const card = document.createElement("section");
     card.className = "card";
 
@@ -2294,6 +2322,13 @@ export function renderHtml(token: string): string {
           ...PROVIDER_SECTIONS,
           ...PROTOCOL_SECTIONS,
           ...SECTIONS,
+          {
+            id: "model-global-settings",
+            title: "Model Settings (Global Settings)",
+            description: "Global model behavior settings applied across all models.",
+            defaultOpen: true,
+            fields: MODEL_GLOBAL_SETTINGS_FIELDS,
+          },
           {
             id: "model-fallbacks",
             title: "Model Settings (Global Fallbacks)",
