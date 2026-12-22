@@ -19,14 +19,35 @@ test("JSON dataDir is honored, validated, and overridden by the environment", ()
     const script = `import { loadConfig } from ${JSON.stringify(pathToFileURL(path.join(dist, "config.js")).href)}; console.log(JSON.stringify(loadConfig()));`;
     const env = { ...process.env, HOME: home, USERPROFILE: home };
     delete env.POCKET_HARNESS_DATA_DIR;
+    delete env.POCKET_HARNESS_NO_CONFIG;
+    delete env.POCKET_HARNESS_API_STYLE;
+    delete env.POCKET_HARNESS_MODEL;
     const run = (override = {}) => {
       const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...env, ...override }, encoding: "utf8" });
       assert.equal(result.status, 0, result.stderr);
       return JSON.parse(result.stdout);
     };
-    fs.writeFileSync(path.join(root, "config.json"), JSON.stringify({ dataDir: "chosen-data" }));
+    fs.writeFileSync(path.join(root, "config.json"), JSON.stringify({ dataDir: "chosen-data", apiStyle: "responses", model: "file-model" }));
     assert.equal(run().config.dataDir, path.join(home, "chosen-data"));
+    assert.equal(run().config.apiStyle, "responses");
     assert.equal(run({ POCKET_HARNESS_DATA_DIR: path.join(root, "override") }).config.dataDir, path.join(root, "override"));
+
+    const skipped = run({ POCKET_HARNESS_NO_CONFIG: "1" });
+    assert.deepEqual(skipped.sources, []);
+    assert.equal(skipped.config.apiStyle, "chat");
+    assert.notEqual(skipped.config.model, "file-model");
+    assert.equal(skipped.config.dataDir, path.join(home, "pocket-harness"));
+
+    const invalidNoConfig = run({ POCKET_HARNESS_NO_CONFIG: "maybe" });
+    assert.ok(invalidNoConfig.issues.some((issue) => issue.includes("POCKET_HARNESS_NO_CONFIG")));
+
+    const programmaticScript = `import { loadConfig } from ${JSON.stringify(pathToFileURL(path.join(dist, "config.js")).href)}; console.log(JSON.stringify(loadConfig({ noConfig: true })));`;
+    const programmaticResult = spawnSync(process.execPath, ["--input-type=module", "-e", programmaticScript], { env, encoding: "utf8" });
+    assert.equal(programmaticResult.status, 0, programmaticResult.stderr);
+    const programmatic = JSON.parse(programmaticResult.stdout);
+    assert.deepEqual(programmatic.sources, []);
+    assert.equal(programmatic.config.apiStyle, "chat");
+
     fs.writeFileSync(path.join(root, "config.json"), JSON.stringify({ dataDir: 123 }));
     assert.ok(run().issues.some((issue) => issue.includes("POCKET_HARNESS_DATA_DIR must be a string")));
 

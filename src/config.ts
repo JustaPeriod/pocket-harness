@@ -627,15 +627,36 @@ export function shouldUseResponsesChaining(
   return config.responsesPreviousResponseId === true;
 }
 
-export function loadConfig(): LoadedConfig {
+export interface LoadConfigOptions {
+  noConfig?: boolean;
+}
+
+export function isNoConfigEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.POCKET_HARNESS_NO_CONFIG;
+  return raw !== undefined && raw.trim().length > 0 && parseBoolean(raw) === true;
+}
+
+export function loadConfig(options?: LoadConfigOptions): LoadedConfig {
   const sources: string[] = [];
   const issues: string[] = [];
   const warnings: string[] = [];
 
-  const raw: Record<string, unknown> = {
-    ...readJsonObject(path.join(USER_HOME_DIR, "config.json"), sources, issues),
-    ...readJsonObject(path.join(PROJECT_ROOT, "config.json"), sources, issues),
-  };
+  const noConfigRaw = process.env.POCKET_HARNESS_NO_CONFIG;
+  let noConfigEnv: boolean | undefined;
+  if (noConfigRaw !== undefined && noConfigRaw.trim().length > 0) {
+    noConfigEnv = parseBoolean(noConfigRaw);
+    if (noConfigEnv === undefined) {
+      issues.push("POCKET_HARNESS_NO_CONFIG must be true or false.");
+    }
+  }
+  const skipConfigFiles = options?.noConfig === true || noConfigEnv === true;
+
+  const raw: Record<string, unknown> = skipConfigFiles
+    ? {}
+    : {
+        ...readJsonObject(path.join(USER_HOME_DIR, "config.json"), sources, issues),
+        ...readJsonObject(path.join(PROJECT_ROOT, "config.json"), sources, issues),
+      };
 
   const dataDirInput = pickString("dataDir", raw, issues) ?? path.join(os.homedir(), APP_NAME);
   const dataDir = path.isAbsolute(dataDirInput)

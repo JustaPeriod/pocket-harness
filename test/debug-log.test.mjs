@@ -16,6 +16,7 @@ function runAcp(dataDir, debug) {
   return spawnSync(process.execPath, [cli, "acp"], {
     env: {
       ...process.env,
+      POCKET_HARNESS_NO_CONFIG: "1",
       POCKET_HARNESS_DATA_DIR: dataDir,
       POCKET_HARNESS_DEBUG: String(debug),
       POCKET_HARNESS_BASE_URL: "http://127.0.0.1:1/v1",
@@ -80,7 +81,7 @@ test("CLI debug output is saved and a file error does not interrupt the host", (
 test("ACP startup and session operation timings cover successful and failed requests", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-perf-"));
   const child = spawn(process.execPath, [cli, "acp"], {
-    env: { ...process.env, POCKET_HARNESS_DATA_DIR: dir, POCKET_HARNESS_DEBUG: "true", POCKET_HARNESS_BASE_URL: "http://127.0.0.1:1/v1", POCKET_HARNESS_API_KEY: "test", POCKET_HARNESS_MODEL: "test-model" },
+    env: { ...process.env, POCKET_HARNESS_NO_CONFIG: "1", POCKET_HARNESS_DATA_DIR: dir, POCKET_HARNESS_DEBUG: "true", POCKET_HARNESS_BASE_URL: "http://127.0.0.1:1/v1", POCKET_HARNESS_API_KEY: "test", POCKET_HARNESS_MODEL: "test-model" },
     stdio: ["pipe", "pipe", "pipe"],
   });
   child.stderr.resume();

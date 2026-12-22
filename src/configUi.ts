@@ -13,6 +13,7 @@ import {
   MAX_TIMER_DELAY_MS,
   REASONING_EFFORTS,
   buildChildEnv,
+  isNoConfigEnv,
   parseApiStyle,
   parseCompactionEffortSetting,
   parseModelReasoningEffort,
@@ -64,6 +65,7 @@ interface FieldOverrideInfo {
 interface ConfigStateResponse {
   appTitle: string;
   version: string;
+  noConfig: boolean;
   defaultScope: ConfigScope;
   scopes: {
     personal: { path: string; exists: boolean; revision: string; values: Record<string, unknown> };
@@ -1154,6 +1156,12 @@ async function buildState(
   if (personalJsonFile.issue) issues.push(personalJsonFile.issue);
   if (projectJsonFile.issue) issues.push(projectJsonFile.issue);
 
+  const skipSavedFiles = isNoConfigEnv(env);
+  if (skipSavedFiles) {
+    warnings.push(
+      "Clean-slate mode (--no-config / POCKET_HARNESS_NO_CONFIG) is active: saved config files are ignored by this run and by connection tests.",
+    );
+  }
   const effective: Record<string, unknown> = {};
   const sources: Record<string, FieldOverrideInfo> = {};
 
@@ -1161,8 +1169,8 @@ async function buildState(
     const resolved = resolveRawKeyValue(
       key,
       env,
-      projectJsonFile.data,
-      personalJsonFile.data,
+      skipSavedFiles ? {} : projectJsonFile.data,
+      skipSavedFiles ? {} : personalJsonFile.data,
     );
     sources[key] = resolved.info;
     if (resolved.value !== undefined) {
@@ -1202,6 +1210,7 @@ async function buildState(
   return {
     appTitle: APP_TITLE,
     version: VERSION,
+    noConfig: skipSavedFiles,
     defaultScope,
     scopes: {
       personal: {
@@ -1572,10 +1581,36 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
           sendJson(response, 400, { error: errors.join(" ") });
           return;
         }
+        const skipSavedFiles = isNoConfigEnv(env);
         const personalJsonFile = readJsonFile(path.join(userDir, "config.json"));
         const projectJsonFile = readJsonFile(path.join(projectDir, "config.json"));
-        const effectivePersonal = body.scope === "personal" ? sanitized : personalJsonFile.data;
-        const effectiveProject = body.scope === "project" ? sanitized : projectJsonFile.data;
+        let effectiveDraft = sanitized;
+        if (skipSavedFiles) {
+          const savedScopeData =
+            body.scope === "personal" ? personalJsonFile.data : projectJsonFile.data;
+          effectiveDraft = {};
+          for (const [key, value] of Object.entries(sanitized)) {
+            if (
+              Object.hasOwn(savedScopeData, key) &&
+              JSON.stringify(value) === JSON.stringify(savedScopeData[key])
+            ) {
+              continue;
+            }
+            effectiveDraft[key] = value;
+          }
+        }
+        const effectivePersonal =
+          body.scope === "personal"
+            ? effectiveDraft
+            : skipSavedFiles
+              ? {}
+              : personalJsonFile.data;
+        const effectiveProject =
+          body.scope === "project"
+            ? effectiveDraft
+            : skipSavedFiles
+              ? {}
+              : projectJsonFile.data;
         const candidateConfig: Record<string, unknown> = {};
         for (const key of ALL_CONFIG_KEYS) {
           const resolved = resolveRawKeyValue(

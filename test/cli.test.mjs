@@ -210,7 +210,7 @@ function runCli(args, environment) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [CLI, ...args], {
       cwd: ROOT,
-      env: { ...process.env, ...environment },
+      env: { ...process.env, POCKET_HARNESS_NO_CONFIG: "1", ...environment },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -447,5 +447,41 @@ test("CLI lists and resumes sessions, attaches images, and declines questions wi
     await model.close();
     fs.rmSync(workspace, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("CLI --no-config skips saved config files while still honoring environment overrides", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cli-noconfig-"));
+  try {
+    const configDir = path.join(home, ".pocket-harness");
+    fs.mkdirSync(configDir, { recursive: true });
+    const personalConfigPath = path.join(configDir, "config.json");
+    fs.writeFileSync(
+      personalConfigPath,
+      JSON.stringify({ apiStyle: "responses", model: "personal-saved-model" }),
+    );
+    const baseEnv = {
+      POCKET_HARNESS_NO_CONFIG: "0",
+      POCKET_HARNESS_API_STYLE: "",
+      POCKET_HARNESS_MODEL: "",
+      HOME: home,
+      USERPROFILE: home,
+      POCKET_HARNESS_BASE_URL: "http://127.0.0.1:1/v1",
+      POCKET_HARNESS_API_KEY: "test-key",
+    };
+    const withConfig = await runCli(["doctor"], baseEnv);
+    assert.equal(withConfig.code, 0, withConfig.stderr);
+    assert.ok(withConfig.stdout.includes(personalConfigPath));
+
+    const withoutConfig = await runCli(["doctor", "--no-config"], {
+      ...baseEnv,
+      POCKET_HARNESS_MODEL: "env-override-model",
+    });
+    assert.equal(withoutConfig.code, 0, withoutConfig.stderr);
+    assert.match(withoutConfig.stdout, /config sources:\s+\(none\)/);
+    assert.match(withoutConfig.stdout, /apiStyle:\s+chat/);
+    assert.match(withoutConfig.stdout, /model:\s+env-override-model/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });

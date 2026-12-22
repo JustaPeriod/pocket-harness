@@ -524,6 +524,7 @@ test("CLI shows token summary after replies, in /usage, and in /sessions and ses
     },
   ]);
   const env = {
+    POCKET_HARNESS_NO_CONFIG: "1",
     POCKET_HARNESS_BASE_URL: server.baseUrl,
     POCKET_HARNESS_API_KEY: "test-key",
     POCKET_HARNESS_MODEL: "fake-model",

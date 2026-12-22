@@ -2387,12 +2387,28 @@ export function renderHtml(token: string): string {
     if (src && src.source === "env") {
       return serverState.effective[key];
     }
+    if (serverState.noConfig) {
+      return undefined;
+    }
     if (activeScope === "personal") {
       const proj = serverState.scopes.project.values || {};
       return proj[key] !== undefined ? proj[key] : undefined;
     }
     const pers = serverState.scopes.personal.values || {};
     return pers[key] !== undefined ? pers[key] : undefined;
+  }
+
+  function getTestDraft() {
+    if (!serverState || !serverState.noConfig) return draft;
+    const saved = getScopeValues();
+    const filtered = {};
+    for (const [key, value] of Object.entries(draft)) {
+      if (Object.prototype.hasOwnProperty.call(saved, key) && JSON.stringify(value) === JSON.stringify(saved[key])) {
+        continue;
+      }
+      filtered[key] = value;
+    }
+    return filtered;
   }
 
   function getKnownModelSuggestions() {
@@ -3322,7 +3338,7 @@ export function renderHtml(token: string): string {
     try {
       const res = await api("/api/test-connection", {
         method: "POST",
-        body: JSON.stringify({ scope: activeScope, draft }),
+        body: JSON.stringify({ scope: activeScope, draft: getTestDraft() }),
       });
       fetchedModels = res.models || [];
       const enrichNote =
@@ -3370,7 +3386,7 @@ export function renderHtml(token: string): string {
     try {
       const res = await api("/api/test-model", {
         method: "POST",
-        body: JSON.stringify({ scope: activeScope, draft }),
+        body: JSON.stringify({ scope: activeScope, draft: getTestDraft() }),
       });
       const preview = res.replyPreview ? ' ("' + res.replyPreview + '")' : "";
       lastTestStatus = {

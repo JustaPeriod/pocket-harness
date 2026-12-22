@@ -688,6 +688,7 @@ function t3InitializeParams() {
 
 function serverEnvironment(baseUrl, dataDir) {
   return {
+    POCKET_HARNESS_NO_CONFIG: "1",
     POCKET_HARNESS_BASE_URL: baseUrl,
     POCKET_HARNESS_API_KEY: "test-key",
     POCKET_HARNESS_MODEL: "fake-model",

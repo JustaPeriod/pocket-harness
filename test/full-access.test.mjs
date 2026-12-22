@@ -490,6 +490,7 @@ test("POCKET_HARNESS_FULL_ACCESS env var and CLI --full-access work end to end",
         {
           env: {
             ...process.env,
+            POCKET_HARNESS_NO_CONFIG: "1",
             POCKET_HARNESS_BASE_URL: model.baseUrl,
             POCKET_HARNESS_API_KEY: "test-key",
             POCKET_HARNESS_MODEL: "fake-model",

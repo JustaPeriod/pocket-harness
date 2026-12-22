@@ -46,7 +46,7 @@ test("performance logging records model and tool timings without prompt or tool 
   try {
     const messages = [];
     const host = { emit: async () => {}, requestPermission: async () => "allow", debug: (message) => { messages.push(message); writeDebugLog(dir, message, "test"); } };
-    const config = { ...loadConfig().config, baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", model: "fake", dataDir: dir, debug: true, autoCompact: false, precomputeCompaction: false };
+    const config = { ...loadConfig({ noConfig: true }).config, baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", model: "fake", dataDir: dir, debug: true, autoCompact: false, precomputeCompaction: false };
     const core = new HarnessCore(config, new SessionStore(dir));
     const session = core.newSession(dir);
     assert.equal(await core.prompt(session, { text: "private prompt text" }, host, new AbortController().signal), "end_turn");

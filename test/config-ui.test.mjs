@@ -1173,7 +1173,7 @@ test("/config slash command starts, reuses, and closes the config UI server even
   const dirs = makeTempDirs();
   const dataDir = path.join(dirs.base, "data");
   const store = new SessionStore(dataDir);
-  const baseConfig = loadConfig({ env: {}, projectDir: dirs.projectDir, userDir: dirs.userDir }).config;
+  const baseConfig = loadConfig({ noConfig: true }).config;
   const core = new HarnessCore({ ...baseConfig, dataDir, baseUrl: "", apiKey: "", model: "" }, store);
   const session = core.newSession(dirs.projectDir, [], undefined, { persist: false });
   const texts = [];
@@ -1248,7 +1248,7 @@ test("config UI with allowSaveWhileRunning allows saving while an ACP agent is r
   const release = await registerRunningAgent("acp", dirs.projectDir, runningDir);
   const dataDir = path.join(dirs.base, "data");
   const store = new SessionStore(dataDir);
-  const initialConfig = loadConfig({ env: {}, projectDir: dirs.projectDir, userDir: dirs.userDir }).config;
+  const initialConfig = loadConfig({ noConfig: true }).config;
   let catalogInvalidated = 0;
   const fakeCatalog = {
     async ensureLoaded() { return []; },
@@ -1363,6 +1363,66 @@ test("config UI ties Responses API storage and chaining to one boolean toggle de
     assert.equal(onDisk.responsesPreviousResponseId, true);
   } finally {
     await server.close();
+    dirs.cleanup();
+  }
+});
+
+test("config UI connection test does not merge saved credentials when POCKET_HARNESS_NO_CONFIG=1", async () => {
+  const dirs = makeTempDirs();
+  fs.writeFileSync(
+    path.join(dirs.userDir, "config.json"),
+    JSON.stringify({ apiKey: "secret-personal-key" }, null, 2),
+  );
+  const seenAuth = [];
+  const fakeEndpoint = http.createServer((req, res) => {
+    seenAuth.push(req.headers.authorization ?? null);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: "m1" }] }));
+  });
+  await new Promise((resolve) => fakeEndpoint.listen(0, "127.0.0.1", resolve));
+  const port = fakeEndpoint.address().port;
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {
+      POCKET_HARNESS_NO_CONFIG: "1",
+      POCKET_HARNESS_BASE_URL: `http://127.0.0.1:${port}/v1`,
+    },
+    runningAgentsDir: dirs.runningDir,
+  });
+  try {
+    const stateRes = await apiFetch(server, "/api/config");
+    assert.equal(stateRes.status, 200);
+    assert.equal(stateRes.body.noConfig, true);
+    assert.equal(stateRes.body.effective.apiKey, undefined);
+    assert.ok(
+      stateRes.body.warnings.some((warning) => /clean-slate/i.test(warning)),
+      `expected clean-slate warning, got: ${JSON.stringify(stateRes.body.warnings)}`,
+    );
+
+    const projectRes = await apiFetch(server, "/api/test-connection", {
+      method: "POST",
+      body: JSON.stringify({ scope: "project", draft: {} }),
+    });
+    assert.equal(projectRes.status, 200);
+
+    // Even if a preloaded saved personal key is sent in the draft, clean-slate mode strips it.
+    const preloadedPersonalRes = await apiFetch(server, "/api/test-connection", {
+      method: "POST",
+      body: JSON.stringify({ scope: "personal", draft: { apiKey: "secret-personal-key" } }),
+    });
+    assert.equal(preloadedPersonalRes.status, 200);
+
+    // A freshly entered key not matching the saved file is still allowed for explicit testing.
+    const freshKeyRes = await apiFetch(server, "/api/test-connection", {
+      method: "POST",
+      body: JSON.stringify({ scope: "personal", draft: { apiKey: "fresh-explicit-key" } }),
+    });
+    assert.equal(freshKeyRes.status, 200);
+    assert.deepEqual(seenAuth, [null, null, "Bearer fresh-explicit-key"]);
+  } finally {
+    await server.close();
+    await new Promise((resolve) => fakeEndpoint.close(resolve));
     dirs.cleanup();
   }
 });

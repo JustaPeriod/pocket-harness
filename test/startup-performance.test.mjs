@@ -57,7 +57,7 @@ test("session setup reports a failed initial save and keeps the error", () => {
     const dataDir = path.join(root, "data");
     const workspace = path.join(root, "workspace");
     fs.mkdirSync(workspace);
-    const config = { ...loadConfig().config, debug: true, dataDir };
+    const config = { ...loadConfig({ noConfig: true }).config, debug: true, dataDir };
     const core = new HarnessCore(config, { save() { throw new Error("save failure"); } });
     assert.throws(() => core.newSession(workspace), /save failure/u);
     const log = fs.readFileSync(path.join(dataDir, "debug.log"), "utf8");
@@ -82,7 +82,7 @@ test("newSession skips saving when persist is false and reuses discovered skills
       "---\nname: fast-check\ndescription: Run fast check\n---\nInstructions.\n",
     );
     let saves = 0;
-    const config = { ...loadConfig().config, debug: false, dataDir };
+    const config = { ...loadConfig({ noConfig: true }).config, debug: false, dataDir };
     const core = new HarnessCore(config, { save() { saves += 1; } });
 
     const deferred = core.newSession(workspace, [], undefined, { persist: false });
@@ -163,7 +163,7 @@ test("ACP session/new overlaps model catalog grace wait with MCP connection", as
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   const baseConfig = {
-    ...loadConfig().config,
+    ...loadConfig({ noConfig: true }).config,
     apiStyle: "chat",
     baseUrl: `${baseUrl}/v1`,
     apiKey: "test",
@@ -327,7 +327,7 @@ test("ACP session/list caches realpath lookups per call and session/load coalesc
   const toAgent = new TransformStream();
   const toClient = new TransformStream();
   const { app, close } = createAcpApp({
-    ...loadConfig().config,
+    ...loadConfig({ noConfig: true }).config,
     apiStyle: "chat",
     baseUrl: "http://127.0.0.1:1/v1",
     apiKey: "test",

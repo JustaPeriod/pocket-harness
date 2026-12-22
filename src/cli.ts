@@ -27,6 +27,7 @@ interface CliOptions {
   prompt?: string;
   images: string[];
   resume?: string;
+  noConfig?: boolean;
   noOpen?: boolean;
   port?: number;
 }
@@ -73,6 +74,7 @@ Interactive commands:
 Config:
   POCKET_HARNESS_BASE_URL, POCKET_HARNESS_API_KEY, POCKET_HARNESS_MODEL
   Read from the environment, <harness>/config.json, or ~/.pocket-harness/config.json.
+  Pass --no-config (or set POCKET_HARNESS_NO_CONFIG=1) to ignore saved config files.
   Run "pocket-harness config" to edit settings in your browser.
 `;
 
@@ -84,6 +86,7 @@ function parseArgs(argv: string[]): CliOptions {
   let archived: CliOptions["archived"] = "exclude";
   let command: CliOptions["command"] | undefined;
   let resume: string | undefined;
+  let noConfig = false;
   let noOpen = false;
   let port: number | undefined;
   const promptParts: string[] = [];
@@ -195,6 +198,10 @@ function parseArgs(argv: string[]): CliOptions {
       cwdExplicit = true;
       continue;
     }
+    if (arg === "--no-config") {
+      noConfig = true;
+      continue;
+    }
     if (arg === "--no-open") {
       noOpen = true;
       continue;
@@ -247,6 +254,7 @@ function parseArgs(argv: string[]): CliOptions {
     archived,
     images,
     ...(resume === undefined ? {} : { resume }),
+    ...(noConfig ? { noConfig: true } : {}),
     ...(noOpen ? { noOpen: true } : {}),
     ...(port === undefined ? {} : { port }),
   };
@@ -785,6 +793,9 @@ async function main(): Promise<void> {
   if (options.command === "version") {
     process.stdout.write(`${VERSION}\n`);
     return;
+  }
+  if (options.noConfig) {
+    process.env.POCKET_HARNESS_NO_CONFIG = "1";
   }
   if (options.command === "config") {
     const { runConfigUi } = await import("./configUi.js");

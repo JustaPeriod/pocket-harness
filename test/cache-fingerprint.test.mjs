@@ -18,7 +18,7 @@ test("request fingerprints identify changed prefixes without logging their conte
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
-    const config = { ...loadConfig().config, baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", apiKeyQueryParam: undefined, extraHeaders: {}, dataDir: dir, debug: true, requestRetries: 0 };
+    const config = { ...loadConfig({ noConfig: true }).config, baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", apiKeyQueryParam: undefined, extraHeaders: {}, dataDir: dir, debug: true, requestRetries: 0 };
     const original = Array.from({ length: 128 }, (_, i) => ({ role: "user", content: `private-history-${i}` }));
     const tools = [{ type: "function", function: { name: "lookup", description: "private-tool-description", parameters: { type: "object", properties: {} } } }];
     const request = (messages, definitions = tools) => streamChatCompletion(config, messages, definitions, AbortSignal.timeout(5000), () => {});
@@ -55,7 +55,7 @@ test("responses requests fingerprint instructions separately from input", async 
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
-    const config = { ...loadConfig().config, apiStyle: "responses", baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", apiKeyQueryParam: undefined, extraHeaders: {}, dataDir: dir, debug: true, requestRetries: 0 };
+    const config = { ...loadConfig({ noConfig: true }).config, apiStyle: "responses", baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", apiKeyQueryParam: undefined, extraHeaders: {}, dataDir: dir, debug: true, requestRetries: 0 };
     for (const text of ["private instructions", "changed instructions"]) {
       await streamChatCompletion(config, [{ role: "system", content: text }, { role: "user", content: "private question" }], [], AbortSignal.timeout(5000), () => {});
     }

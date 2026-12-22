@@ -20,7 +20,7 @@ test("tool stream timing is logged before completion without exposing arguments"
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
-    const config = { ...loadConfig().config, baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", apiKeyQueryParam: undefined, extraHeaders: {}, dataDir: dir, debug: true, requestRetries: 0 };
+    const config = { ...loadConfig({ noConfig: true }).config, baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", apiKeyQueryParam: undefined, extraHeaders: {}, dataDir: dir, debug: true, requestRetries: 0 };
     let settled = false;
     const result = streamChatCompletion(config, [{ role: "user", content: "test" }], [], AbortSignal.timeout(5000), () => {}).finally(() => { settled = true; });
     const logFile = path.join(dir, "debug.log");
@@ -57,7 +57,7 @@ test("silent streams report progress before receiving a body", { timeout: 25_000
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
-    const config = { ...loadConfig().config, baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", apiKeyQueryParam: undefined, extraHeaders: {}, dataDir: dir, debug: true, requestRetries: 0 };
+    const config = { ...loadConfig({ noConfig: true }).config, baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", apiKeyQueryParam: undefined, extraHeaders: {}, dataDir: dir, debug: true, requestRetries: 0 };
     let settled = false;
     const result = streamChatCompletion(config, [{ role: "user", content: "test" }], [], AbortSignal.timeout(22_000), () => {}).finally(() => { settled = true; });
     const logFile = path.join(dir, "debug.log");

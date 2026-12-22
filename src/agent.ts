@@ -11,6 +11,7 @@ import {
 } from "./compaction.js";
 import {
   configIssues,
+  isNoConfigEnv,
   loadConfig,
   parseReasoningEffort,
   shouldUseResponsesChaining,
@@ -1329,7 +1330,10 @@ export class HarnessCore {
         : opened
           ? " (opened in your browser)."
           : " (open this URL in your browser).") +
-      " Saved changes apply to new sessions (running sessions keep their current settings; changing dataDir requires a restart). Click 'Close helper' in the page or run /config close when finished."
+      (isNoConfigEnv()
+        ? " Saved changes will not apply in this run because clean-slate mode (--no-config / POCKET_HARNESS_NO_CONFIG) is active; restart normally to use them."
+        : " Saved changes apply to new sessions (running sessions keep their current settings; changing dataDir requires a restart).") +
+      " Click 'Close helper' in the page or run /config close when finished."
     );
   }
 
