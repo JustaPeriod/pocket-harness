@@ -18,7 +18,7 @@ test("request fingerprints identify changed prefixes without logging their conte
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
-    const config = { ...loadConfig({ noConfig: true }).config, baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", apiKeyQueryParam: undefined, extraHeaders: {}, dataDir: dir, debug: true, requestRetries: 0 };
+    const config = { ...loadConfig({ noConfig: true }).config, baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", apiKeyQueryParam: undefined, extraHeaders: {}, dataDir: dir, debug: false, sessionsLog: true, requestRetries: 0 };
     const original = Array.from({ length: 128 }, (_, i) => ({ role: "user", content: `private-history-${i}` }));
     const tools = [{ type: "function", function: { name: "lookup", description: "private-tool-description", parameters: { type: "object", properties: {} } } }];
     const request = (messages, definitions = tools) => streamChatCompletion(config, messages, definitions, AbortSignal.timeout(5000), () => {});
@@ -26,7 +26,8 @@ test("request fingerprints identify changed prefixes without logging their conte
     await request([...original, { role: "user", content: "new message" }]);
     const edited = original.map((message, index) => index === 10 ? { ...message, content: "edited history" } : message);
     await request(edited, [{ ...tools[0], function: { ...tools[0].function, description: "changed" } }]);
-    const log = fs.readFileSync(path.join(dir, "debug.log"), "utf8");
+    const log = fs.readFileSync(path.join(dir, "sessions.log"), "utf8");
+    assert.equal(fs.existsSync(path.join(dir, "debug.log")), false);
     const lines = log.split(/\r?\n/u).filter((line) => line.includes("model request fingerprints"));
     assert.equal(lines.length, 3);
     const field = (line, name) => new RegExp(`${name}=([^ ]+)`, "u").exec(line)?.[1];
@@ -55,11 +56,12 @@ test("responses requests fingerprint instructions separately from input", async 
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
-    const config = { ...loadConfig({ noConfig: true }).config, apiStyle: "responses", baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", apiKeyQueryParam: undefined, extraHeaders: {}, dataDir: dir, debug: true, requestRetries: 0 };
+    const config = { ...loadConfig({ noConfig: true }).config, apiStyle: "responses", baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", apiKeyQueryParam: undefined, extraHeaders: {}, dataDir: dir, debug: false, sessionsLog: true, requestRetries: 0 };
     for (const text of ["private instructions", "changed instructions"]) {
       await streamChatCompletion(config, [{ role: "system", content: text }, { role: "user", content: "private question" }], [], AbortSignal.timeout(5000), () => {});
     }
-    const log = fs.readFileSync(path.join(dir, "debug.log"), "utf8");
+    const log = fs.readFileSync(path.join(dir, "sessions.log"), "utf8");
+    assert.equal(fs.existsSync(path.join(dir, "debug.log")), false);
     const lines = log.split(/\r?\n/u).filter((line) => line.includes("model request fingerprints"));
     assert.equal(lines.length, 2);
     const field = (line, name) => new RegExp(`${name}=([^ ]+)`, "u").exec(line)?.[1];

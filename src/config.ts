@@ -116,7 +116,9 @@ export interface HarnessConfig {
   fullAccess?: boolean;
   efficientMode?: boolean;
   debug: boolean;
+  sessionsLog: boolean;
   sessionId?: string;
+  logSessionId?: string;
   previousResponseId?: string;
   sendPromptCacheKey?: boolean;
   includeEncryptedReasoning?: boolean;
@@ -765,6 +767,7 @@ export function loadConfig(options?: LoadConfigOptions): LoadedConfig {
     fullAccess: pickBoolean("fullAccess", raw, issues) ?? false,
     efficientMode: pickBoolean("efficientMode", raw, issues) ?? false,
     debug: pickBoolean("debug", raw, issues) ?? false,
+    sessionsLog: pickBoolean("sessionsLog", raw, issues) ?? false,
   };
 
   if (parsed.baseUrl.length === 0) {
@@ -866,6 +869,7 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `fullAccess:         ${config.fullAccess === true}`,
     `efficientMode:      ${config.efficientMode === true}`,
     `debug:              ${config.debug}`,
+    `sessionsLog:        ${config.sessionsLog}`,
     `config sources:     ${loaded.sources.length > 0 ? loaded.sources.join(", ") : "(none)"}`,
   ];
   if (loaded.issues.length > 0) {

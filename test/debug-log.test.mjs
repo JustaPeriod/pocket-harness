@@ -62,16 +62,15 @@ test("CLI debug output is saved and a file error does not interrupt the host", (
     const host = new CliHost("model", false, { debug: true, dataDir: root });
     host.debug("first note");
     host.debug("second note");
-    assert.match(fs.readFileSync(path.join(root, "debug.log"), "utf8"), /first note[\s\S]*second note/u);
+    assert.match(fs.readFileSync(path.join(root, "sessions.log"), "utf8"), /first note[\s\S]*second note/u);
     const disabled = new CliHost("model", false, { debug: false, dataDir: root });
     disabled.debug("should not be saved");
-    assert.doesNotMatch(fs.readFileSync(path.join(root, "debug.log"), "utf8"), /should not be saved/u);
+    assert.doesNotMatch(fs.readFileSync(path.join(root, "sessions.log"), "utf8"), /should not be saved/u);
     const invalidDir = path.join(root, "not-a-directory");
     fs.writeFileSync(invalidDir, "file");
     const failing = new CliHost("model", false, { debug: true, dataDir: invalidDir });
     assert.doesNotThrow(() => failing.debug("failure path"));
-    assert.match(stderr, /Could not write debug log/);
-    assert.match(stderr, /failure path/);
+    assert.match(stderr, /Could not write sessions log/);
   } finally {
     process.stderr.write = originalWrite;
     fs.rmSync(root, { recursive: true, force: true });
@@ -81,7 +80,7 @@ test("CLI debug output is saved and a file error does not interrupt the host", (
 test("ACP startup and session operation timings cover successful and failed requests", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-perf-"));
   const child = spawn(process.execPath, [cli, "acp"], {
-    env: { ...process.env, POCKET_HARNESS_NO_CONFIG: "1", POCKET_HARNESS_DATA_DIR: dir, POCKET_HARNESS_DEBUG: "true", POCKET_HARNESS_BASE_URL: "http://127.0.0.1:1/v1", POCKET_HARNESS_API_KEY: "test", POCKET_HARNESS_MODEL: "test-model" },
+    env: { ...process.env, POCKET_HARNESS_NO_CONFIG: "1", POCKET_HARNESS_DATA_DIR: dir, POCKET_HARNESS_DEBUG: "true", POCKET_HARNESS_SESSIONS_LOG: "true", POCKET_HARNESS_BASE_URL: "http://127.0.0.1:1/v1", POCKET_HARNESS_API_KEY: "test", POCKET_HARNESS_MODEL: "test-model" },
     stdio: ["pipe", "pipe", "pipe"],
   });
   child.stderr.resume();
@@ -109,6 +108,7 @@ test("ACP startup and session operation timings cover successful and failed requ
     assert.ok((await request("session/resume", { sessionId: created.result.sessionId, cwd: dir, mcpServers: [] })).result);
     assert.ok((await request("session/new", { cwd: "relative", mcpServers: [] })).error);
     const log = fs.readFileSync(path.join(dir, "debug.log"), "utf8");
+    const sessionsLog = fs.readFileSync(path.join(dir, "sessions.log"), "utf8");
     assert.match(log, /Performance: startup mode=acp registration_ms=\d+ config_ms=\d+ process_uptime_ms=\d+/u);
     assert.match(log, /Performance: ACP server ready process_uptime_ms=\d+/u);
     assert.match(log, /Performance: ACP initialize handler duration_ms=\d+/u);
@@ -116,8 +116,8 @@ test("ACP startup and session operation timings cover successful and failed requ
     assert.match(log, /Performance: ACP session\/new finished status=failed duration_ms=\d+/u);
     assert.match(log, /Performance: ACP MCP connect .*status=completed duration_ms=\d+/u);
     assert.match(log, /Performance: ACP model catalog .*status=completed duration_ms=\d+/u);
-    assert.match(log, /Performance: instruction discovery finished directories=\d+ files=\d+ duration_ms=\d+/u);
-    assert.match(log, /Performance: session setup finished .*duration_ms=\d+/u);
+    assert.match(sessionsLog, /Performance: instruction discovery finished directories=\d+ files=\d+ duration_ms=\d+/u);
+    assert.match(sessionsLog, /Performance: session setup finished .*duration_ms=\d+/u);
     assert.match(log, /Performance: model catalog fetch finished source=fallback .*duration_ms=\d+/u);
     assert.match(log, /Performance: ACP model catalog result .*source=fallback/u);
     assert.match(log, /Performance: ACP session\/load .*status=completed duration_ms=\d+/u);

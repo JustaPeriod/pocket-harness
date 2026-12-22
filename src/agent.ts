@@ -67,6 +67,7 @@ import {
   LlmError,
   addTokenUsage,
   extractMaxOutputLimit,
+  formatModelUsageLog,
   isContextOverflowError,
   isExplicitPreviousResponseIdError,
   isExplicitPromptCacheKeyRejectionError,
@@ -78,6 +79,7 @@ import {
   isModelUnavailableError,
   isOutputLimitError,
   isTrailingSystemRejectionError,
+  sentRequestModel,
   streamChatCompletion,
   toTokenUsage,
   toolCallsToWire,
@@ -85,7 +87,7 @@ import {
   type LlmToolCall,
 } from "./llm.js";
 import { limitToolName, sanitizeToolName, uniqueModelToolName } from "./mcp.js";
-import { writeDebugLog } from "./debugLog.js";
+import { writeSessionsLog, writeTokenLog } from "./debugLog.js";
 import { applyEfficientModeToPrompt, buildSystemPrompt, discoverNestedInstructions, instructionPathKey } from "./prompt.js";
 import { SessionAttachmentLimitError, SessionNotFoundError, SessionStore, type CacheUsage, type PersistedSubagentState, type SessionSummary, type StoredCursor, type StoredSession, type TranscriptEntry } from "./sessionStore.js";
 import {
@@ -757,8 +759,8 @@ export class HarnessCore {
     this.forceFullAccess = options?.forceFullAccess === true;
   }
 
-  private performanceLogger(): ((message: string) => void) | undefined {
-    return this.config.debug ? (message) => writeDebugLog(this.config.dataDir, message, "debug") : undefined;
+  private performanceLogger(cfg: HarnessConfig): ((message: string) => void) | undefined {
+    return cfg.sessionsLog ? (message) => writeSessionsLog(cfg.dataDir, message) : undefined;
   }
 
   newSession(
@@ -768,7 +770,7 @@ export class HarnessCore {
     options?: { disabledTools?: readonly string[]; fullAccess?: boolean; efficientMode?: boolean; subagentParentSessionId?: string; persist?: boolean; config?: HarnessConfig; configGeneration?: number },
   ): AgentSession {
     const effectiveConfig = options?.config ?? this.config;
-    const debug = this.performanceLogger();
+    const debug = this.performanceLogger(effectiveConfig);
     const started = performance.now();
     debug?.(`Performance: session setup started roots=${1 + additionalDirectories.length}`);
     const fullAccess = options?.fullAccess ?? (effectiveConfig.fullAccess === true);
@@ -881,7 +883,7 @@ export class HarnessCore {
       systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, {
         fullAccess,
         efficientMode: effectiveEfficientMode,
-        debug: this.performanceLogger(),
+        debug: this.performanceLogger(effectiveConfig),
         onInstructionPaths: (paths) => {
           instructionPaths = paths;
         },
@@ -1007,7 +1009,7 @@ export class HarnessCore {
       systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, {
         fullAccess,
         efficientMode: effectiveEfficientMode,
-        debug: this.performanceLogger(),
+        debug: this.performanceLogger(this.configForSession(source)),
         onInstructionPaths: (paths) => {
           instructionPaths = paths;
         },
@@ -1188,7 +1190,7 @@ export class HarnessCore {
         ...(session.disabledTools === undefined ? {} : { disabledTools: session.disabledTools }),
         fullAccess,
         efficientMode: effectiveEfficientMode,
-        debug: this.performanceLogger(),
+        debug: this.performanceLogger(this.configForSession(session)),
         onInstructionPaths: (paths) => {
           session.instructionPaths = paths;
         },
@@ -1391,9 +1393,10 @@ export class HarnessCore {
     signal: AbortSignal,
   ): Promise<StopReason> {
     session.activePrompts = (session.activePrompts ?? 0) + 1;
-    const started = this.config.debug ? performance.now() : 0;
+    const logCfg = this.configForSession(session);
+    const started = logCfg.sessionsLog ? performance.now() : 0;
     let outcome: string = "failed";
-    if (this.config.debug) host.debug?.(`Performance: prompt started session=${session.id}`);
+    if (logCfg.sessionsLog) host.debug?.(`Performance: prompt started session=${session.id}`);
     try {
       const result = await this.runPrompt(session, prompt, host, signal);
       outcome = result;
@@ -1411,7 +1414,7 @@ export class HarnessCore {
           // Best-effort flush of deferred background usage.
         }
       }
-      if (this.config.debug) {
+      if (logCfg.sessionsLog) {
         host.debug?.(`Performance: prompt finished session=${session.id} status=${outcome} duration_ms=${Math.round(performance.now() - started)}`);
       }
     }
@@ -1658,7 +1661,7 @@ export class HarnessCore {
         while (result === undefined) {
           const preparationStarted = performance.now();
           await this.autoCompactIfNeeded(session, host, signal, requestConfig, tools);
-          if (this.config.debug) host.debug?.(`Performance: context preparation session=${session.id} duration_ms=${Math.round(performance.now() - preparationStarted)}`);
+          if (requestConfig.sessionsLog) host.debug?.(`Performance: context preparation session=${session.id} duration_ms=${Math.round(performance.now() - preparationStarted)}`);
           throwIfAborted(signal);
           const summaryCtx = this.summaryContext(session);
           localRequestTokens = this.localContextTokens(session, tools, summaryCtx);
@@ -1739,7 +1742,7 @@ export class HarnessCore {
           let emittedOutput = false;
           const modelStarted = performance.now();
           let firstDeltaMs: number | undefined;
-          if (this.config.debug) host.debug?.(`Performance: model started session=${session.id} step=${stepNumber + 1} model=${requestConfig.model}`);
+          if (requestConfig.sessionsLog) host.debug?.(`Performance: model started session=${session.id} step=${stepNumber + 1} model=${requestConfig.model}`);
           try {
             result = await streamChatCompletion(
               modelCallConfig,
@@ -1768,9 +1771,9 @@ export class HarnessCore {
             if (promptCacheKeyFallbackWasGeneric) {
               session.promptCacheKeyDisabled = true;
             }
-            if (this.config.debug) host.debug?.(`Performance: model finished session=${session.id} step=${stepNumber + 1} status=completed duration_ms=${Math.round(performance.now() - modelStarted)} first_text_ms=${firstDeltaMs ?? "none"} tool_calls=${result.toolCalls.length}`);
+            if (requestConfig.sessionsLog) host.debug?.(`Performance: model finished session=${session.id} step=${stepNumber + 1} status=completed duration_ms=${Math.round(performance.now() - modelStarted)} first_text_ms=${firstDeltaMs ?? "none"} tool_calls=${result.toolCalls.length}`);
           } catch (error) {
-            if (this.config.debug) host.debug?.(`Performance: model finished session=${session.id} step=${stepNumber + 1} status=${signal.aborted ? "cancelled" : "failed"} duration_ms=${Math.round(performance.now() - modelStarted)} first_text_ms=${firstDeltaMs ?? "none"}`);
+            if (requestConfig.sessionsLog) host.debug?.(`Performance: model finished session=${session.id} step=${stepNumber + 1} status=${signal.aborted ? "cancelled" : "failed"} duration_ms=${Math.round(performance.now() - modelStarted)} first_text_ms=${firstDeltaMs ?? "none"}`);
             if (signal.aborted) throw error;
             if (!useResponsesChain) chainFallbackWasGeneric = false;
             if (!sendAutoReasoningInclude) {
@@ -1932,8 +1935,20 @@ export class HarnessCore {
             if (!reduced) throw error;
           }
         }
-        await emitModelUsage(host, session, result);
         stepNumber += 1;
+        if (requestConfig.sessionsLog && result.usage !== undefined) {
+          writeTokenLog(
+            requestConfig.dataDir,
+            formatModelUsageLog({
+              sessionId: session.id,
+              scope: session.subagentParentSessionId !== undefined ? "subagent" : "main",
+              model: result.model ?? sentRequestModel(requestConfig),
+              step: stepNumber,
+              usage: result.usage,
+            }),
+          );
+        }
+        await emitModelUsage(host, session, result);
         throwIfAborted(signal);
 
         const refusalMissingFromContent =
@@ -2022,14 +2037,8 @@ export class HarnessCore {
                 }
                 return Object.keys(entry).length > 0 ? entry : undefined;
               })();
-        if (this.config.debug && result.usage !== undefined) {
-          host.debug?.(`Performance: model usage session=${session.id} step=${stepNumber} prompt_tokens=${result.usage.promptTokens ?? "unknown"} cached_prompt_tokens=${result.usage.cachedPromptTokens ?? "unknown"} completion_tokens=${result.usage.completionTokens ?? "unknown"}`);
-        }
         if (cacheUsage !== undefined) {
           session.lastCacheUsage = cacheUsage;
-          host.debug?.(
-            `Model cache usage: ${JSON.stringify(cacheUsage)}`,
-          );
         }
         await this.emitUsage(
           host,
@@ -2139,7 +2148,7 @@ export class HarnessCore {
           const pendingImages: WireImage[] = [];
           const toolStarted = performance.now();
           let toolOutcome = "returned";
-          if (this.config.debug) host.debug?.(`Performance: tool started session=${session.id} tool=${call.name} call=${call.id}`);
+          if (requestConfig.sessionsLog) host.debug?.(`Performance: tool started session=${session.id} tool=${call.name} call=${call.id}`);
           try {
             const toolMetadata: ToolCallMetadata = {
               beforeEdit: (descriptor) => collectInstructions((descriptor.locations ?? []).map((location) => location.path), true),
@@ -2184,7 +2193,7 @@ export class HarnessCore {
               cancelled: false,
             };
           } finally {
-            if (this.config.debug) host.debug?.(`Performance: tool finished session=${session.id} tool=${call.name} call=${call.id} status=${toolOutcome} duration_ms=${Math.round(performance.now() - toolStarted)}`);
+            if (requestConfig.sessionsLog) host.debug?.(`Performance: tool finished session=${session.id} tool=${call.name} call=${call.id} status=${toolOutcome} duration_ms=${Math.round(performance.now() - toolStarted)}`);
           }
         };
 
@@ -2792,6 +2801,17 @@ export class HarnessCore {
                   }
                 },
               );
+              if (compactionConfig.sessionsLog && result.usage !== undefined) {
+                writeTokenLog(
+                  compactionConfig.dataDir,
+                  formatModelUsageLog({
+                    sessionId: session.id,
+                    scope: "compaction",
+                    model: result.model ?? sentRequestModel(compactionConfig),
+                    usage: result.usage,
+                  }),
+                );
+              }
               await emitModelUsage(host, session, result, {
                 background: silent,
                 ...(silent
@@ -3141,7 +3161,7 @@ export class HarnessCore {
     session: AgentSession,
     request: unknown,
     signal: AbortSignal,
-    onUsage?: (result: LlmResult, meta: { background: boolean }) => Promise<void>,
+    onUsage?: (result: LlmResult, meta: { background: boolean; sessionId: string; isSubagent: boolean }) => Promise<void>,
     callerSessionId?: string,
   ): Promise<Record<string, unknown>> {
     const record = isPlainRecord(request) ? request : {};
@@ -3165,12 +3185,13 @@ export class HarnessCore {
       typeof record.maxTokens === "number" && Number.isFinite(record.maxTokens) && record.maxTokens > 0
         ? Math.floor(record.maxTokens)
         : undefined;
+    const targetSession = this.resolveMcpSamplingSession(session, callerSessionId);
     const config: HarnessConfig = {
       ...this.sessionConfig(session),
+      logSessionId: targetSession.id,
       sendPromptCacheKey: false,
       ...(requestedMaxTokens === undefined ? {} : { maxTokens: requestedMaxTokens }),
     };
-    const targetSession = this.resolveMcpSamplingSession(session, callerSessionId);
     const background =
       callerSessionId === undefined
         ? true
@@ -3179,11 +3200,23 @@ export class HarnessCore {
           : targetSession === session || targetSession.isBackgroundSubagent === true;
     const result = await streamChatCompletion(config, messages, [], signal, () => {});
     const usage = toTokenUsage(result.usage);
-    this.recordTokenUsage(targetSession, usage, { persist: true });
-    if (targetSession !== session) {
-      this.recordTokenUsage(session, usage, { persist: true });
+    if (config.sessionsLog && result.usage !== undefined) {
+      writeTokenLog(
+        config.dataDir,
+        formatModelUsageLog({
+          sessionId: targetSession.id,
+          scope: "sampling",
+          model: result.model ?? sentRequestModel(config),
+          usage: result.usage,
+        }),
+      );
     }
-    await onUsage?.(result, { background });
+    this.recordTokenUsage(targetSession, usage, { persist: true });
+    await onUsage?.(result, {
+      background,
+      sessionId: targetSession.id,
+      isSubagent: targetSession !== session,
+    });
     return {
       role: "assistant",
       content: { type: "text", text: result.content },
@@ -3266,9 +3299,7 @@ export class HarnessCore {
       const sessionCfg = this.configForSession(session);
       const warnExtension = (message: string): void => {
         host.debug?.(message);
-        if (!sessionCfg.debug) {
-          process.stderr.write(`[pocket-harness] Warning: ${message}\n`);
-        }
+        process.stderr.write(`[pocket-harness] Warning: ${message}\n`);
       };
       const sources = discoverExtensionSources(session.workspace.roots, warnExtension);
       if (sources.hookFiles.length === 0 && sources.pluginFiles.length === 0) {
@@ -4569,7 +4600,7 @@ export class HarnessCore {
         disabledTools: loaded.disabledTools,
         fullAccess: loaded.fullAccess === true,
         efficientMode: effectiveEfficientMode,
-        debug: this.performanceLogger(),
+        debug: this.performanceLogger(this.configForSession(loaded)),
         onSkills: (skills) => {
           loaded.discoveredSkills = skills;
         },
@@ -5003,10 +5034,6 @@ export class HarnessCore {
                 await safeHostEmit({ ...event, title });
               } else if (event.type === "tool_call_update") {
                 await safeHostEmit(event);
-              } else if (event.type === "token_usage") {
-                await safeHostEmit(
-                  options.background ? { ...event, background: true } : event,
-                );
               }
             },
             requestPermission: (request, permissionSignal) =>
@@ -5024,9 +5051,6 @@ export class HarnessCore {
     const childHost: AgentHost = {
       ...forwardingHost,
       emit: async (event) => {
-        if (event.type === "token_usage") {
-          this.recordTokenUsage(session, event.usage, { persist: options.background, host });
-        }
         if (entry.runId === runId) {
           if (event.type === "tool_call") {
             entry.stepCount += 1;

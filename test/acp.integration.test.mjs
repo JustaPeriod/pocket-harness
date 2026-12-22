@@ -1007,16 +1007,16 @@ test("ACP token usage reports measured model calls only to opted-in clients and 
     assert.equal(secondTurn.stopReason, "end_turn");
     const childEvents = client.notifications.slice(beforeChild);
     const childId = childEvents.find((entry) => entry.params?.update?.sessionUpdate === "subagent_update").params.update.sessionId;
-    const secondTurnUsageCount = childEvents.filter((entry) => entry.params?.update?.sessionUpdate === "token_usage").length;
-    assert.ok(secondTurnUsageCount >= 2);
+    const parentUsageCount = childEvents.filter((entry) => entry.params?.sessionId === parent.sessionId && entry.params?.update?.sessionUpdate === "token_usage").length;
+    const childUsageCount = childEvents.filter((entry) => entry.params?.sessionId === childId && entry.params?.update?.sessionUpdate === "token_usage").length;
+    assert.ok(parentUsageCount >= 1);
+    assert.ok(childUsageCount >= 1);
     assert.deepEqual(secondTurn.usage, {
-      totalTokens: 120 * secondTurnUsageCount,
-      inputTokens: 100 * secondTurnUsageCount,
-      outputTokens: 20 * secondTurnUsageCount,
-      cachedReadTokens: 64 * secondTurnUsageCount,
+      totalTokens: 120 * parentUsageCount,
+      inputTokens: 100 * parentUsageCount,
+      outputTokens: 20 * parentUsageCount,
+      cachedReadTokens: 64 * parentUsageCount,
     });
-    assert.ok(childEvents.some((entry) => entry.params?.sessionId === childId && entry.params.update.sessionUpdate === "token_usage"));
-    assert.ok(childEvents.some((entry) => entry.params?.sessionId === parent.sessionId && entry.params.update.sessionUpdate === "token_usage"));
     await client.request("session/close", { sessionId: parent.sessionId });
     const replayStart = client.notifications.length;
     await client.request("session/load", { sessionId: parent.sessionId, cwd: workspace, mcpServers: [] });

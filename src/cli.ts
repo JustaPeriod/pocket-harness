@@ -466,7 +466,7 @@ async function runOneShot(
   await applyCatalogMetadata(core, session, runtime);
   const host = new runtime.CliHost(session.model, options.autoApprove, {
     ...(process.stdin.isTTY === undefined ? {} : { isTTY: process.stdin.isTTY }),
-    debug: loaded.config.debug,
+    debug: loaded.config.sessionsLog,
     dataDir: loaded.config.dataDir,
   });
   const controller = new AbortController();
@@ -523,7 +523,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
   );
   const host = new runtime.CliHost(session.model, options.autoApprove, {
     ...(process.stdin.isTTY === undefined ? {} : { isTTY: process.stdin.isTTY }),
-    debug: loaded.config.debug,
+    debug: loaded.config.sessionsLog,
     dataDir: loaded.config.dataDir,
   });
   let rl!: readline.Interface;
@@ -723,6 +723,8 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
       };
       pendingImages = [];
       try {
+        const sessionCfg = session.config ?? core.config;
+        host.setLogging(sessionCfg.sessionsLog, sessionCfg.dataDir);
         const stopReason = await core.prompt(session, content, host, controller.signal);
         host.endTurn(session.tokenUsage);
         if (stopReason !== "end_turn") {

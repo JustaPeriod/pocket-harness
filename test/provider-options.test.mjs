@@ -864,7 +864,7 @@ test("agent usage events and debug output include cache hit fields", async () =>
   };
   const server = await startRecordingServer(handler);
   try {
-    const config = makeConfig(server.baseUrl, dataDir, { apiStyle: "chat" });
+    const config = makeConfig(server.baseUrl, dataDir, { apiStyle: "chat", sessionsLog: true });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
     const session = core.newSession(workspace);
     const events = [];
@@ -884,8 +884,9 @@ test("agent usage events and debug output include cache hit fields", async () =>
     const usageEvent = events.filter((event) => event.type === "usage_update").at(-1);
     assert.equal(usageEvent.cachedPromptTokens, 64);
     assert.equal(session.lastCacheUsage.cachedPromptTokens, 64);
-    assert.ok(debug.some((message) => message.includes("Model cache usage")));
-    assert.ok(debug.some((message) => message.includes("\"cachedPromptTokens\":64")));
+    const sessionsLog = fs.readFileSync(path.join(dataDir, "sessions.log"), "utf8");
+    assert.match(sessionsLog, /\[TOKENS\].*cached_prompt_tokens=64/u);
+    assert.equal(debug.some((message) => message.includes("Model cache usage")), false);
   } finally {
     await server.close();
     removeDir(workspace);

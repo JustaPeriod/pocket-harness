@@ -7,7 +7,8 @@ import { spawn } from "node:child_process";
 
 import { ModelCatalog, type CatalogModel } from "./catalog.js";
 import { renderHtml } from "./configUiPage.js";
-import { streamChatCompletion } from "./llm.js";
+import { writeTokenLog } from "./debugLog.js";
+import { formatModelUsageLog, sentRequestModel, streamChatCompletion } from "./llm.js";
 import { windowsSystem32Path } from "./shell.js";
 import {
   MAX_TIMER_DELAY_MS,
@@ -579,6 +580,7 @@ const ALL_CONFIG_KEYS = [
   "fullAccess",
   "efficientMode",
   "debug",
+  "sessionsLog",
 ] as const;
 
 const KNOWN_KEY_SET = new Set<string>(ALL_CONFIG_KEYS);
@@ -592,6 +594,7 @@ const BOOLEAN_KEYS = new Set<string>([
   "fullAccess",
   "efficientMode",
   "debug",
+  "sessionsLog",
 ]);
 
 function envKeyFor(key: string): string {
@@ -1138,6 +1141,7 @@ function validateAndSanitizePatch(
   checkBoolean("fullAccess");
   checkBoolean("efficientMode");
   checkBoolean("debug");
+  checkBoolean("sessionsLog");
 
   return { sanitized, errors };
 }
@@ -1331,6 +1335,7 @@ function buildTestConfig(draft: Record<string, unknown>): { config?: HarnessConf
     fullAccess: typeof sanitized.fullAccess === "boolean" ? sanitized.fullAccess : false,
     efficientMode: typeof sanitized.efficientMode === "boolean" ? sanitized.efficientMode : false,
     debug: typeof sanitized.debug === "boolean" ? sanitized.debug : false,
+    sessionsLog: typeof sanitized.sessionsLog === "boolean" ? sanitized.sessionsLog : false,
   };
   return { config };
 }
@@ -1655,6 +1660,17 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
               AbortSignal.timeout(30_000),
               () => {},
             );
+            if (testConfig.sessionsLog && result.usage !== undefined) {
+              writeTokenLog(
+                testConfig.dataDir,
+                formatModelUsageLog({
+                  sessionId: testConfig.logSessionId ?? testConfig.sessionId ?? "none",
+                  scope: "test",
+                  model: result.model ?? sentRequestModel(testConfig),
+                  usage: result.usage,
+                }),
+              );
+            }
             const replyPreview = result.content.trim().replace(/\s+/gu, " ").slice(0, 120);
             sendJson(response, 200, {
               ok: true,

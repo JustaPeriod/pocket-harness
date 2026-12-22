@@ -57,10 +57,10 @@ test("session setup reports a failed initial save and keeps the error", () => {
     const dataDir = path.join(root, "data");
     const workspace = path.join(root, "workspace");
     fs.mkdirSync(workspace);
-    const config = { ...loadConfig({ noConfig: true }).config, debug: true, dataDir };
+    const config = { ...loadConfig({ noConfig: true }).config, debug: false, sessionsLog: true, dataDir };
     const core = new HarnessCore(config, { save() { throw new Error("save failure"); } });
     assert.throws(() => core.newSession(workspace), /save failure/u);
-    const log = fs.readFileSync(path.join(dataDir, "debug.log"), "utf8");
+    const log = fs.readFileSync(path.join(dataDir, "sessions.log"), "utf8");
     assert.match(log, /session setup started roots=1/u);
     assert.match(log, /workspace setup duration_ms=\d+/u);
     assert.match(log, /initial session save .*status=failed duration_ms=\d+/u);

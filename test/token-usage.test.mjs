@@ -456,19 +456,21 @@ test("out-of-turn sampleMcp and persisted background usage survive session reloa
     assert.equal(onDisk.tokenUsage.totalTokens, 150);
     assert.equal(onDisk.messages.length, 0);
 
-    // MCP sampling triggered by an active subagent attributes tokens to both
-    // the child session and the parent session, and distinguishes background vs foreground.
+    // MCP sampling triggered by an active subagent attributes tokens only to
+    // the child session, keeping parent totals separate, and distinguishes background vs foreground.
     session.activePrompts = 0;
     session.messages.pop();
     const child = core.newSession(workspace, undefined, undefined, { subagentParentSessionId: session.id });
     session.activeSubagents = new Set([child]);
     const samplingFlags = [];
+    const samplingTargets = [];
     await core.sampleMcp(
       session,
       { messages: [{ role: "user", content: { type: "text", text: "child ping" } }] },
       new AbortController().signal,
       async (_result, meta) => {
         samplingFlags.push(meta.background);
+        samplingTargets.push({ sessionId: meta.sessionId, isSubagent: meta.isSubagent });
       },
       child.id,
     );
@@ -479,6 +481,7 @@ test("out-of-turn sampleMcp and persisted background usage survive session reloa
       new AbortController().signal,
       async (_result, meta) => {
         samplingFlags.push(meta.background);
+        samplingTargets.push({ sessionId: meta.sessionId, isSubagent: meta.isSubagent });
       },
       child.id,
     );
@@ -488,12 +491,18 @@ test("out-of-turn sampleMcp and persisted background usage survive session reloa
       new AbortController().signal,
       async (_result, meta) => {
         samplingFlags.push(meta.background);
+        samplingTargets.push({ sessionId: meta.sessionId, isSubagent: meta.isSubagent });
       },
       undefined,
     );
     assert.deepEqual(samplingFlags, [false, true, true]);
+    assert.deepEqual(samplingTargets, [
+      { sessionId: child.id, isSubagent: true },
+      { sessionId: child.id, isSubagent: true },
+      { sessionId: session.id, isSubagent: false },
+    ]);
     assert.equal(core.loadSession(child.id).tokenUsage.totalTokens, 200);
-    assert.equal(core.loadSession(session.id).tokenUsage.totalTokens, 490);
+    assert.equal(core.loadSession(session.id).tokenUsage.totalTokens, 290);
   } finally {
     await server.close();
     fs.rmSync(dataDir, { recursive: true, force: true });

@@ -1,6 +1,6 @@
 import * as readline from "node:readline/promises";
 
-import { writeDebugLog } from "./debugLog.js";
+import { writeSessionsLog } from "./debugLog.js";
 import { formatTokenCount } from "./format.js";
 import { addTokenUsage } from "./llm.js";
 
@@ -154,8 +154,8 @@ export class CliHost implements AgentHost {
   private turnUsage: TokenUsage | undefined;
   private lastContextUsage: { used: number; size: number } | undefined;
   private readonly isTty: boolean;
-  private readonly debugEnabled: boolean;
-  private readonly dataDir: string | undefined;
+  private debugEnabled: boolean;
+  private dataDir: string | undefined;
   private rl: readline.Interface | undefined;
   private onQuestionAborted: (() => void) | undefined;
   private promptQueue: Promise<void> = Promise.resolve();
@@ -790,9 +790,14 @@ export class CliHost implements AgentHost {
     return { action: "accept", content: answers };
   }
 
+  setLogging(enabled: boolean, dataDir?: string): void {
+    this.debugEnabled = enabled;
+    this.dataDir = dataDir;
+  }
+
   debug(message: string): void {
     if (!this.debugEnabled) return;
-    if (this.dataDir === undefined) process.stderr.write(`[debug] ${message}\n`);
-    else writeDebugLog(this.dataDir, message, "debug");
+    if (this.dataDir === undefined) process.stderr.write(`[session] ${message}\n`);
+    else writeSessionsLog(this.dataDir, message);
   }
 }

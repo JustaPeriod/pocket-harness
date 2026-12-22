@@ -7,7 +7,7 @@ import * as path from "node:path";
 
 import { HarnessCore } from "../dist/agent.js";
 import { loadConfig } from "../dist/config.js";
-import { writeDebugLog } from "../dist/debugLog.js";
+import { writeSessionsLog } from "../dist/debugLog.js";
 import { SessionStore } from "../dist/sessionStore.js";
 
 test("performance logging records model and tool timings without prompt or tool contents", async () => {
@@ -45,8 +45,8 @@ test("performance logging records model and tool timings without prompt or tool 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
     const messages = [];
-    const host = { emit: async () => {}, requestPermission: async () => "allow", debug: (message) => { messages.push(message); writeDebugLog(dir, message, "test"); } };
-    const config = { ...loadConfig({ noConfig: true }).config, baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", model: "fake", dataDir: dir, debug: true, autoCompact: false, precomputeCompaction: false };
+    const host = { emit: async () => {}, requestPermission: async () => "allow", debug: (message) => { messages.push(message); writeSessionsLog(dir, message, "test"); } };
+    const config = { ...loadConfig({ noConfig: true }).config, baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", model: "fake", dataDir: dir, debug: false, sessionsLog: true, autoCompact: false, precomputeCompaction: false };
     const core = new HarnessCore(config, new SessionStore(dir));
     const session = core.newSession(dir);
     assert.equal(await core.prompt(session, { text: "private prompt text" }, host, new AbortController().signal), "end_turn");
@@ -56,18 +56,21 @@ test("performance logging records model and tool timings without prompt or tool 
     assert.match(logs, /Performance: context preparation .*duration_ms=\d+/u);
     assert.match(logs, /Performance: model finished .*status=completed duration_ms=\d+ first_text_ms=none tool_calls=1/u);
     assert.match(logs, /Performance: model finished .*status=completed duration_ms=\d+ first_text_ms=\d+ tool_calls=0/u);
-    assert.match(logs, /Performance: model usage session=\S+ step=1 prompt_tokens=123 cached_prompt_tokens=100 completion_tokens=4/u);
     assert.match(logs, /Performance: tool finished .*tool=read_file .*status=returned duration_ms=\d+/u);
+    assert.doesNotMatch(logs, /Performance: model usage/u);
     assert.doesNotMatch(logs, /private prompt text|missing-secret-file/u);
-    const fileLog = fs.readFileSync(path.join(dir, "debug.log"), "utf8");
-    assert.match(fileLog, /Performance: tool finished .*tool=read_file/u);
-    assert.match(fileLog, /Performance: model HTTP headers .*status=200 duration_ms=\d+/u);
-    const streamMatch = /Performance: model stream .*status=completed duration_ms=(\d+) first_byte_after_headers_ms=(\d+) chunks=(\d+) bytes=(\d+)/u.exec(fileLog);
+    const sessionsLog = fs.readFileSync(path.join(dir, "sessions.log"), "utf8");
+    assert.match(sessionsLog, /\[TOKENS\] Performance: model request fingerprints session=\S+ model=fake api=\/chat\/completions/u);
+    assert.match(sessionsLog, /\[TOKENS\] hit=81\.3% in=123 cached=100 uncached=23 out=4 \| Performance: model usage session=\S+ scope=main model=fake step=1 prompt_tokens=123 cached_prompt_tokens=100 uncached_prompt_tokens=23 cache_hit_pct=81\.3 cache_creation_tokens=unknown completion_tokens=4 reasoning_tokens=unknown total_tokens=127/u);
+    assert.match(sessionsLog, /Performance: tool finished .*tool=read_file/u);
+    assert.match(sessionsLog, /Performance: model HTTP headers .*status=200 duration_ms=\d+/u);
+    const streamMatch = /Performance: model stream .*status=completed duration_ms=(\d+) first_byte_after_headers_ms=(\d+) chunks=(\d+) bytes=(\d+)/u.exec(sessionsLog);
     assert.ok(streamMatch);
     assert.ok(Number(streamMatch[1]) >= 20);
     assert.ok(Number(streamMatch[2]) >= 20);
     assert.ok(Number(streamMatch[3]) > 0 && Number(streamMatch[4]) > 0);
-    assert.doesNotMatch(fileLog, /private prompt text|missing-secret-file/u);
+    assert.doesNotMatch(sessionsLog, /private prompt text|missing-secret-file/u);
+    assert.equal(fs.existsSync(path.join(dir, "debug.log")), false);
 
     messages.length = 0;
     await assert.rejects(core.prompt(session, { text: "" }, host, new AbortController().signal), /empty/u);
@@ -79,7 +82,7 @@ test("performance logging records model and tool timings without prompt or tool 
     assert.match(messages.join("\n"), /prompt finished .*status=cancelled duration_ms=\d+/u);
 
     messages.length = 0;
-    const disabledConfig = { ...config, debug: false };
+    const disabledConfig = { ...config, debug: false, sessionsLog: false };
     const disabledCore = new HarnessCore(disabledConfig, new SessionStore(dir));
     const disabledSession = disabledCore.newSession(dir);
     assert.equal(await disabledCore.prompt(disabledSession, { text: "private prompt text" }, host, new AbortController().signal), "end_turn");
@@ -90,7 +93,7 @@ test("performance logging records model and tool timings without prompt or tool 
     await assert.rejects(core.prompt(session, { text: "provider failure" }, host, new AbortController().signal));
     assert.match(messages.join("\n"), /Performance: model finished .*status=failed duration_ms=\d+ first_text_ms=none/u);
     assert.match(messages.join("\n"), /Performance: prompt finished .*status=failed duration_ms=\d+/u);
-    assert.match(fs.readFileSync(path.join(dir, "debug.log"), "utf8"), /Performance: model HTTP headers .*status=400/u);
+    assert.match(fs.readFileSync(path.join(dir, "sessions.log"), "utf8"), /Performance: model HTTP headers .*status=400/u);
 
     failNext = false;
     retryNext = true;
@@ -98,7 +101,7 @@ test("performance logging records model and tool timings without prompt or tool 
     const retryCore = new HarnessCore(retryConfig, new SessionStore(dir));
     const retrySession = retryCore.newSession(dir);
     assert.equal(await retryCore.prompt(retrySession, { text: "retry" }, host, new AbortController().signal), "end_turn");
-    assert.match(fs.readFileSync(path.join(dir, "debug.log"), "utf8"), /Performance: model retry .*attempt=1 wait_ms=10/u);
+    assert.match(fs.readFileSync(path.join(dir, "sessions.log"), "utf8"), /Performance: model retry .*attempt=1 wait_ms=10/u);
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));

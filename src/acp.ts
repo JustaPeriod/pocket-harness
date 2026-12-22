@@ -15,10 +15,10 @@ import {
 } from "./config.js";
 import { supportedEffortsForModel } from "./compaction.js";
 import { effectiveContextWindow } from "./context.js";
-import { writeDebugLog } from "./debugLog.js";
+import { writeDebugLog, writeSessionsLog, writeTokenLog } from "./debugLog.js";
 import { discoverCommands, discoverSkills } from "./extensibility.js";
 import { warmCurrentProcessIdentity } from "./fileLock.js";
-import { LlmError, addTokenUsage, normalizeAudioMime, normalizeMimeType, streamChatCompletion, toTokenUsage } from "./llm.js";
+import { LlmError, addTokenUsage, formatModelUsageLog, normalizeAudioMime, normalizeMimeType, sentRequestModel, streamChatCompletion, toTokenUsage } from "./llm.js";
 import { McpManager, type McpRoot, type McpServerSpec } from "./mcp.js";
 import { isPersistedTranscriptEntry, isValidAttachmentData, SessionAttachmentLimitError, SessionNotFoundError, SessionStore, type StoredCursor, type TranscriptEntry } from "./sessionStore.js";
 import type {
@@ -429,9 +429,6 @@ export function makeAcpHost(
           }
           return;
         case "subagent_event":
-          if (!options.replay && event.event.type === "token_usage" && event.event.background !== true) {
-            options.onTurnUsage?.(event.event.usage);
-          }
           if (options.supportsSubagents) {
             let subagentHost = subagentHosts.get(event.sessionId);
             if (subagentHost === undefined) {
@@ -686,7 +683,8 @@ export function makeAcpHost(
     },
 
     debug(message: string): void {
-      debugLog(config, message);
+      const effectiveConfig = session?.config ?? config;
+      if (effectiveConfig.sessionsLog) writeSessionsLog(effectiveConfig.dataDir, message);
     },
   };
   if (options.supportsSubagents && !options.replay) {
@@ -1134,6 +1132,7 @@ export function createAcpApp(
     const baseExtraBody = stripReasoningOverrides(sessionCfg.extraBody);
     const baseRequestConfig: HarnessConfig = {
       ...sessionCfg,
+      logSessionId: session.id,
       model: session.model,
       reasoningEffort: "off",
       maxTokens: Math.min(sessionCfg.maxTokens ?? 160, 160),
@@ -1169,11 +1168,22 @@ export function createAcpApp(
             if (controller.signal.aborted || primaryConfig === baseRequestConfig || !isReasoningParamRejection(error)) {
               throw error;
             }
-            debugLog(config, `Prompt suggestion request rejected explicit reasoning setting; retrying without it: ${errorMessage(error)}`);
+            if (sessionCfg.sessionsLog) writeSessionsLog(sessionCfg.dataDir, `Prompt suggestion request rejected explicit reasoning setting; retrying without it: ${errorMessage(error)}`);
             result = await streamChatCompletion(baseRequestConfig, messages, [], controller.signal, () => {});
           }
           if (controller.signal.aborted || suggestionJobs.get(session.id) !== controller || sessions.get(session.id) !== session) return;
           const usage = toTokenUsage(result.usage);
+          if (sessionCfg.sessionsLog && result.usage !== undefined) {
+            writeTokenLog(
+              sessionCfg.dataDir,
+              formatModelUsageLog({
+                sessionId: session.id,
+                scope: "suggestions",
+                model: result.model ?? sentRequestModel(baseRequestConfig),
+                usage: result.usage,
+              }),
+            );
+          }
           if (usage !== undefined) {
             core.recordTokenUsage(session, usage);
             if ((session.activePrompts ?? 0) === 0 && session.deleted !== true) {
@@ -1206,7 +1216,9 @@ export function createAcpApp(
             update: { sessionUpdate: "prompt_suggestions_update", suggestions: texts.map((text) => ({ prompt: [{ type: "text", text }] })) },
           });
         } catch (error) {
-          if (!controller.signal.aborted) debugLog(config, `Could not generate prompt suggestions: ${errorMessage(error)}`);
+          if (!controller.signal.aborted && sessionCfg.sessionsLog) {
+            writeSessionsLog(sessionCfg.dataDir, `Could not generate prompt suggestions: ${errorMessage(error)}`);
+          }
         } finally {
           if (suggestionJobs.get(session.id) === controller) suggestionJobs.delete(session.id);
         }
@@ -1273,14 +1285,14 @@ export function createAcpApp(
         const activePrompt = activePrompts.get(session.id);
         return core.sampleMcp(session, request, signal, async (result, meta) => {
           const usage = toTokenUsage(result.usage);
-          if (usage !== undefined && !meta.background && activePrompt?.session === session) {
+          if (usage !== undefined && !meta.background && !meta.isSubagent && activePrompt?.session === session) {
             activePrompt.recordTurnUsage(usage);
           }
-          if (clientSupportsTokenUsage && usage !== undefined) {
+          if (clientSupportsTokenUsage && usage !== undefined && (!meta.isSubagent || clientSupportsSubagents)) {
             const event = { usage, ...(result.model === undefined ? {} : { model: result.model }) };
             if (sessions.get(session.id) === session && mcpActiveSessions.has(session.id)) {
-              await sendSamplingUsage(session.id, client, event);
-            } else {
+              await sendSamplingUsage(meta.sessionId, client, event);
+            } else if (!meta.isSubagent) {
               const pending = pendingSamplingUsage.get(session) ?? [];
               pending.push(event);
               pendingSamplingUsage.set(session, pending);
@@ -1676,7 +1688,8 @@ export function createAcpApp(
           await core.persistSessionAsync(session);
           saveStatus = "completed";
         } finally {
-          debugLog(config, `Performance: initial session save session=${session.id} status=${saveStatus} duration_ms=${Math.round(performance.now() - saveStarted)}`);
+          const saveCfg = session.config ?? config;
+          if (saveCfg.sessionsLog) writeSessionsLog(saveCfg.dataDir, `Performance: initial session save session=${session.id} status=${saveStatus} duration_ms=${Math.round(performance.now() - saveStarted)}`);
         }
       } catch (error) {
         void modelsPromise.catch(() => []);

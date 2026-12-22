@@ -2,7 +2,7 @@ import * as NodeCrypto from "node:crypto";
 
 import { abortError } from "./abort.js";
 import { shouldUseResponsesChaining, type HarnessConfig } from "./config.js";
-import { writeDebugLog } from "./debugLog.js";
+import { writeSessionsLog, writeTokenLog } from "./debugLog.js";
 import type {
   ToolDefinition,
   TokenUsage,
@@ -304,6 +304,7 @@ export interface LlmUsage {
   cacheCreationTokens?: number;
   promptCacheHitTokens?: number;
   promptCacheMissTokens?: number;
+  cachedTokensExcludedFromPrompt?: boolean;
 }
 
 export interface LlmResult {
@@ -452,8 +453,13 @@ function parseUsage(raw: unknown): LlmUsage | undefined {
   const cachedFromDetails =
     (promptDetails === undefined ? undefined : readNumber(promptDetails, "cached_tokens", "cached_input_tokens")) ??
     (inputDetails === undefined ? undefined : readNumber(inputDetails, "cached_tokens", "cached_input_tokens"));
-  const cacheReadTokens = readNumber(record, "cache_read_input_tokens", "cached_input_tokens");
+  const cacheReadInputTokens = readNumber(record, "cache_read_input_tokens");
+  const cacheReadTokens = cacheReadInputTokens ?? readNumber(record, "cached_input_tokens");
   const cachedPromptTokens = cachedFromDetails ?? deepSeekHit ?? cacheReadTokens;
+  const cachedTokensExcludedFromPrompt =
+    cachedFromDetails === undefined &&
+    deepSeekHit === undefined &&
+    cacheReadInputTokens !== undefined;
   const cacheCreationTokens =
     readNumber(record, "cache_creation_input_tokens", "cache_creation_tokens", "cache_write_tokens") ??
     (promptDetails === undefined
@@ -483,6 +489,7 @@ function parseUsage(raw: unknown): LlmUsage | undefined {
     ...(cacheCreationTokens === undefined ? {} : { cacheCreationTokens }),
     ...(deepSeekHit === undefined ? {} : { promptCacheHitTokens: deepSeekHit }),
     ...(promptCacheMissTokens === undefined ? {} : { promptCacheMissTokens }),
+    ...(cachedTokensExcludedFromPrompt ? { cachedTokensExcludedFromPrompt: true } : {}),
   };
 }
 
@@ -931,7 +938,17 @@ function logRequestFingerprints(config: HarnessConfig, path: string, body: Recor
   const options = Object.fromEntries(Object.entries(body).filter(([key]) =>
     key !== "messages" && key !== "input" && key !== "instructions" && key !== "tools",
   ));
-  writeDebugLog(config.dataDir, `Performance: model request fingerprints session=${config.sessionId ?? "none"} api=${path} options=${fingerprint(options)} instructions=${fingerprint(body.instructions)} tools=${fingerprint(body.tools)} input_items=${input.length} checkpoints=${checkpoints.join(",") || "none"}`, "debug");
+  const logSession = config.logSessionId ?? config.sessionId ?? "none";
+  const sentModel = typeof body.model === "string" && body.model.length > 0 ? body.model : config.model;
+  const sentReasoningEffort =
+    typeof body.reasoning_effort === "string" && body.reasoning_effort.length > 0
+      ? body.reasoning_effort
+      : isRecord(body.reasoning) && typeof body.reasoning.effort === "string" && body.reasoning.effort.length > 0
+        ? body.reasoning.effort
+        : "none";
+  const hasPromptCacheKey = typeof body.prompt_cache_key === "string" && body.prompt_cache_key.length > 0;
+  const hasPreviousResponseId = typeof body.previous_response_id === "string" && body.previous_response_id.length > 0;
+  writeTokenLog(config.dataDir, `Performance: model request fingerprints session=${logSession} model=${sentModel} api=${path} prompt_cache_key=${hasPromptCacheKey ? "set" : "none"} chaining=${hasPreviousResponseId ? "true" : "false"} reasoning_effort=${sentReasoningEffort} options=${fingerprint(options)} instructions=${fingerprint(body.instructions)} tools=${fingerprint(body.tools)} input_items=${input.length} checkpoints=${checkpoints.join(",") || "none"}`);
 }
 
 async function openModelResponse(
@@ -945,7 +962,7 @@ async function openModelResponse(
   const requestSignal = AbortSignal.any([signal, timeoutSignal]);
   const url = providerUrl(config, path);
   const started = performance.now();
-  if (config.debug) logRequestFingerprints(config, path, body);
+  if (config.sessionsLog) logRequestFingerprints(config, path, body);
   let response: Response;
   try {
     response = await fetch(url, {
@@ -955,7 +972,7 @@ async function openModelResponse(
       signal: requestSignal,
     });
   } catch (error) {
-    if (config.debug) writeDebugLog(config.dataDir, `Performance: model HTTP headers session=${config.sessionId ?? "none"} status=${signal.aborted ? "cancelled" : "failed"} duration_ms=${Math.round(performance.now() - started)}`, "debug");
+    if (config.sessionsLog) writeSessionsLog(config.dataDir, `Performance: model HTTP headers session=${config.logSessionId ?? config.sessionId ?? "none"} status=${signal.aborted ? "cancelled" : "failed"} duration_ms=${Math.round(performance.now() - started)}`);
     if (signal.aborted) throw abortError();
     if (timeoutSignal.aborted) {
       throw new LlmError(`Model request timed out after ${config.requestTimeoutMs} ms.`, {
@@ -964,7 +981,7 @@ async function openModelResponse(
     }
     throw new LlmError(`Model request failed: ${errorMessage(error)}`, { retryable: true });
   }
-  if (config.debug) writeDebugLog(config.dataDir, `Performance: model HTTP headers session=${config.sessionId ?? "none"} status=${response.status} duration_ms=${Math.round(performance.now() - started)}`, "debug");
+  if (config.sessionsLog) writeSessionsLog(config.dataDir, `Performance: model HTTP headers session=${config.logSessionId ?? config.sessionId ?? "none"} status=${response.status} duration_ms=${Math.round(performance.now() - started)}`);
   idle.touch();
 
   if (!response.ok) {
@@ -1243,8 +1260,8 @@ async function readSse(
   let eventDataChars = 0;
   let done = false;
   let doneMarker = false;
-  const progressTimer = config.debug ? setInterval(() => {
-    writeDebugLog(config.dataDir, `Performance: model stream progress session=${config.sessionId ?? "none"} elapsed_ms=${Math.round(performance.now() - started)} chunks=${chunks} bytes=${bytes} events=${eventCount} comments=${commentCount}`, "debug");
+  const progressTimer = config.sessionsLog ? setInterval(() => {
+    writeSessionsLog(config.dataDir, `Performance: model stream progress session=${config.logSessionId ?? config.sessionId ?? "none"} elapsed_ms=${Math.round(performance.now() - started)} chunks=${chunks} bytes=${bytes} events=${eventCount} comments=${commentCount}`);
   }, 15_000) : undefined;
   progressTimer?.unref();
 
@@ -1260,11 +1277,11 @@ async function readSse(
       return;
     }
     eventCount++;
-    if (config.debug) {
+    if (config.sessionsLog) {
       const recordEvent = (kind: string): void => {
         if (observedEvents.has(kind)) return;
         observedEvents.add(kind);
-        writeDebugLog(config.dataDir, `Performance: model stream first event session=${config.sessionId ?? "none"} kind=${kind} after_headers_ms=${Math.round(performance.now() - started)}`, "debug");
+        writeSessionsLog(config.dataDir, `Performance: model stream first event session=${config.logSessionId ?? config.sessionId ?? "none"} kind=${kind} after_headers_ms=${Math.round(performance.now() - started)}`);
       };
       recordEvent("data");
       try {
@@ -1352,7 +1369,7 @@ async function readSse(
     throw new LlmError(`Model request failed: ${errorMessage(error)}`, { retryable: true });
   } finally {
     if (progressTimer !== undefined) clearInterval(progressTimer);
-    if (config.debug) writeDebugLog(config.dataDir, `Performance: model stream session=${config.sessionId ?? "none"} status=${signal.aborted ? "cancelled" : outcome} duration_ms=${Math.round(performance.now() - started)} first_byte_after_headers_ms=${firstByteMs ?? "none"} chunks=${chunks} bytes=${bytes}`, "debug");
+    if (config.sessionsLog) writeSessionsLog(config.dataDir, `Performance: model stream session=${config.logSessionId ?? config.sessionId ?? "none"} status=${signal.aborted ? "cancelled" : outcome} duration_ms=${Math.round(performance.now() - started)} first_byte_after_headers_ms=${firstByteMs ?? "none"} chunks=${chunks} bytes=${bytes}`);
     if (!streamEnded) {
       try {
         await reader.cancel();
@@ -2219,10 +2236,78 @@ export async function streamChatCompletion(
         error instanceof LlmError && error.retryAfterMs !== undefined
           ? Math.min(MAX_RETRY_AFTER_MS, Math.max(0, error.retryAfterMs))
           : Math.min(8000, baseDelay * 2 ** attempt);
-      if (config.debug) writeDebugLog(config.dataDir, `Performance: model retry session=${config.sessionId ?? "none"} attempt=${attempt + 1} wait_ms=${waitMs}`, "debug");
+      if (config.sessionsLog) writeSessionsLog(config.dataDir, `Performance: model retry session=${config.logSessionId ?? config.sessionId ?? "none"} attempt=${attempt + 1} wait_ms=${waitMs}`);
       await delay(waitMs, signal);
     }
   }
+}
+
+export function sentRequestModel(config: HarnessConfig): string {
+  const override = config.extraBody?.model;
+  if (typeof override === "string" && override.length > 0) {
+    const resolved = templateValue(override, { sessionId: config.sessionId, model: config.model });
+    if (typeof resolved === "string" && resolved.length > 0) return resolved;
+  }
+  return config.model;
+}
+
+export function formatModelUsageLog(params: {
+  sessionId: string;
+  scope: "main" | "subagent" | "compaction" | "sampling" | "suggestions" | "test";
+  model: string;
+  step?: number;
+  usage: LlmUsage;
+}): string {
+  const { sessionId, scope, model, step, usage } = params;
+  const promptTokens = usage.promptTokens;
+  const cachedTokens = usage.cachedPromptTokens;
+  let displayInputTokens: number | undefined = promptTokens;
+  let uncachedTokens: number | undefined;
+  let cacheHitPct = "unknown";
+  if (usage.cachedTokensExcludedFromPrompt === true) {
+    displayInputTokens = undefined;
+    if (
+      promptTokens !== undefined &&
+      cachedTokens !== undefined &&
+      usage.cacheCreationTokens !== undefined
+    ) {
+      uncachedTokens = promptTokens + usage.cacheCreationTokens;
+      const totalInput = uncachedTokens + cachedTokens;
+      displayInputTokens = totalInput;
+      cacheHitPct = totalInput > 0 ? ((cachedTokens / totalInput) * 100).toFixed(1) : "unknown";
+    }
+  } else if (usage.promptCacheHitTokens !== undefined && usage.promptCacheMissTokens !== undefined) {
+    uncachedTokens = usage.promptCacheMissTokens;
+    const totalInput = usage.promptCacheHitTokens + usage.promptCacheMissTokens;
+    cacheHitPct = totalInput > 0 ? ((usage.promptCacheHitTokens / totalInput) * 100).toFixed(1) : "unknown";
+  } else if (promptTokens !== undefined && cachedTokens !== undefined && cachedTokens <= promptTokens) {
+    uncachedTokens = promptTokens - cachedTokens;
+    cacheHitPct = promptTokens > 0 ? ((cachedTokens / promptTokens) * 100).toFixed(1) : "unknown";
+  }
+  const hitSummary = cacheHitPct === "unknown" ? "unknown" : `${cacheHitPct}%`;
+  return [
+    `hit=${hitSummary}`,
+    `in=${displayInputTokens ?? "unknown"}`,
+    `cached=${cachedTokens ?? "unknown"}`,
+    `uncached=${uncachedTokens ?? "unknown"}`,
+    `out=${usage.completionTokens ?? "unknown"}`,
+    "|",
+    "Performance: model usage",
+    `session=${sessionId}`,
+    `scope=${scope}`,
+    `model=${model}`,
+    ...(step === undefined ? [] : [`step=${step}`]),
+    `prompt_tokens=${promptTokens ?? "unknown"}`,
+    `cached_prompt_tokens=${cachedTokens ?? "unknown"}`,
+    `uncached_prompt_tokens=${uncachedTokens ?? "unknown"}`,
+    `cache_hit_pct=${cacheHitPct}`,
+    `cache_creation_tokens=${usage.cacheCreationTokens ?? "unknown"}`,
+    ...(usage.promptCacheHitTokens === undefined ? [] : [`prompt_cache_hit_tokens=${usage.promptCacheHitTokens}`]),
+    ...(usage.promptCacheMissTokens === undefined ? [] : [`prompt_cache_miss_tokens=${usage.promptCacheMissTokens}`]),
+    `completion_tokens=${usage.completionTokens ?? "unknown"}`,
+    `reasoning_tokens=${usage.reasoningTokens ?? "unknown"}`,
+    `total_tokens=${usage.totalTokens ?? "unknown"}`,
+  ].join(" ");
 }
 
 export function toolCallsToWire(
