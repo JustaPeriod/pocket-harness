@@ -5490,23 +5490,38 @@ export class HarnessCore {
     signal: AbortSignal,
   ): Promise<{ output: string; status: "completed" | "failed"; rawOutput?: unknown }> {
     const input = parseAskUserArgs(args);
-    const answerSchema =
+    const request: ElicitationRequest =
       input.choices === undefined
-        ? { type: "string", title: "Answer" }
+        ? {
+            mode: "form",
+            message: input.question,
+            requestedSchema: {
+              type: "object",
+              properties: {
+                answer: { type: "string", title: "Answer" },
+              },
+              required: ["answer"],
+            },
+          }
         : {
-            type: "string",
-            title: "Answer",
-            oneOf: input.choices.map((choice) => ({ const: choice, title: choice })),
+            mode: "form",
+            message: input.question,
+            requestedSchema: {
+              type: "object",
+              properties: {
+                answer: {
+                  type: "string",
+                  title: "Answer",
+                  oneOf: input.choices.map((choice) => ({ const: choice, title: choice })),
+                },
+                answer_other: {
+                  type: "string",
+                  title: "Other",
+                  description: "Type a custom answer.",
+                },
+              },
+            },
           };
-    const request: ElicitationRequest = {
-      mode: "form",
-      message: input.question,
-      requestedSchema: {
-        type: "object",
-        properties: { answer: answerSchema },
-        required: ["answer"],
-      },
-    };
     await host.emit({
       type: "tool_call_update",
       toolCallId: call.id,
@@ -5521,12 +5536,24 @@ export class HarnessCore {
       const outcome = await host.elicit(request, signal, call.id);
       throwIfAborted(signal);
       if (outcome.action === "accept") {
+        const rawOther =
+          input.choices === undefined ? undefined : outcome.content?.answer_other;
         const rawAnswer = outcome.content?.answer;
+        const resolvedAnswer =
+          typeof rawOther === "string" && rawOther.trim().length > 0
+            ? rawOther
+            : typeof rawAnswer === "string" && rawAnswer.trim().length > 0
+              ? rawAnswer
+              : rawAnswer !== undefined && rawAnswer !== null && typeof rawAnswer !== "string"
+                ? rawAnswer
+                : rawOther !== undefined && rawOther !== null && typeof rawOther !== "string"
+                  ? rawOther
+                  : undefined;
         let output: string;
-        if (typeof rawAnswer === "string" && rawAnswer.trim().length > 0) {
-          output = `User answered: ${rawAnswer}`;
-        } else if (rawAnswer !== undefined && rawAnswer !== null) {
-          output = `User answered: ${String(rawAnswer)}`;
+        if (typeof resolvedAnswer === "string") {
+          output = `User answered: ${resolvedAnswer}`;
+        } else if (resolvedAnswer !== undefined) {
+          output = `User answered: ${String(resolvedAnswer)}`;
         } else {
           output = "The user accepted the question but did not provide an answer.";
         }

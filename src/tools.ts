@@ -574,7 +574,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "ask_user",
       description:
-        "Ask the user a question through the client's form UI when a decision or missing detail is needed. Provide optional choices for a fixed selection, or omit choices for free text.",
+        "Ask the user a question through the client's form UI when a decision or missing detail is needed. Provide optional choices (the user can still enter a custom response), or omit choices for free text.",
       parameters: {
         type: "object",
         properties: {
@@ -585,7 +585,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           choices: {
             type: "array",
             items: { type: "string" },
-            description: "Optional choices for a single selection. Omit for free text.",
+            description:
+              "Optional suggested choices (the user can also enter a custom response). Omit for free text only.",
           },
         },
         required: ["question"],

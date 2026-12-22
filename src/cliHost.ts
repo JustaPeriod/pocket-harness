@@ -613,9 +613,33 @@ export class CliHost implements AgentHost {
       schema !== undefined && isRecord(schema.properties) ? schema.properties : {};
     const keys = Object.keys(properties);
     if (keys.length === 0) return { action: "decline" };
+    const required = new Set(
+      Array.isArray(schema?.required)
+        ? schema.required.filter((entry): entry is string => typeof entry === "string")
+        : [],
+    );
+    const companions = new Map<string, string>();
+    for (const key of keys) {
+      const rawProperty = properties[key];
+      const property = isRecord(rawProperty) ? rawProperty : {};
+      if (extractChoices(property).length === 0 || required.has(key)) continue;
+      const companionKey = [`${key}__other`, `${key}_other`].find((candidate) => {
+        if (required.has(candidate)) return false;
+        const candidateProp = properties[candidate];
+        if (!isRecord(candidateProp)) return false;
+        const candidateType =
+          typeof candidateProp.type === "string" ? candidateProp.type : "string";
+        return candidateType === "string" && extractChoices(candidateProp).length === 0;
+      });
+      if (companionKey !== undefined) {
+        companions.set(key, companionKey);
+      }
+    }
+    const folded = new Set(companions.values());
     const answers: Record<string, unknown> = {};
 
     for (const key of keys) {
+      if (folded.has(key)) continue;
       const rawProperty = properties[key];
       const property = isRecord(rawProperty) ? rawProperty : {};
       const label =
@@ -623,10 +647,58 @@ export class CliHost implements AgentHost {
           ? property.title
           : key;
       const choices = extractChoices(property);
+      const companionKey = companions.get(key);
 
       if (choices.length > 0) {
         for (let index = 0; index < choices.length; index++) {
           process.stderr.write(`  ${index + 1}) ${choices[index]!.label}\n`);
+        }
+        if (companionKey !== undefined) {
+          const raw = await this.askLine(
+            `Choose 1-${choices.length} or type a custom answer (blank to cancel): `,
+            signal,
+          );
+          if (raw === "__ABORT__") return { action: "cancel" };
+          if (raw === "__NO_TERMINAL__") return { action: "decline" };
+          const trimmed = raw.trim();
+          if (trimmed.length === 0) return { action: "cancel" };
+          let selectedChoice: { value: string; label: string } | undefined;
+          if (/^\d+$/u.test(trimmed)) {
+            const index = Number.parseInt(trimmed, 10);
+            selectedChoice = choices[index - 1];
+          }
+          if (selectedChoice === undefined) {
+            selectedChoice = choices.find(
+              (choice) => choice.value === trimmed || choice.label === trimmed,
+            );
+          }
+          if (selectedChoice !== undefined) {
+            answers[key] = selectedChoice.value;
+            const isOther =
+              /^other\b/iu.test(selectedChoice.value.trim()) ||
+              /^other\b/iu.test(selectedChoice.label.trim());
+            if (isOther) {
+              const rawCompanion = properties[companionKey];
+              const companionProp = isRecord(rawCompanion) ? rawCompanion : {};
+              const companionLabel =
+                typeof companionProp.title === "string" && companionProp.title.trim().length > 0
+                  ? companionProp.title.trim()
+                  : "Other details";
+              const detailRaw = await this.askLine(
+                `${companionLabel} (optional, blank to skip): `,
+                signal,
+              );
+              if (detailRaw === "__ABORT__") return { action: "cancel" };
+              if (detailRaw === "__NO_TERMINAL__") return { action: "decline" };
+              const detailTrimmed = detailRaw.trim();
+              if (detailTrimmed.length > 0) {
+                answers[companionKey] = detailTrimmed;
+              }
+            }
+          } else {
+            answers[companionKey] = trimmed;
+          }
+          continue;
         }
         let selected: string | undefined;
         for (let attempt = 0; attempt < 3 && selected === undefined; attempt++) {

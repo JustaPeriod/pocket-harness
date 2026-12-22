@@ -169,6 +169,10 @@ async function startFakeModel() {
           id: "call_ask_user_choice",
           args: { question: "Pick a color", choices: ["red", "blue"] },
         },
+        "Ask user custom choice": {
+          id: "call_ask_user_custom_choice",
+          args: { question: "Pick a color", choices: ["red", "blue"] },
+        },
         "Ask user text": {
           id: "call_ask_user_text",
           args: { question: "What is your name?" },
@@ -2534,12 +2538,15 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
     assert.equal(choiceRequest.params.message, "Pick a color");
     assert.equal(choiceRequest.params.toolCallId, "call_ask_user_choice");
     assert.equal(choiceRequest.params.requestedSchema.type, "object");
-    assert.deepEqual(choiceRequest.params.requestedSchema.required, ["answer"]);
+    assert.equal("required" in choiceRequest.params.requestedSchema, false);
     assert.equal(choiceRequest.params.requestedSchema.properties.answer.type, "string");
     assert.deepEqual(choiceRequest.params.requestedSchema.properties.answer.oneOf, [
       { const: "red", title: "red" },
       { const: "blue", title: "blue" },
     ]);
+    assert.equal(choiceRequest.params.requestedSchema.properties.answer_other.type, "string");
+    assert.equal("oneOf" in choiceRequest.params.requestedSchema.properties.answer_other, false);
+    assert.equal("enum" in choiceRequest.params.requestedSchema.properties.answer_other, false);
     const choiceToolCall = client.notifications
       .slice(choiceStart)
       .find(
@@ -2560,6 +2567,34 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
     assert.ok(choiceToolResult);
     assert.equal(choiceToolResult.tool_call_id, "call_ask_user_choice");
     assert.match(choiceToolResult.content, /User answered: blue/);
+    assert.equal(permissionCount(), permissionBaseline);
+
+    askRequests.length = 0;
+    client.elicitationHandler = (request) => {
+      askRequests.push(request);
+      return { action: "accept", content: { answer_other: "forest green" } };
+    };
+    const customChoiceStart = client.notifications.length;
+    const customChoiceResult = await client.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: "Ask user custom choice" }],
+    });
+    assert.equal(customChoiceResult.stopReason, "end_turn");
+    assert.equal(assistantTextSince(client, customChoiceStart), "Asked handled.");
+    const customChoiceCompleted = askUserUpdates(
+      customChoiceStart,
+      "call_ask_user_custom_choice",
+      "completed",
+    );
+    assert.ok(customChoiceCompleted, "expected ask_user custom choice completed update");
+    assert.match(
+      customChoiceCompleted.params.update.content[0].content.text,
+      /User answered: forest green/,
+    );
+    const customChoiceToolResult = askUserToolResult("Ask user custom choice");
+    assert.ok(customChoiceToolResult);
+    assert.equal(customChoiceToolResult.tool_call_id, "call_ask_user_custom_choice");
+    assert.match(customChoiceToolResult.content, /User answered: forest green/);
     assert.equal(permissionCount(), permissionBaseline);
 
     askRequests.length = 0;
