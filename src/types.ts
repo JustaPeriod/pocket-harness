@@ -57,7 +57,7 @@ export interface TokenUsage {
   thoughtTokens?: number;
 }
 
-export type ToolKind = "read" | "edit" | "execute" | "search" | "other";
+export type ToolKind = "read" | "edit" | "execute" | "search" | "fetch" | "other";
 
 export type ToolContent =
   | {

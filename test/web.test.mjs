@@ -136,7 +136,7 @@ test("web_fetch returns markdown, text, and raw HTML and handles URL failures", 
     assert.match(badScheme.output, /http:\/\/ or https:\/\//);
 
     const descriptor = describeToolCall("web_fetch", { url: `${server.baseUrl}/page` }, workspace);
-    assert.equal(descriptor.kind, "read");
+    assert.equal(descriptor.kind, "fetch");
     assert.equal(descriptor.requiresPermission, false);
     assert.match(descriptor.title, /^Fetch http/);
   } finally {

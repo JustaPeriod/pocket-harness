@@ -905,13 +905,21 @@ export function describeToolCall(
     case "read_file": {
       const inputPath = requiredString(args, "path");
       const outline = booleanArg(args, "outline") === true;
+      const offset = integerArg(args, "offset", { optional: true, min: 1 });
+      const limit = integerArg(args, "limit", { optional: true, min: 1, max: MAX_READ_LINES });
       const filePath = workspace.resolve(inputPath, "read");
       const display = workspace.display(filePath);
       return {
         name,
         title: outline ? `Outline ${display}` : `Read ${display}`,
         kind: "read",
-        rawInput: outline ? { path: filePath, outline: true } : { path: filePath },
+        rawInput: outline
+          ? { path: filePath, outline: true }
+          : {
+              path: filePath,
+              ...(offset === undefined ? {} : { offset }),
+              ...(limit === undefined ? {} : { limit }),
+            },
         locations: locationsFor(filePath),
         requiresPermission: false,
       };
@@ -993,7 +1001,7 @@ export function describeToolCall(
       return {
         name,
         title: `Fetch ${quotedPreview(input.url, 80)}`,
-        kind: "read",
+        kind: "fetch",
         rawInput: {
           url: input.url,
           ...(input.format === undefined ? {} : { format: input.format }),
@@ -1395,8 +1403,139 @@ export function describeToolCall(
   }
 }
 
+const MAX_T3_RAW_OUTPUT_TEXT_CHARS = 8_000;
+const MAX_T3_FILE_EXCERPT_CHARS = 32_000;
+const MAX_T3_SEARCH_LINE_CHARS = 1_000;
+
+function formatT3FileExcerptText(
+  filePath: string,
+  startLine: number,
+  lines: readonly string[],
+  showingNote: string,
+  maxChars = MAX_T3_FILE_EXCERPT_CHARS,
+): string {
+  const safeNote = showingNote.replace(/[\r\n]+/gu, " ").trim();
+  if (/[\r\n]/u.test(filePath) || lines.length === 0) {
+    return boundRawOutputText(
+      `${filePath} (${safeNote})\n${lines.join("\n")}`,
+      maxChars,
+    );
+  }
+  const prefix = `<path>${filePath}</path>\n<content>\n`;
+  const closing = "\n</content>";
+  const fullFooter = (truncated: boolean): string =>
+    `\n... [showing ${safeNote}${truncated ? "; output truncated" : ""}]${closing}`;
+  const worstFooterLen = fullFooter(true).length;
+  const maxBodyChars = Math.max(0, maxChars - prefix.length - worstFooterLen);
+  const bodyLines: string[] = [];
+  let used = 0;
+  let truncated = false;
+  for (let i = 0; i < lines.length; i++) {
+    const linePrefix = `${startLine + i}\t`;
+    const rawLine = lines[i]!.replace(/[\r\n]+/gu, " ");
+    const sepLen = bodyLines.length > 0 ? 1 : 0;
+    const needed = sepLen + linePrefix.length + rawLine.length;
+    if (used + needed <= maxBodyChars) {
+      bodyLines.push(`${linePrefix}${rawLine}`);
+      used += needed;
+      continue;
+    }
+    truncated = true;
+    if (bodyLines.length === 0) {
+      const avail = Math.max(0, maxBodyChars - linePrefix.length - 1);
+      bodyLines.push(`${linePrefix}${rawLine.slice(0, avail).replace(/[\uD800-\uDBFF]$/u, "")}…`);
+    }
+    break;
+  }
+  return `${prefix}${bodyLines.join("\n")}${fullFooter(truncated)}`;
+}
+
+function boundRawOutputText(
+  text: string,
+  maxChars = MAX_T3_RAW_OUTPUT_TEXT_CHARS,
+  note = "(output truncated)",
+): string {
+  if (text.length <= maxChars) return text;
+  const suffix = `\n${note}`;
+  const budget = Math.max(0, maxChars - suffix.length);
+  if (budget === 0) return note.slice(0, maxChars);
+  let slice = text.slice(0, budget).replace(/[\uD800-\uDBFF]$/u, "");
+  const lastNewline = slice.lastIndexOf("\n");
+  if (lastNewline > budget * 0.5) {
+    slice = slice.slice(0, lastNewline);
+  }
+  return `${slice}${suffix}`;
+}
+
+function formatSearchRawOutputText(
+  entries: readonly SearchFileMatches[],
+  notes: readonly string[],
+  maxChars = MAX_T3_RAW_OUTPUT_TEXT_CHARS,
+): string {
+  const outLines: string[] = [];
+  let used = 0;
+  let omittedByBudget = false;
+  const baseNotes = [...notes];
+  const reserveFooter = (extra?: string): number => {
+    const all = extra === undefined ? baseNotes : [...baseNotes, extra];
+    return all.length > 0 ? 1 + `(${all.join("; ")})`.length : 0;
+  };
+  const worstFooter = reserveFooter("more matches omitted");
+
+  outer: for (const entry of entries) {
+    if (entry.selectedIndices.length === 0) continue;
+    const heading = `File: ${entry.relative}`;
+    const firstIdx = entry.selectedIndices[0]!;
+    const firstRaw = entry.lineMap.get(firstIdx) ?? "";
+    const firstLine = `L${firstIdx + 1}: ${
+      firstRaw.length > MAX_T3_SEARCH_LINE_CHARS
+        ? `${firstRaw.slice(0, MAX_T3_SEARCH_LINE_CHARS - 1)}…`
+        : firstRaw
+    }`;
+    const pairCost = (outLines.length > 0 ? 1 : 0) + heading.length + 1 + firstLine.length;
+    if (outLines.length > 0 && used + pairCost + worstFooter > maxChars) {
+      omittedByBudget = true;
+      break;
+    }
+    if (outLines.length === 0 && pairCost + worstFooter > maxChars) {
+      // Ensure at least the first match fits even on a very long path/line.
+      const avail = Math.max(16, maxChars - heading.length - 1 - worstFooter - `L${firstIdx + 1}: `.length - 1);
+      outLines.push(heading, `L${firstIdx + 1}: ${firstRaw.slice(0, avail)}…`);
+      used = heading.length + 1 + outLines[1]!.length;
+      if (entry.selectedIndices.length > 1 || entries.length > 1) omittedByBudget = true;
+      break;
+    }
+    outLines.push(heading, firstLine);
+    used += pairCost;
+
+    for (let i = 1; i < entry.selectedIndices.length; i++) {
+      const idx = entry.selectedIndices[i]!;
+      const raw = entry.lineMap.get(idx) ?? "";
+      const matchLine = `L${idx + 1}: ${
+        raw.length > MAX_T3_SEARCH_LINE_CHARS
+          ? `${raw.slice(0, MAX_T3_SEARCH_LINE_CHARS - 1)}…`
+          : raw
+      }`;
+      const lineCost = 1 + matchLine.length;
+      if (used + lineCost + worstFooter > maxChars) {
+        omittedByBudget = true;
+        break outer;
+      }
+      outLines.push(matchLine);
+      used += lineCost;
+    }
+  }
+
+  const finalNotes = omittedByBudget ? [...baseNotes, "more matches omitted"] : baseNotes;
+  if (finalNotes.length > 0) {
+    outLines.push(`(${finalNotes.join("; ")})`);
+  }
+  return outLines.join("\n");
+}
+
 function readError(message: string): ToolResult {
-  return { output: `Error: ${message}`, isError: true, rawOutput: { error: message } };
+  const output = `Error: ${message}`;
+  return { output, isError: true, rawOutput: { error: message, type: "text", text: output } };
 }
 
 function isBinary(buffer: Buffer): boolean {
@@ -1521,26 +1660,32 @@ async function buildFileOutlineResult(
   const language = languageForFile(filePath);
   if (language === null) {
     const ext = path.extname(filePath).toLowerCase() || "(no extension)";
+    const output = `Outline is not supported for ${ext} (${boundedDisplay}). Use search_files or read_file instead.`;
     return {
-      output: `Outline is not supported for ${ext} (${boundedDisplay}). Use search_files or read_file instead.`,
+      output,
       isError: false,
       instructionTargets: [display],
-      rawOutput: { path: filePath, outline: true, supported: false, language: null, symbols: 0 },
+      rawOutput: { path: filePath, outline: true, supported: false, language: null, symbols: 0, type: "text", text: output },
     };
   }
-  const makeTooLargeResult = (sizeBytes: number): ToolResult => ({
-    output: `${boundedDisplay} is too large for outline (${sizeBytes} bytes; limit ${MAX_LINE_COUNT_FILE_BYTES} bytes). Use search_files or read_file with offset/limit.`,
-    isError: false,
-    instructionTargets: [display],
-    rawOutput: {
-      path: filePath,
-      outline: true,
-      supported: true,
-      language,
-      reason: "file_too_large",
-      symbols: 0,
-    },
-  });
+  const makeTooLargeResult = (sizeBytes: number): ToolResult => {
+    const output = `${boundedDisplay} is too large for outline (${sizeBytes} bytes; limit ${MAX_LINE_COUNT_FILE_BYTES} bytes). Use search_files or read_file with offset/limit.`;
+    return {
+      output,
+      isError: false,
+      instructionTargets: [display],
+      rawOutput: {
+        path: filePath,
+        outline: true,
+        supported: true,
+        language,
+        reason: "file_too_large",
+        symbols: 0,
+        type: "text",
+        text: output,
+      },
+    };
+  };
   if (fileSize > MAX_LINE_COUNT_FILE_BYTES) {
     return makeTooLargeResult(fileSize);
   }
@@ -1556,8 +1701,9 @@ async function buildFileOutlineResult(
   const outlineResult = detectOutline(filePath, lines);
   const header = `${boundedDisplay} (${lines.length} ${lines.length === 1 ? "line" : "lines"}, ${outlineResult.language}):`;
   if (outlineResult.entries.length === 0) {
+    const output = `${header}\n(no structural declarations found; use read_file or search_files)`;
     return {
-      output: `${header}\n(no structural declarations found; use read_file or search_files)`,
+      output,
       isError: false,
       instructionTargets: [display],
       rawOutput: {
@@ -1569,6 +1715,8 @@ async function buildFileOutlineResult(
         symbols: 0,
         totalSymbols: 0,
         truncated: false,
+        type: "text",
+        text: boundRawOutputText(output),
       },
     };
   }
@@ -1594,6 +1742,8 @@ async function buildFileOutlineResult(
         symbols: formattedEntries.length,
         totalSymbols: formattedEntries.length,
         truncated: false,
+        type: "text",
+        text: boundRawOutputText(fullBody),
       },
     };
   }
@@ -1625,6 +1775,8 @@ async function buildFileOutlineResult(
       symbols: emitted.length,
       totalSymbols: formattedEntries.length,
       truncated: true,
+      type: "text",
+      text: boundRawOutputText(output),
     },
   };
 }
@@ -1867,20 +2019,31 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     const location = offset > totalLines + (lineHasChars ? 1 : 0)
       ? ` before reaching line ${target}`
       : ` before displaying more of line ${offset}`;
+    const output = `${headerPath}: ${reason}${location}.${continuation}`;
     return {
-      output: `${headerPath}: ${reason}${location}.${continuation}`,
+      output,
       isError: false,
-      rawOutput: { path: filePath, lines: null, offset, ...extra },
+      rawOutput: { path: filePath, lines: null, offset, ...extra, type: "text", text: output },
     };
   }
   if (totalLines === 0 && selected.length === 0) {
-    return { output: `${display}: empty file (0 lines)`, isError: false, rawOutput: { path: filePath, lines: 0 } };
+    return {
+      output: `${display}: empty file (0 lines)`,
+      isError: false,
+      rawOutput: {
+        path: filePath,
+        lines: 0,
+        type: "text",
+        file: { filePath, content: "", startLine: 1, numLines: 0, totalLines: 0 },
+      },
+    };
   }
   if (offset > totalLines && selected.length === 0) {
+    const output = `${display} has ${totalLines} lines; offset ${target} is past the end.`;
     return {
-      output: `${display} has ${totalLines} lines; offset ${target} is past the end.`,
+      output,
       isError: false,
-      rawOutput: { path: filePath, lines: totalLines },
+      rawOutput: { path: filePath, lines: totalLines, type: "text", text: output },
     };
   }
   const lastShown = selected.at(-1)?.lineNumber ?? offset - 1;
@@ -1896,6 +2059,27 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     : stoppedEarly
       ? `${display} (lines ${offset}-${lastShown}+${resume}; file exceeds ${Math.round(MAX_LINE_COUNT_FILE_BYTES / (1024 * 1024))} MB, stopped early)`
       : `${display} (lines ${offset}-${lastShown} of ${totalLines}${resume})`;
+  const anyClipped = selected.some((line) => line.clipped);
+  const isTruncatedRead = hasMore || stoppedEarly || anyClipped || continuedLine;
+  const excerptLines = selected.map((line) => (line.clipped ? `${line.text} …` : line.text));
+  const truncatedNote = hasMore
+    ? `lines ${offset}-${lastShown}+${resume}; ${reason}`
+    : stoppedEarly
+      ? `lines ${offset}-${lastShown}+${resume}; file exceeds ${Math.round(MAX_LINE_COUNT_FILE_BYTES / (1024 * 1024))} MB, stopped early`
+      : anyClipped
+        ? `lines ${offset}-${lastShown} of ${totalLines}${resume}; long line clipped`
+        : `lines ${offset}-${lastShown} of ${totalLines}${resume || `; resumed line ${offset}`}`;
+  const t3FileField = isTruncatedRead
+    ? { text: formatT3FileExcerptText(filePath, offset, excerptLines, truncatedNote) }
+    : {
+        file: {
+          filePath,
+          content: excerptLines.join("\n"),
+          startLine: offset,
+          numLines: selected.length,
+          totalLines,
+        },
+      };
   return {
     output: `${header}\n${chunks.join("\n")}`,
     isError: false,
@@ -1905,6 +2089,8 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
       ...extra,
       offset,
       endLine: lastShown,
+      type: "text",
+      ...t3FileField,
     },
   };
 }
@@ -1936,7 +2122,12 @@ async function toolListDir(args: Record<string, unknown>, context: ToolContext):
   return {
     output: `${display}/\n${body}${footer}`,
     isError: false,
-    rawOutput: { path: dirPath, entries: shown.length, total: entries.length },
+    rawOutput: {
+      path: dirPath,
+      entries: shown.length,
+      total: entries.length,
+      output: boundRawOutputText(`${body}${footer}`),
+    },
   };
 }
 
@@ -2913,6 +3104,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         includedFiles,
         searchedFiles,
         skipped,
+        output: boundRawOutputText(output),
       },
     };
   }
@@ -2983,6 +3175,10 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   }
 
   const finalInfo = buildSearchIncompleteInfo(budgeted.outputBudgetTruncated);
+  const rawSearchOutput =
+    outputMode === "content"
+      ? formatSearchRawOutputText(contentEntries, finalInfo.notes)
+      : boundRawOutputText(budgeted.text);
   return {
     output: budgeted.text,
     isError: false,
@@ -2999,6 +3195,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       includedFiles,
       searchedFiles,
       skipped,
+      output: rawSearchOutput,
     },
   };
 }
@@ -3117,8 +3314,9 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
   if (matches.length === 0) {
     const info = buildGlobIncompleteInfo(false);
     const suffix = info.notes.length > 0 ? ` (incomplete: ${info.notes.join("; ")})` : "";
+    const output = `No files matching ${pattern} in ${displayRoot}.${suffix}`;
     return {
-      output: `No files matching ${pattern} in ${displayRoot}.${suffix}`,
+      output,
       isError: false,
       rawOutput: {
         pattern,
@@ -3129,6 +3327,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
         incompleteReasons: info.incompleteReasons,
         visitedFiles,
         skipped: { unreadable: skippedUnreadable },
+        output: boundRawOutputText(output),
       },
     };
   }
@@ -3157,6 +3356,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
       incompleteReasons: finalInfo.incompleteReasons,
       visitedFiles,
       skipped: { unreadable: skippedUnreadable },
+      output: boundRawOutputText(budgeted.text),
     },
   };
 }
@@ -5883,17 +6083,26 @@ async function toolInspectGit(args: Record<string, unknown>, context: ToolContex
     }
     const { totalLines, slice } = sliceBufferLines(shown.stdout, parsed.offset, parsed.limit);
     if (totalLines === 0) {
+      const output = `${display} @ ${parsed.rev} (empty file)`;
       return {
-        output: `${display} @ ${parsed.rev} (empty file)`,
+        output,
         isError: false,
-        rawOutput: { action: "show", path: targetPath, rev: parsed.rev, totalLines: 0 },
+        rawOutput: {
+          action: "show",
+          path: targetPath,
+          rev: parsed.rev,
+          totalLines: 0,
+          type: "text",
+          text: output,
+        },
       };
     }
     if (parsed.offset > totalLines) {
+      const output = `${display} @ ${parsed.rev} has only ${totalLines} line(s); offset ${parsed.offset} is past end of file.`;
       return {
-        output: `${display} @ ${parsed.rev} has only ${totalLines} line(s); offset ${parsed.offset} is past end of file.`,
+        output,
         isError: false,
-        rawOutput: { action: "show", path: targetPath, rev: parsed.rev, totalLines },
+        rawOutput: { action: "show", path: targetPath, rev: parsed.rev, totalLines, type: "text", text: output },
       };
     }
     const endLine = parsed.offset + slice.length - 1;
@@ -5904,6 +6113,7 @@ async function toolInspectGit(args: Record<string, unknown>, context: ToolContex
     const moreNote =
       endLine < totalLines ? ` (${totalLines - endLine} more line(s) follow; pass offset: ${endLine + 1})` : "";
     const body = `${display} @ ${parsed.rev} (lines ${parsed.offset}-${endLine} of ${totalLines})${moreNote}:\n${numbered.join("\n")}`;
+    const gitShowingNote = `${display} @ ${parsed.rev}, lines ${parsed.offset}-${endLine} of ${totalLines}`;
     return {
       output: truncateMiddle(body, MAX_MODEL_OUTPUT_CHARS),
       isError: false,
@@ -5914,6 +6124,8 @@ async function toolInspectGit(args: Record<string, unknown>, context: ToolContex
         startLine: parsed.offset,
         endLine,
         totalLines,
+        type: "text",
+        text: formatT3FileExcerptText(targetPath, parsed.offset, slice, gitShowingNote),
       },
     };
   }
@@ -5965,10 +6177,21 @@ async function toolInspectGit(args: Record<string, unknown>, context: ToolContex
     if (diffed.exitCode !== 0) {
       throw new Error(diffed.stderr || "git diff failed.");
     }
+    const diffRange = parsed.staged
+      ? parsed.rev !== undefined
+        ? `${parsed.rev} (staged)`
+        : "staged"
+      : parsed.revB !== undefined
+        ? `${parsed.rev ?? "HEAD"}..${parsed.revB}`
+        : (parsed.rev ?? "working tree");
+    const diffTarget =
+      parsed.resolvedPath === undefined ? "" : ` (${context.workspace.display(parsed.resolvedPath)})`;
+    const diffHeader = `Git diff ${diffRange}${diffTarget}`;
     const text = diffed.stdout.toString("utf8").trimEnd();
     if (text.length === 0) {
+      const output = "No differences.";
       return {
-        output: "No differences.",
+        output,
         isError: false,
         rawOutput: {
           action: "diff",
@@ -5977,6 +6200,8 @@ async function toolInspectGit(args: Record<string, unknown>, context: ToolContex
           ...(parsed.revB === undefined ? {} : { rev_b: parsed.revB }),
           ...(parsed.staged ? { staged: true } : {}),
           ...(parsed.statOnly ? { stat_only: true } : {}),
+          type: "text",
+          text: parsed.resolvedPath === undefined ? output : `${diffHeader}: ${output}`,
         },
       };
     }
@@ -5984,8 +6209,11 @@ async function toolInspectGit(args: Record<string, unknown>, context: ToolContex
     const suffix = diffed.stdoutTruncated
       ? "\n...(diff output truncated at byte limit; narrow with path or stat_only: true)"
       : "";
+    const diffOutput = truncateMiddle(`${text}${suffix}`, MAX_MODEL_OUTPUT_CHARS);
+    const diffRawText =
+      parsed.resolvedPath === undefined ? diffOutput : `${diffHeader}\n${diffOutput}`;
     return {
-      output: truncateMiddle(`${text}${suffix}`, MAX_MODEL_OUTPUT_CHARS),
+      output: diffOutput,
       isError: false,
       rawOutput: {
         action: "diff",
@@ -5995,6 +6223,8 @@ async function toolInspectGit(args: Record<string, unknown>, context: ToolContex
         ...(parsed.revB === undefined ? {} : { rev_b: parsed.revB }),
         ...(parsed.staged ? { staged: true } : {}),
         ...(parsed.statOnly ? { stat_only: true } : {}),
+        type: "text",
+        text: boundRawOutputText(diffRawText),
       },
     };
   }
@@ -6015,10 +6245,11 @@ async function toolInspectGit(args: Record<string, unknown>, context: ToolContex
       const { text } = await readExistingTextFile(targetPath, display);
       const hunks = extractConflictHunks(text);
       if (hunks.length === 0) {
+        const output = `No conflict markers found in ${display}.`;
         return {
-          output: `No conflict markers found in ${display}.`,
+          output,
           isError: false,
-          rawOutput: { action: "conflicts", path: targetPath, count: 0, inProgress },
+          rawOutput: { action: "conflicts", path: targetPath, count: 0, inProgress, type: "text", text: output },
         };
       }
       const sections = hunks.map((hunk) => {
@@ -6029,8 +6260,9 @@ async function toolInspectGit(args: Record<string, unknown>, context: ToolContex
         return `Conflict ${hunk.index} (lines ${hunk.startLine}-${hunk.endLine}):\n${numbered.join("\n")}`;
       });
       const header = `${display}: ${hunks.length} conflict hunk(s)${inProgress.length > 0 ? ` (${inProgress.join(", ")} in progress)` : ""}`;
+      const conflictOutput = truncateMiddle(`${header}\n\n${sections.join("\n\n")}`, MAX_MODEL_OUTPUT_CHARS);
       return {
-        output: truncateMiddle(`${header}\n\n${sections.join("\n\n")}`, MAX_MODEL_OUTPUT_CHARS),
+        output: conflictOutput,
         isError: false,
         rawOutput: {
           action: "conflicts",
@@ -6038,6 +6270,8 @@ async function toolInspectGit(args: Record<string, unknown>, context: ToolContex
           count: hunks.length,
           inProgress,
           hunks: hunks.map((h) => ({ index: h.index, startLine: h.startLine, endLine: h.endLine })),
+          type: "text",
+          text: boundRawOutputText(conflictOutput),
         },
       };
     }
@@ -6089,10 +6323,11 @@ async function toolInspectGit(args: Record<string, unknown>, context: ToolContex
   const stateLine =
     inProgress.length > 0 ? `In progress: ${inProgress.join(", ")}` : "In progress: none";
   if (files.length === 0 && !unmerged.stdoutTruncated) {
+    const output = `No conflicted files.\n${stateLine}`;
     return {
-      output: `No conflicted files.\n${stateLine}`,
+      output,
       isError: false,
-      rawOutput: { action: "conflicts", count: 0, files: [], inProgress },
+      rawOutput: { action: "conflicts", count: 0, files: [], inProgress, type: "text", text: output },
     };
   }
   const truncNote = unmerged.stdoutTruncated
@@ -6100,8 +6335,9 @@ async function toolInspectGit(args: Record<string, unknown>, context: ToolContex
     : "";
   const body = `Conflicted files (${files.length}${unmerged.stdoutTruncated ? "+" : ""}):\n${stateLine}\n${files.map((file) => `- ${file}`).join("\n")}${truncNote}`;
   const truncated = unmerged.stdoutTruncated || body.length > MAX_MODEL_OUTPUT_CHARS;
+  const conflictListOutput = truncateMiddle(body, MAX_MODEL_OUTPUT_CHARS);
   return {
-    output: truncateMiddle(body, MAX_MODEL_OUTPUT_CHARS),
+    output: conflictListOutput,
     isError: false,
     rawOutput: {
       action: "conflicts",
@@ -6109,6 +6345,8 @@ async function toolInspectGit(args: Record<string, unknown>, context: ToolContex
       files,
       inProgress,
       ...(truncated ? { truncated: true } : {}),
+      type: "text",
+      text: boundRawOutputText(conflictListOutput),
     },
   };
 }
@@ -6155,14 +6393,16 @@ function toolJobKill(args: Record<string, unknown>, context: ToolContext): ToolR
 function toolJobList(context: ToolContext): ToolResult {
   const jobs = requireJobs(context).list();
   if (jobs.length === 0) {
-    return { output: "No background jobs.", isError: false, rawOutput: { jobs: [] } };
+    const output = "No background jobs.";
+    return { output, isError: false, rawOutput: { jobs: [], type: "text", text: output } };
   }
   const lines = jobs.map(
     (job) =>
       `${job.id}\t${job.status}${job.unread ? " (unread)" : ""}\t${job.exitCode === null ? "-" : String(job.exitCode)}\t${job.command}`,
   );
+  const output = lines.join("\n");
   return {
-    output: lines.join("\n"),
+    output,
     isError: false,
     rawOutput: {
       jobs: jobs.map((job) => ({
@@ -6170,6 +6410,8 @@ function toolJobList(context: ToolContext): ToolResult {
         status: job.status,
         ...(job.unread ? { unread: true } : {}),
       })),
+      type: "text",
+      text: boundRawOutputText(output),
     },
   };
 }
@@ -6874,6 +7116,7 @@ async function toolWebFetch(args: Record<string, unknown>, context: ToolContext)
       contentType: response.contentType,
       format,
       length: content.length,
+      output: boundRawOutputText(output),
     },
   };
 }
@@ -7144,20 +7387,35 @@ async function toolWebSearch(args: Record<string, unknown>, context: ToolContext
       : parseWebSearchResults(response.text, response.finalUrl, limit)
   ).slice(0, limit);
   if (results.length === 0) {
+    const output = `No web results for "${input.query}".`;
     return {
-      output: `No web results for "${input.query}".`,
+      output,
       isError: false,
-      rawOutput: { query: input.query, results: [] },
+      rawOutput: {
+        query: input.query,
+        results: [],
+        action: { type: "search", query: input.query, sources: [] },
+      },
     };
   }
   const lines = results.map(
     (result, index) =>
       `${index + 1}. ${result.title}\n${result.url}${result.snippet.length > 0 ? `\n${result.snippet}` : ""}`,
   );
+  const output = truncateMiddle(lines.join("\n\n"), MAX_MODEL_OUTPUT_CHARS);
   return {
-    output: truncateMiddle(lines.join("\n\n"), MAX_MODEL_OUTPUT_CHARS),
+    output,
     isError: false,
-    rawOutput: { query: input.query, results },
+    rawOutput: {
+      query: input.query,
+      results,
+      action: {
+        type: "search",
+        query: input.query,
+        sources: results.map((result) => ({ url: result.url })),
+      },
+      output: boundRawOutputText(output),
+    },
   };
 }
 
@@ -7209,10 +7467,17 @@ export async function executeTool(
         if (skill === undefined) {
           throw new Error(`Unknown skill "${id}".`);
         }
+        const output = `Skill ${skill.id} (${skill.path}):\n\n${skill.body.trim()}`;
         return {
-          output: `Skill ${skill.id} (${skill.path}):\n\n${skill.body.trim()}`,
+          output,
           isError: false,
-          rawOutput: { id: skill.id, name: skill.name, path: skill.path },
+          rawOutput: {
+            id: skill.id,
+            name: skill.name,
+            path: skill.path,
+            type: "text",
+            text: boundRawOutputText(output),
+          },
         };
       }
       case "subagent":
@@ -7260,7 +7525,7 @@ export function toolKindForName(name: string): ToolKind {
     case "glob":
       return "search";
     case "web_fetch":
-      return "read";
+      return "fetch";
     case "write_file":
     case "edit_file":
     case "edit_batch":
