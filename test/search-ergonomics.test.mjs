@@ -1203,3 +1203,234 @@ test("review regressions: output-budget cursor drops no files, intra-file cursor
     removeDir(root);
   }
 });
+
+test("glob skips noisy files by default with a note and supports include_noisy, and search_files paginates past per-file caps", async () => {
+  const root = tempDir("glob-noisy-and-perfile-cursor");
+  try {
+    writeFile(root, "src/app.ts", "export const ok = true;\n");
+    writeFile(root, "package-lock.json", "{}\n");
+    writeFile(root, "dist/app.min.js", "var x=1;\n");
+    writeFile(root, "dist/app.js.map", "{}\n");
+
+    const ctx = makeContext(root);
+
+    // 1. glob skips noisy files by default, reports note, and does not count them toward visitedFiles.
+    const defaultGlob = await executeTool("glob", { pattern: "**/*" }, ctx);
+    assert.equal(defaultGlob.isError, false);
+    assert.deepEqual(
+      defaultGlob.rawOutput.files.map((f) => f.replace(/\\/g, "/")),
+      ["src/app.ts"],
+    );
+    assert.equal(defaultGlob.rawOutput.skipped.noisy, 3);
+    assert.equal(defaultGlob.rawOutput.visitedFiles, 1);
+    assert.match(defaultGlob.output, /skipped 3 noisy\/generated files \(pass include_noisy: true to include\)/);
+
+    // include_noisy: true returns all files.
+    const noisyGlob = await executeTool("glob", { pattern: "**/*", include_noisy: true }, ctx);
+    assert.equal(noisyGlob.isError, false);
+    assert.equal(noisyGlob.rawOutput.files.length, 4);
+    assert.equal(noisyGlob.rawOutput.skipped.noisy, 0);
+    assert.doesNotMatch(noisyGlob.output, /noisy\/generated/);
+
+    // Explicit noisy pattern still matches without include_noisy: true.
+    const explicitGlob = await executeTool("glob", { pattern: "**/*.min.js" }, ctx);
+    assert.equal(explicitGlob.isError, false);
+    assert.deepEqual(
+      explicitGlob.rawOutput.files.map((f) => f.replace(/\\/g, "/")),
+      ["dist/app.min.js"],
+    );
+    assert.equal(explicitGlob.rawOutput.skipped.noisy, 0);
+
+    // 2. search_files per-file cap continuation returns later files on page 1 AND paginates remaining in-file matches.
+    const denseRoot = tempDir("perfile-cursor-dir");
+    try {
+      const denseLines = Array.from({ length: 35 }, (_, i) => `DENSE_HIT_${String(i + 1).padStart(2, "0")}`);
+      writeFile(denseRoot, "a_dense.ts", denseLines.join("\n") + "\n");
+      writeFile(denseRoot, "b_later.ts", "DENSE_HIT_LATER_1\nDENSE_HIT_LATER_2\n");
+      const denseCtx = makeContext(denseRoot);
+
+      const collected = [];
+      let cur;
+      let pages = 0;
+      while (true) {
+        pages += 1;
+        assert.ok(pages <= 5, "per-file cap pagination should finish in 3 pages");
+        const res = await executeTool(
+          "search_files",
+          {
+            pattern: "DENSE_HIT_",
+            literal: true,
+            context_lines: 0,
+            ...(cur === undefined ? {} : { cursor: cur }),
+          },
+          denseCtx,
+        );
+        assert.equal(res.isError, false);
+        const pageHits = [...res.output.matchAll(/:\d+: (DENSE_HIT_[A-Z0-9_]+)/g)].map((m) => m[1]);
+        if (pages === 1) {
+          // Page 1 shows first 15 of a_dense.ts AND both hits from b_later.ts (no starvation).
+          assert.equal(pageHits.length, 17);
+          assert.ok(pageHits.includes("DENSE_HIT_LATER_1"));
+          assert.ok(pageHits.includes("DENSE_HIT_LATER_2"));
+          assert.equal(res.rawOutput.complete, false);
+          assert.ok(res.rawOutput.cursor);
+        }
+        collected.push(...pageHits);
+        if (res.rawOutput.complete) break;
+        cur = res.rawOutput.cursor;
+        assert.ok(cur, "expected cursor while capped matches remain");
+      }
+      assert.equal(pages, 3);
+      assert.equal(collected.length, 37);
+      assert.equal(new Set(collected).size, 37);
+
+      // Two 20-match files resumed with max_results: 5 must not drop the second capped file,
+      // and a zero-match timeout during replay must preserve the cursor.
+      const twoRoot = tempDir("perfile-two-capped");
+      try {
+        writeFile(twoRoot, "a.ts", Array.from({ length: 20 }, (_, i) => `TWO_HIT_A_${i + 1}`).join("\n") + "\n");
+        writeFile(twoRoot, "b.ts", Array.from({ length: 20 }, (_, i) => `TWO_HIT_B_${i + 1}`).join("\n") + "\n");
+        const twoCtx = makeContext(twoRoot);
+        const p1 = await executeTool("search_files", { pattern: "TWO_HIT_", literal: true, context_lines: 0 }, twoCtx);
+        assert.equal(p1.isError, false);
+        assert.equal(p1.rawOutput.matches, 30);
+        assert.ok(p1.rawOutput.cursor);
+
+        // Timeout during replay returns zero matches WITH cursor preserved.
+        const timedOutReplay = await executeTool(
+          "search_files",
+          { pattern: "TWO_HIT_", literal: true, context_lines: 0, max_results: 5, cursor: p1.rawOutput.cursor },
+          { ...twoCtx, searchTimeBudgetMs: 0 },
+        );
+        assert.equal(timedOutReplay.isError, false);
+        assert.equal(timedOutReplay.rawOutput.matches, 0);
+        assert.ok(timedOutReplay.rawOutput.cursor, "timeout during capped replay must preserve cursor");
+
+        const p2 = await executeTool(
+          "search_files",
+          { pattern: "TWO_HIT_", literal: true, context_lines: 0, max_results: 5, cursor: timedOutReplay.rawOutput.cursor },
+          twoCtx,
+        );
+        assert.equal(p2.isError, false);
+        assert.equal(p2.rawOutput.matches, 5);
+        assert.ok(p2.rawOutput.visitedFiles >= 1);
+        assert.ok(p2.rawOutput.cursor, "second capped file must not be dropped when first fills max_results");
+
+        const p3 = await executeTool(
+          "search_files",
+          { pattern: "TWO_HIT_", literal: true, context_lines: 0, max_results: 5, cursor: p2.rawOutput.cursor },
+          twoCtx,
+        );
+        assert.equal(p3.isError, false);
+        assert.equal(p3.rawOutput.matches, 5);
+        assert.equal(p3.rawOutput.complete, true);
+        assert.equal(p3.rawOutput.cursor, undefined);
+
+        // Crafted cursor with .. in cappedFiles path is rejected cleanly.
+        const decoded = JSON.parse(Buffer.from(p1.rawOutput.cursor, "base64url").toString("utf8"));
+        decoded.cappedFiles = [{ path: "../outside.ts", afterLine: 1 }];
+        const forged = Buffer.from(JSON.stringify(decoded), "utf8").toString("base64url");
+        const forgedRes = await executeTool(
+          "search_files",
+          { pattern: "TWO_HIT_", literal: true, context_lines: 0, cursor: forged },
+          twoCtx,
+        );
+        assert.equal(forgedRes.isError, true);
+        assert.match(forgedRes.output, /Invalid search_files cursor/);
+      } finally {
+        removeDir(twoRoot);
+      }
+
+      // glob pagination does not double-count skipped noisy files across pages, and brace patterns/deno.lock work.
+      const globPageRoot = tempDir("glob-noisy-pages");
+      try {
+        writeFile(globPageRoot, "a.ts", "x");
+        writeFile(globPageRoot, "b.min.js", "x");
+        writeFile(globPageRoot, "c.ts", "x");
+        writeFile(globPageRoot, "d.min.js", "x");
+        writeFile(globPageRoot, "deno.lock", "{}");
+        writeFile(globPageRoot, "gradle.lockfile", "");
+        const gCtx = makeContext(globPageRoot);
+
+        const gp1 = await executeTool("glob", { pattern: "**/*", limit: 1 }, gCtx);
+        assert.equal(gp1.isError, false);
+        assert.deepEqual(gp1.rawOutput.files, ["a.ts"]);
+        assert.equal(gp1.rawOutput.skipped.noisy, 0);
+        assert.ok(gp1.rawOutput.cursor);
+
+        const gp2 = await executeTool("glob", { pattern: "**/*", limit: 1, cursor: gp1.rawOutput.cursor }, gCtx);
+        assert.equal(gp2.isError, false);
+        assert.deepEqual(gp2.rawOutput.files, ["c.ts"]);
+        assert.equal(gp2.rawOutput.skipped.noisy, 4);
+        assert.equal(gp2.rawOutput.complete, true);
+
+        const braceRes = await executeTool("glob", { pattern: "**/{deno.lock,a.ts}" }, gCtx);
+        assert.equal(braceRes.isError, false);
+        assert.equal(braceRes.rawOutput.files.length, 2);
+
+        // Explicit wildcard lockb matches bun.lockb, while directory brace {map,src} does NOT disable noisy skipping.
+        writeFile(globPageRoot, "bun.lockb", "x");
+        writeFile(globPageRoot, "src/app.min.js", "x");
+        const lockbRes = await executeTool("glob", { pattern: "**/*.lockb" }, gCtx);
+        assert.equal(lockbRes.rawOutput.files.length, 1);
+        const dirMapRes = await executeTool("glob", { pattern: "**/{map,src}/**/*.js" }, gCtx);
+        assert.equal(dirMapRes.rawOutput.files.length, 0);
+        assert.equal(dirMapRes.rawOutput.skipped.noisy, 1);
+
+        // Resumed walk preserves startAfterLine even when prefetch ran while probing:
+        // page 1 max_results=20 (15 from a + 5 from b), page 2 max_results=5 (5 remaining from a),
+        // page 3 must still return the remaining 15 from b.
+        const splitRoot = tempDir("perfile-preserve-afterline");
+        try {
+          writeFile(splitRoot, ".gitignore", "ignored.ts\n");
+          writeFile(splitRoot, "ignored.ts", "SPLIT_HIT_IGNORED\n");
+          writeFile(splitRoot, "a.ts", Array.from({ length: 20 }, (_, i) => `SPLIT_HIT_A_${i + 1}`).join("\n") + "\n");
+          writeFile(splitRoot, "b.ts", Array.from({ length: 20 }, (_, i) => `SPLIT_HIT_B_${i + 1}`).join("\n") + "\n");
+          const sCtx = makeContext(splitRoot);
+          const s1 = await executeTool(
+            "search_files",
+            { pattern: "SPLIT_HIT_", literal: true, context_lines: 0, max_results: 20 },
+            sCtx,
+          );
+          assert.equal(s1.rawOutput.matches, 20);
+          assert.ok(s1.rawOutput.cursor);
+
+          // Forged cursor injecting a gitignored file in cappedFiles must NOT leak gitignored contents.
+          const dec = JSON.parse(Buffer.from(s1.rawOutput.cursor, "base64url").toString("utf8"));
+          dec.cappedFiles = [{ path: "ignored.ts", afterLine: 1 }];
+          const forgedIgnoreCursor = Buffer.from(JSON.stringify(dec), "utf8").toString("base64url");
+          const forgedIgnoreRes = await executeTool(
+            "search_files",
+            { pattern: "SPLIT_HIT_", literal: true, context_lines: 0, max_results: 5, cursor: forgedIgnoreCursor },
+            sCtx,
+          );
+          assert.doesNotMatch(forgedIgnoreRes.output, /SPLIT_HIT_IGNORED/);
+
+          const s2 = await executeTool(
+            "search_files",
+            { pattern: "SPLIT_HIT_", literal: true, context_lines: 0, max_results: 5, cursor: s1.rawOutput.cursor },
+            sCtx,
+          );
+          assert.equal(s2.rawOutput.matches, 5);
+          assert.ok(s2.rawOutput.cursor);
+
+          const s3 = await executeTool(
+            "search_files",
+            { pattern: "SPLIT_HIT_", literal: true, context_lines: 0, max_results: 20, cursor: s2.rawOutput.cursor },
+            sCtx,
+          );
+          assert.equal(s3.rawOutput.matches, 15);
+          assert.equal(s3.rawOutput.complete, true);
+        } finally {
+          removeDir(splitRoot);
+        }
+      } finally {
+        removeDir(globPageRoot);
+      }
+    } finally {
+      removeDir(denseRoot);
+    }
+  } finally {
+    removeDir(root);
+  }
+});
