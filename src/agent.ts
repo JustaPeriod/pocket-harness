@@ -1514,7 +1514,7 @@ export class HarnessCore {
     try {
       await this.ensureExtensionsLoaded(session, host, signal);
     } catch (error) {
-      if (promptCancelled()) return "cancelled";
+      if (promptCancelled() || error instanceof CancelledWithOutputError) return "cancelled";
       throw error;
     }
     if (promptCancelled()) return "cancelled";
@@ -3330,7 +3330,7 @@ export class HarnessCore {
           return;
         }
         if (outcome === "cancelled" || signal.aborted) {
-          throw abortError();
+          throw new CancelledWithOutputError("Cancelled by the user.");
         }
         if (outcome !== "allow") {
           host.debug?.("Skipped workspace plugins and hooks because permission was denied.");
@@ -4197,7 +4197,7 @@ export class HarnessCore {
         status: "failed",
         content: textUpdate("Permission request cancelled."),
       });
-      throw abortError();
+      throw new CancelledWithOutputError("Error: Cancelled by the user before this tool ran.");
     }
     if (outcome !== "allow") {
       await host.emit({
