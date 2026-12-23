@@ -735,7 +735,7 @@ test("ACP advertises workspace skills for T3 and preserves skill mentions in pro
     assert.match(request.messages[0].content, /fixture-manual \[manual-only\]/);
     assert.match(request.messages[0].content, /fixture-home/);
     assert.doesNotMatch(request.messages[0].content, /fixture-foreign|Foreign instructions/);
-    assert.match(request.messages[0].content, /When the user requests a listed skill with \$skill-id/);
+    assert.match(request.messages[0].content, /including when the user requests \$skill-id/);
 
     const homeSession = await client.request("session/new", { cwd: personalHome, mcpServers: [] });
     const homeCommands = client.notifications.find((entry) => entry.params?.sessionId === homeSession.sessionId && entry.params.update.sessionUpdate === "available_commands_update").params.update.availableCommands;

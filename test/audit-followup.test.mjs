@@ -432,7 +432,7 @@ test("a model can use the complete continuation call returned by read_file", asy
 test("foreground shell preserves late failure text after output truncation", async () => {
   const root = tempDir();
   try {
-    const command = `node -e "process.stdout.write('x'.repeat(230000)+'LATE-FAILURE');process.exit(7)"`;
+    const command = `node -e "process.stdout.write('x'.repeat(230000)+'LATE-FAILURE');process.exitCode=7"`;
     const result = await executeTool("shell", { command }, context(root));
     assert.equal(result.isError, true);
     assert.equal(result.rawOutput.exitCode, 7);
@@ -466,14 +466,14 @@ test("prompt images share attachment quota and checkpoints remain recoverable", 
     const imageA = { type: "image", mimeType: "image/png", data: Buffer.alloc(3000, 1).toString("base64") };
     const imageB = { type: "image", mimeType: "image/png", data: Buffer.alloc(3000, 2).toString("base64") };
     const now = new Date().toISOString();
-    const session = { id: "images", cwd: root, createdAt: now, updatedAt: now, messages: [{ role: "user", content: [imageA] }], archivedMessages: [], transcript: [{ id: "one", role: "user", text: "", images: [imageA] }] };
+    const session = { id: "images", cwd: root, createdAt: now, updatedAt: now, messages: [{ role: "user", content: [imageA] }], archivedMessages: [], transcript: [{ id: "one", role: "user", text: "", parts: [imageA] }] };
     const store = new SessionStore(root, { snapshotFsync: false, maxAttachmentBytes: 4000, maxSessionAttachmentBytes: 4000 });
     store.assertAttachmentCapacity(session.id, { ...session, messages: [], transcript: [] }, [imageA, imageA]);
     store.save(session);
     assert.equal(fs.readdirSync(path.join(root, "sessions", "images.attachments")).length, 1);
     assert.doesNotMatch(fs.readFileSync(path.join(root, "sessions", "images.json"), "utf8"), /AQEBAQEBAQEB/);
     store.saveCursor(session.id, "cursor", session);
-    assert.equal(store.loadCursor(session.id, "cursor").transcript[0].images[0].data, imageA.data);
+    assert.equal(store.loadCursor(session.id, "cursor").transcript[0].parts[0].data, imageA.data);
     const config = { baseUrl: "http://127.0.0.1:1/v1", apiKey: "test", model: "test", autoCompact: false, requestTimeoutMs: 1000, shellTimeoutMs: 1000, dataDir: root, debug: false };
     const core = new HarnessCore(config, store);
     const live = core.newSession(root);
