@@ -8,6 +8,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { stripVTControlCharacters } from "node:util";
 import * as vm from "node:vm";
 import * as zlib from "node:zlib";
 
@@ -2205,7 +2206,12 @@ async function readWholeDecodedFile(
   }
 
   if (outputLimitReached && selected.length === 0) {
-    const output = `${headerPath}: output limit reached before displaying line ${offset}${encodingNote}.`;
+    const canOutline =
+      encodingLabel !== "unknown" &&
+      fullBuffer.byteLength <= MAX_LINE_COUNT_FILE_BYTES &&
+      languageForFile(filePath) !== null;
+    const outlineHint = canOutline ? "; use outline: true to list declarations" : "";
+    const output = `${headerPath}: output limit reached before displaying line ${offset}${encodingNote}${outlineHint}.`;
     return {
       output,
       isError: false,
@@ -2229,9 +2235,15 @@ async function readWholeDecodedFile(
   const anyClipped = selected.some((line) => line.clipped);
   const isTruncated = outputLimitReached || anyClipped;
   const reason = `output limit reached at line ${lastShown}`;
+  const showOutlineHint =
+    encodingLabel !== "unknown" &&
+    fullBuffer.byteLength <= MAX_LINE_COUNT_FILE_BYTES &&
+    languageForFile(filePath) !== null &&
+    (outputLimitReached || (selected.length < allLines.length && allLines.length >= 300));
+  const outlineHint = showOutlineHint ? "; use outline: true to list declarations" : "";
   const header = outputLimitReached
-    ? `${headerPath} (lines ${offset}-${lastShown} of ${allLines.length}${encodingNote}; ${reason}).`
-    : `${display} (lines ${offset}-${lastShown} of ${allLines.length}${encodingNote})`;
+    ? `${headerPath} (lines ${offset}-${lastShown} of ${allLines.length}${encodingNote}; ${reason}${outlineHint}).`
+    : `${display} (lines ${offset}-${lastShown} of ${allLines.length}${encodingNote}${outlineHint})`;
   const excerptLines = selected.map((line) => (line.clipped ? `${line.text} …` : line.text));
   const t3FileField = isTruncated
     ? { text: formatT3FileExcerptText(filePath, offset, excerptLines, `lines ${offset}-${lastShown} of ${allLines.length}; ${reason}`) }
@@ -2551,7 +2563,13 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     const location = offset > totalLines + (lineHasChars ? 1 : 0)
       ? ` before reaching line ${target}`
       : ` before displaying more of line ${offset}`;
-    const output = `${headerPath}: ${reason}${location}.${continuation}`;
+    const canOutline =
+      !stoppedEarly &&
+      !sawInvalidUtf8 &&
+      stat.size <= MAX_LINE_COUNT_FILE_BYTES &&
+      languageForFile(filePath) !== null;
+    const outlineHint = canOutline ? "; use outline: true to list declarations" : "";
+    const output = `${headerPath}: ${reason}${location}${outlineHint}.${continuation}`;
     return {
       output,
       isError: false,
@@ -2587,11 +2605,18 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     `${String(line.lineNumber).padStart(width, " ")} | ${line.text}${line.clipped ? ` … (${continuationLabel})` : ""}`);
   const resume = continuedLine && offset === completeLines + 1 ? `; resumed line ${offset}` : "";
   const encodingNote = sawInvalidUtf8 ? "; contains non-UTF-8 bytes" : "";
+  const showOutlineHint =
+    !stoppedEarly &&
+    !sawInvalidUtf8 &&
+    stat.size <= MAX_LINE_COUNT_FILE_BYTES &&
+    languageForFile(filePath) !== null &&
+    (hasMore || (selected.length < totalLines && totalLines >= 300));
+  const outlineHint = showOutlineHint ? "; use outline: true to list declarations" : "";
   const header = hasMore
-    ? `${headerPath} (lines ${offset}-${lastShown}+${resume}${encodingNote}; ${reason}).${continuation}`
+    ? `${headerPath} (lines ${offset}-${lastShown}+${resume}${encodingNote}; ${reason}${outlineHint}).${continuation}`
     : stoppedEarly
       ? `${display} (lines ${offset}-${lastShown}+${resume}${encodingNote}; file exceeds ${Math.round(MAX_LINE_COUNT_FILE_BYTES / (1024 * 1024))} MB, stopped early)`
-      : `${display} (lines ${offset}-${lastShown} of ${totalLines}${resume}${encodingNote})`;
+      : `${display} (lines ${offset}-${lastShown} of ${totalLines}${resume}${encodingNote}${outlineHint})`;
   const anyClipped = selected.some((line) => line.clipped);
   const isTruncatedRead = hasMore || stoppedEarly || anyClipped || continuedLine;
   const excerptLines = selected.map((line) => (line.clipped ? `${line.text} …` : line.text));
@@ -6490,11 +6515,80 @@ async function toolApplyPatch(args: Record<string, unknown>, context: ToolContex
 // clean-exit native stderr, and silenced cmdlet errors (-ErrorAction
 // SilentlyContinue/Ignore) exit 0, while real PowerShell errors and nonzero
 // native exit codes fail accurately.
+const ANSI_FAST_CHECK_RE = /[\x1b\x90\x98\x9b\x9d\x9e\x9f]/u;
+const COMPLETE_STRING_SEQ_RE =
+  /(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)/gu;
+const TRAILING_INCOMPLETE_ANSI_RE =
+  /(?:\x1b(?:\[[^\x40-\x7e]*|\][^\x07\x1b\x9c]*\x1b?|[PX^_][^\x1b\x9c]*\x1b?|[\x20-\x2f]+|)|(?:\x9b[^\x40-\x7e]*)|(?:\x9d[^\x07\x1b\x9c]*\x1b?)|(?:[\x90\x98\x9e\x9f][^\x1b\x9c]*\x1b?))$/u;
+
+function stripAnsi(text: string): string {
+  if (!ANSI_FAST_CHECK_RE.test(text)) return text;
+  // Strip trailing incomplete sequences, complete string-terminated sequences
+  // (7-bit/8-bit OSC, DCS, SOS, PM, APC), and ECMA-48 nF / DECSC-DECRC sequences
+  // (ESC 7 / ESC 8 / ESC <0x20-0x2f>+ <0x30-0x7e>) that Node's stripVTControlCharacters
+  // otherwise misses or misparses.
+  const withoutStrings = text
+    .replace(TRAILING_INCOMPLETE_ANSI_RE, "")
+    .replace(COMPLETE_STRING_SEQ_RE, "")
+    .replace(/\x1b(?:[78]|[\x20-\x2f]+[\x30-\x7e])/gu, "");
+  return stripVTControlCharacters(withoutStrings);
+}
+
+function splitCompleteAnsiPrefix(text: string): { complete: string; pending: string } {
+  const match = TRAILING_INCOMPLETE_ANSI_RE.exec(text);
+  if (match === null) return { complete: text, pending: "" };
+  const seq = match[0];
+  if (seq.length > 2048) {
+    // Discard oversized incomplete sequence body while staying in-sequence until terminated.
+    const opener = seq.startsWith("\x1b") ? seq.slice(0, 2) : seq.slice(0, 1);
+    const trailingEsc = seq.endsWith("\x1b") ? "\x1b" : "";
+    return { complete: text.slice(0, match.index), pending: `${opener}${trailingEsc}` };
+  }
+  return { complete: text.slice(0, match.index), pending: seq };
+}
+
+function createAnsiStreamStripper(): {
+  push(text: string): string;
+  end(): string;
+} {
+  let pending = "";
+  return {
+    push(text: string): string {
+      if (text.length === 0) return "";
+      const combined = pending.length === 0 ? text : pending + text;
+      if (!ANSI_FAST_CHECK_RE.test(combined)) {
+        pending = "";
+        return combined;
+      }
+      const { complete, pending: nextPending } = splitCompleteAnsiPrefix(combined);
+      pending = nextPending;
+      return complete.length === 0 ? "" : stripAnsi(complete);
+    },
+    end(): string {
+      if (pending.length === 0) return "";
+      const tail = pending;
+      pending = "";
+      return stripAnsi(tail);
+    },
+  };
+}
+
+function buildShellChildEnv(extraEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return mergeChildEnv(buildChildEnv(process.env), {
+    ...extraEnv,
+    FORCE_COLOR: undefined,
+    CLICOLOR_FORCE: undefined,
+    NO_COLOR: "1",
+    TERM: "dumb",
+  });
+}
+
 function wrapPowerShellCommand(command: string): string {
   return [
     "try {",
     "  [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
     "  $OutputEncoding = [Console]::OutputEncoding",
+    "  if ($null -ne $PSStyle) { $PSStyle.OutputRendering = 'PlainText' }",
     "} catch {}",
     "$ErrorActionPreference = 'Continue'",
     "$global:LASTEXITCODE = 0",
@@ -6568,9 +6662,10 @@ export async function runHookCommand(
     let timer: NodeJS.Timeout | undefined;
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
+    const stderrAnsi = createAnsiStreamStripper();
     const child = spawn(shell.executable, [...shell.argsPrefix, script], {
       cwd,
-      env: buildChildEnv(process.env),
+      env: buildShellChildEnv(),
       windowsHide: true,
       detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
@@ -6584,7 +6679,7 @@ export async function runHookCommand(
       settled = true;
       cleanup();
       stdout += stdoutDecoder.end();
-      stderr += stderrDecoder.end();
+      stderr += stderrAnsi.push(stderrDecoder.end()) + stderrAnsi.end();
       resolve({
         stdout: stdout.slice(-100_000),
         stderr: stderr.slice(-100_000),
@@ -6612,7 +6707,7 @@ export async function runHookCommand(
       if (stdout.length > 200_000) stdout = stdout.slice(-200_000);
     });
     child.stderr?.on("data", (chunk: Buffer | string) => {
-      stderr += decodeChunk(stderrDecoder, chunk);
+      stderr += stderrAnsi.push(decodeChunk(stderrDecoder, chunk));
       if (stderr.length > 200_000) stderr = stderr.slice(-200_000);
     });
     child.stdin?.on("error", () => {
@@ -6695,7 +6790,7 @@ export class ShellJobManager {
     const id = `job_${this.nextId++}`;
     const child = spawn(shell.executable, [...shell.argsPrefix, script], {
       cwd,
-      env: buildChildEnv(process.env),
+      env: buildShellChildEnv(),
       windowsHide: true,
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
@@ -6736,6 +6831,8 @@ export class ShellJobManager {
     job.timer?.unref?.();
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
+    const stdoutAnsi = createAnsiStreamStripper();
+    const stderrAnsi = createAnsiStreamStripper();
     const appendText = (stream: "stdout" | "stderr", text: string): void => {
       if (text.length === 0) return;
       if (stream === "stdout") {
@@ -6760,7 +6857,9 @@ export class ShellJobManager {
         job.unread = true;
       }
       const decoder = stream === "stdout" ? stdoutDecoder : stderrDecoder;
-      appendText(stream, decodeChunk(decoder, chunk));
+      const decoded = decodeChunk(decoder, chunk);
+      const clean = stream === "stdout" ? stdoutAnsi.push(decoded) : stderrAnsi.push(decoded);
+      appendText(stream, clean);
     };
     child.stdout?.on("data", (chunk: Buffer | string) => append("stdout", chunk));
     child.stderr?.on("data", (chunk: Buffer | string) => append("stderr", chunk));
@@ -6769,12 +6868,12 @@ export class ShellJobManager {
       job.exitCode = null;
     });
     child.on("close", (code, signal) => {
-      const stdoutTail = stdoutDecoder.end();
+      const stdoutTail = stdoutAnsi.push(stdoutDecoder.end()) + stdoutAnsi.end();
       if (stdoutTail.length > 0) {
         appendText("stdout", stdoutTail);
         if (job.status !== "running") job.unread = true;
       }
-      const stderrTail = stderrDecoder.end();
+      const stderrTail = stderrAnsi.push(stderrDecoder.end()) + stderrAnsi.end();
       if (stderrTail.length > 0) {
         appendText("stderr", stderrTail);
         if (job.status !== "running") job.unread = true;
@@ -6915,19 +7014,21 @@ function formatJobResult(job: ShellJobSnapshot): ToolResult {
   ];
   if (job.exitCode !== null) lines.push(`exit code: ${job.exitCode}`);
   if (job.status === "running") lines.push("(job is still running)");
-  const stdoutDisplayTruncated = job.stdoutTruncated || job.stdout.length > 20_000;
-  const stderrDisplayTruncated = job.stderrTruncated || job.stderr.length > 20_000;
-  const stdoutRawTruncated = job.stdoutTruncated || job.stdout.length > 10_000;
-  const stderrRawTruncated = job.stderrTruncated || job.stderr.length > 10_000;
+  const cleanStdout = stripAnsi(job.stdout);
+  const cleanStderr = stripAnsi(job.stderr);
+  const stdoutDisplayTruncated = job.stdoutTruncated || cleanStdout.length > 20_000;
+  const stderrDisplayTruncated = job.stderrTruncated || cleanStderr.length > 20_000;
+  const stdoutRawTruncated = job.stdoutTruncated || cleanStdout.length > 10_000;
+  const stderrRawTruncated = job.stderrTruncated || cleanStderr.length > 10_000;
   lines.push(
     `streams: stdout ${job.stdoutBytes} bytes${stdoutDisplayTruncated ? " (truncated)" : ""}, stderr ${job.stderrBytes} bytes${stderrDisplayTruncated ? " (truncated)" : ""}`,
   );
   const stdoutBody = job.stdoutTruncated
-    ? job.stdout.slice(-20_000)
-    : truncateMiddle(job.stdout, 20_000);
+    ? cleanStdout.slice(-20_000)
+    : truncateMiddle(cleanStdout, 20_000);
   const stderrBody = job.stderrTruncated
-    ? job.stderr.slice(-20_000)
-    : truncateMiddle(job.stderr, 20_000);
+    ? cleanStderr.slice(-20_000)
+    : truncateMiddle(cleanStderr, 20_000);
   lines.push(
     `stdout:\n${stdoutBody || "(empty)"}${job.stdoutTruncated ? "\n(earlier stdout truncated)" : ""}`,
   );
@@ -6942,8 +7043,8 @@ function formatJobResult(job: ShellJobSnapshot): ToolResult {
       job_id: job.id,
       status: job.status,
       exitCode: job.exitCode,
-      stdout: job.stdoutTruncated ? job.stdout.slice(-10_000) : truncateMiddle(job.stdout, 10_000),
-      stderr: job.stderrTruncated ? job.stderr.slice(-10_000) : truncateMiddle(job.stderr, 10_000),
+      stdout: job.stdoutTruncated ? cleanStdout.slice(-10_000) : truncateMiddle(cleanStdout, 10_000),
+      stderr: job.stderrTruncated ? cleanStderr.slice(-10_000) : truncateMiddle(cleanStderr, 10_000),
       stdoutBytes: job.stdoutBytes,
       stderrBytes: job.stderrBytes,
       stderrNonEmpty: job.stderrBytes > 0,
@@ -6988,10 +7089,12 @@ async function runChildProcess(
     let timeoutFallback: NodeJS.Timeout | undefined;
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
+    const stdoutAnsi = createAnsiStreamStripper();
+    const stderrAnsi = createAnsiStreamStripper();
 
     const child = spawn(executable, [...execArgs], {
       cwd: context.workspace.cwd,
-      env: mergeChildEnv(buildChildEnv(process.env), extraEnv),
+      env: buildShellChildEnv(extraEnv),
       windowsHide: true,
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
@@ -7003,8 +7106,10 @@ async function runChildProcess(
       terminationUnconfirmed = false,
     ): ToolResult => {
       const exitCode = code ?? (closeSignal ? 128 : null);
-      const stdoutText = stdoutTruncated ? stdout.slice(-20_000) : truncateMiddle(stdout, 20_000);
-      const stderrText = stderrTruncated ? stderr.slice(-20_000) : truncateMiddle(stderr, 20_000);
+      const cleanStdout = stripAnsi(stdout);
+      const cleanStderr = stripAnsi(stderr);
+      const stdoutText = stdoutTruncated ? cleanStdout.slice(-20_000) : truncateMiddle(cleanStdout, 20_000);
+      const stderrText = stderrTruncated ? cleanStderr.slice(-20_000) : truncateMiddle(cleanStderr, 20_000);
       const lines: string[] = [];
       if (timedOut) {
         lines.push(
@@ -7017,10 +7122,10 @@ async function runChildProcess(
       } else if (spawnError !== undefined) {
         lines.push(`Error: Could not start ${processLabel}: ${spawnError.message}`);
       }
-      const stdoutDisplayTruncated = stdoutTruncated || stdout.length > 20_000;
-      const stderrDisplayTruncated = stderrTruncated || stderr.length > 20_000;
-      const stdoutRawTruncated = stdoutTruncated || stdout.length > 10_000;
-      const stderrRawTruncated = stderrTruncated || stderr.length > 10_000;
+      const stdoutDisplayTruncated = stdoutTruncated || cleanStdout.length > 20_000;
+      const stderrDisplayTruncated = stderrTruncated || cleanStderr.length > 20_000;
+      const stdoutRawTruncated = stdoutTruncated || cleanStdout.length > 10_000;
+      const stderrRawTruncated = stderrTruncated || cleanStderr.length > 10_000;
       lines.push(`exit code: ${exitCode === null ? "unknown" : exitCode}`);
       lines.push(
         `streams: stdout ${stdoutBytes} bytes${stdoutDisplayTruncated ? " (truncated)" : ""}, stderr ${stderrBytes} bytes${stderrDisplayTruncated ? " (truncated)" : ""}`,
@@ -7036,8 +7141,8 @@ async function runChildProcess(
           exitCode,
           timedOut,
           ...(terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
-          stdout: stdoutTruncated ? stdout.slice(-10_000) : truncateMiddle(stdout, 10_000),
-          stderr: stderrTruncated ? stderr.slice(-10_000) : truncateMiddle(stderr, 10_000),
+          stdout: stdoutTruncated ? cleanStdout.slice(-10_000) : truncateMiddle(cleanStdout, 10_000),
+          stderr: stderrTruncated ? cleanStderr.slice(-10_000) : truncateMiddle(cleanStderr, 10_000),
           stdoutBytes,
           stderrBytes,
           stderrNonEmpty: stderrBytes > 0,
@@ -7063,8 +7168,7 @@ async function runChildProcess(
       terminateProcessTree(child.pid);
       timeoutFallback = setTimeout(() => {
         if (settled) return;
-        appendOutput("stdout", stdoutDecoder.end());
-        appendOutput("stderr", stderrDecoder.end());
+        flushStreams();
         child.stdout?.destroy();
         child.stderr?.destroy();
         finish(buildResult(child.exitCode, child.signalCode, true));
@@ -7090,23 +7194,38 @@ async function runChildProcess(
     }
     context.signal.addEventListener("abort", onAbort, { once: true });
 
-    const appendOutput = (stream: "stdout" | "stderr", text: string): void => {
-      if (text.length === 0) return;
+    const appendClean = (stream: "stdout" | "stderr", clean: string): void => {
+      if (clean.length === 0) return;
       if (stream === "stdout") {
-        if (!stdoutTruncated) context.onOutput?.("stdout", text.slice(0, 4000));
-        stdout += text;
+        if (!stdoutTruncated) {
+          context.onOutput?.("stdout", clean.slice(0, 4000));
+        }
+        stdout += clean;
         if (stdout.length > maxStreamChars) {
           stdout = stdout.slice(-maxStreamChars);
           stdoutTruncated = true;
         }
       } else {
-        if (!stderrTruncated) context.onOutput?.("stderr", text.slice(0, 4000));
-        stderr += text;
+        if (!stderrTruncated) {
+          context.onOutput?.("stderr", clean.slice(0, 4000));
+        }
+        stderr += clean;
         if (stderr.length > maxStreamChars) {
           stderr = stderr.slice(-maxStreamChars);
           stderrTruncated = true;
         }
       }
+    };
+    const appendOutput = (stream: "stdout" | "stderr", text: string): void => {
+      if (text.length === 0) return;
+      const clean = stream === "stdout" ? stdoutAnsi.push(text) : stderrAnsi.push(text);
+      appendClean(stream, clean);
+    };
+    const flushStreams = (): void => {
+      appendOutput("stdout", stdoutDecoder.end());
+      appendOutput("stderr", stderrDecoder.end());
+      appendClean("stdout", stdoutAnsi.end());
+      appendClean("stderr", stderrAnsi.end());
     };
     child.stdout?.on("data", (chunk: Buffer | string) => {
       stdoutBytes += typeof chunk === "string" ? Buffer.byteLength(chunk, "utf8") : chunk.byteLength;
@@ -7121,8 +7240,7 @@ async function runChildProcess(
     });
     child.on("close", (code, closeSignal) => {
       if (settled) return;
-      appendOutput("stdout", stdoutDecoder.end());
-      appendOutput("stderr", stderrDecoder.end());
+      flushStreams();
       finish(buildResult(code, closeSignal));
     });
   });
@@ -7212,6 +7330,7 @@ function buildPowerShellFileRunner(): string {
     "try {",
     "  [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
     "  $OutputEncoding = [Console]::OutputEncoding",
+    "  if ($null -ne $PSStyle) { $PSStyle.OutputRendering = 'PlainText' }",
     "} catch {}",
     "$script:__ph_path = $env:__PH_SCRIPT_PATH",
     "Remove-Item Env:__PH_SCRIPT_PATH -ErrorAction SilentlyContinue",
@@ -7242,6 +7361,7 @@ function buildPowerShellScriptRunner(content: string): string {
     "try {",
     "  [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
     "  $OutputEncoding = [Console]::OutputEncoding",
+    "  if ($null -ne $PSStyle) { $PSStyle.OutputRendering = 'PlainText' }",
     "} catch {}",
     "$ErrorActionPreference = 'Continue'",
     "$global:LASTEXITCODE = 0",
