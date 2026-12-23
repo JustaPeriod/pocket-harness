@@ -5736,16 +5736,17 @@ async function runChildProcess(
     context.signal.addEventListener("abort", onAbort, { once: true });
 
     const appendOutput = (stream: "stdout" | "stderr", text: string): void => {
-      if (text.length === 0) return;
+      // A detached child can keep the pipe open and write after the command was cancelled.
+      if (settled || text.length === 0) return;
       if (stream === "stdout") {
-        if (!stdoutTruncated) context.onOutput?.("stdout", text.slice(0, 4000));
+        context.onOutput?.("stdout", text);
         stdout += text;
         if (stdout.length > maxStreamChars) {
           stdout = stdout.slice(-maxStreamChars);
           stdoutTruncated = true;
         }
       } else {
-        if (!stderrTruncated) context.onOutput?.("stderr", text.slice(0, 4000));
+        context.onOutput?.("stderr", text);
         stderr += text;
         if (stderr.length > maxStreamChars) {
           stderr = stderr.slice(-maxStreamChars);

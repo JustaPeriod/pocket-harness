@@ -143,6 +143,10 @@ class MediaCompactionError extends Error {
 }
 
 const MAX_COMPACTION_OUTPUT_RETRIES = 2;
+const LIVE_OUTPUT_CHARS = 8_000;
+/** Far above what a command normally prints between two updates; bounds one that floods its output. */
+const LIVE_OUTPUT_DELTA_CHARS = 64_000;
+const LIVE_OUTPUT_INTERVAL_MS = 100;
 const MIN_COMPACTION_OUTPUT_TOKENS = 64;
 
 export interface PrecomputedCompaction {
@@ -5906,6 +5910,32 @@ export class HarnessCore {
     }
 
     let pendingOutput: Promise<void> = Promise.resolve();
+    // Clients replace a tool call's content on every update, so each one carries the recent output
+    // so far. They are grouped because PowerShell writes one line at a time.
+    let recentOutput = "";
+    let unsentOutput = "";
+    let outputTimer: NodeJS.Timeout | undefined;
+    const sendOutput = (): void => {
+      clearTimeout(outputTimer);
+      outputTimer = undefined;
+      if (unsentOutput.length === 0) return;
+      const content = textUpdate(recentOutput);
+      const delta = unsentOutput;
+      unsentOutput = "";
+      pendingOutput = pendingOutput
+        .then(() =>
+          host.emit({
+            type: "tool_call_update",
+            toolCallId: call.id,
+            status: "in_progress",
+            content,
+            rawOutput: { delta },
+          }),
+        )
+        .catch(() => {
+          // Streaming progress updates are best effort.
+        });
+    };
     try {
       throwIfAborted(signal);
       let executionArgs = args;
@@ -5934,23 +5964,13 @@ export class HarnessCore {
         signal,
         jobs: session.shellJobs,
         loadedSkills: session.loadedSkills ?? [],
-        onOutput: (stream, text) => {
-          if (text.length === 0) return;
-          pendingOutput = pendingOutput
-            .then(() =>
-              host.emit({
-                type: "tool_call_update",
-                toolCallId: call.id,
-                status: "in_progress",
-                content: textUpdate(text),
-                rawOutput: { stream, delta: text },
-              }),
-            )
-            .catch(() => {
-              // Streaming progress updates are best effort.
-            });
+        onOutput: (_stream, text) => {
+          recentOutput = (recentOutput + text).slice(-LIVE_OUTPUT_CHARS);
+          unsentOutput = (unsentOutput + text).slice(-LIVE_OUTPUT_DELTA_CHARS);
+          outputTimer ??= setTimeout(sendOutput, LIVE_OUTPUT_INTERVAL_MS);
         },
       });
+      sendOutput();
       await pendingOutput;
       throwIfAborted(signal);
       const skillOutputLength = descriptor.name === "skill" && !result.isError ? result.output.length : undefined;
@@ -5997,6 +6017,7 @@ export class HarnessCore {
       });
       return result.output;
     } catch (error) {
+      sendOutput();
       await pendingOutput;
       if (signal.aborted) {
         const detailedAbort =
