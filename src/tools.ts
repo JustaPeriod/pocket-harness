@@ -58,7 +58,10 @@ const DEFAULT_SEARCH_CONTEXT_LADDER = [5, 2, 1, 0] as const;
 const MAX_SEARCH_LINE_CHARS = 260;
 const MAX_SEARCH_OUTPUT_CHARS = Math.min(MAX_MODEL_OUTPUT_CHARS, MAX_ACP_TEXT_CHARS);
 const MAX_SEARCH_FILE_BYTES = 1_000_000;
-const MAX_SEARCH_VISITED_FILES = 5000;
+export const MAX_SEARCH_VISITED_FILES = 100_000;
+export const DEFAULT_SEARCH_TIME_BUDGET_MS = 16_000;
+const NOISY_MINIFIED_MIN_BYTES = 4_096;
+const NOISY_MINIFIED_AVG_LINE_CHARS = 500;
 const SEARCH_FILE_TIMEOUT_MS = 500;
 const MAX_LINE_COUNT_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_READ_SCAN_BYTES = 8 * 1024 * 1024;
@@ -174,6 +177,14 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
             type: "string",
             description: "Optional file glob filter relative to path (e.g. **/*.{ts,tsx}); for an explicit file, matches its basename.",
           },
+          include_noisy: {
+            type: "boolean",
+            description: "Include noisy/generated files (lock files, minified bundles, source maps, and single-line minified files) that are skipped by default. Defaults to false.",
+          },
+          cursor: {
+            type: "string",
+            description: "Continue a previous search_files call that stopped early due to time, file, result, or output limits.",
+          },
           output_mode: {
             type: "string",
             enum: ["content", "files"],
@@ -207,6 +218,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
             minimum: 1,
             maximum: 1000,
             description: "Maximum matching files to return. Defaults to 200.",
+          },
+          cursor: {
+            type: "string",
+            description: "Continue a previous glob call that stopped early due to time, file, result, or output limits.",
           },
         },
         required: ["pattern"],
@@ -997,6 +1012,8 @@ export function describeToolCall(
             : {}),
           ...(parsed.literal ? { literal: true } : {}),
           ...(parsed.include === undefined ? {} : { include: parsed.include }),
+          ...(parsed.includeNoisy ? { include_noisy: true } : {}),
+          ...(parsed.cursor === undefined ? {} : { cursor: parsed.cursor }),
           ...(parsed.outputMode !== "content" ? { output_mode: parsed.outputMode } : {}),
         },
         locations: locationsFor(searchPath),
@@ -1036,6 +1053,13 @@ export function describeToolCall(
       const inputPath = stringArg(args, "path", { optional: true }) ?? ".";
       const startPath = workspace.resolve(inputPath, "read");
       const limit = integerArg(args, "limit", { optional: true, min: 1, max: 1000 });
+      const rawCursor = stringArg(args, "cursor", { optional: true });
+      let cursor: string | undefined;
+      if (rawCursor !== undefined) {
+        const trimmed = rawCursor.trim();
+        if (trimmed.length === 0) throw new ToolInputError('Argument "cursor" cannot be empty.');
+        cursor = trimmed;
+      }
       return {
         name,
         title: `Glob ${quotedPreview(pattern, 60)} in ${workspace.display(startPath)}`,
@@ -1044,6 +1068,7 @@ export function describeToolCall(
           pattern,
           path: startPath,
           ...(limit === undefined ? {} : { limit }),
+          ...(cursor === undefined ? {} : { cursor }),
         },
         locations: locationsFor(startPath),
         requiresPermission: false,
@@ -2648,6 +2673,8 @@ interface ParsedSearchFilesArgs {
   explicitContextLines: boolean;
   literal: boolean;
   include?: string;
+  includeNoisy: boolean;
+  cursor?: string;
   outputMode: "content" | "files";
 }
 
@@ -2688,6 +2715,16 @@ function parseSearchFilesArgs(args: Record<string, unknown>): ParsedSearchFilesA
     }
     include = trimmed;
   }
+  const includeNoisy = booleanArg(args, "include_noisy") ?? false;
+  const rawCursor = stringArg(args, "cursor", { optional: true });
+  let cursor: string | undefined;
+  if (rawCursor !== undefined) {
+    const trimmed = rawCursor.trim();
+    if (trimmed.length === 0) {
+      throw new ToolInputError('Argument "cursor" cannot be empty.');
+    }
+    cursor = trimmed;
+  }
   return {
     pattern,
     inputPath,
@@ -2697,8 +2734,224 @@ function parseSearchFilesArgs(args: Record<string, unknown>): ParsedSearchFilesA
     explicitContextLines,
     literal,
     ...(include === undefined ? {} : { include }),
+    includeNoisy,
+    ...(cursor === undefined ? {} : { cursor }),
     outputMode: rawOutputMode,
   };
+}
+
+const NOISY_LOCK_FILENAMES = new Set([
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "cargo.lock",
+  "gemfile.lock",
+  "poetry.lock",
+  "composer.lock",
+  "pipfile.lock",
+  "uv.lock",
+  "go.sum",
+  "flake.lock",
+  "podfile.lock",
+  "pubspec.lock",
+  "packages.lock.json",
+  "shrinkwrap.yaml",
+  "npm-shrinkwrap.json",
+]);
+
+function isNoisyFileName(filePath: string): boolean {
+  const lower = path.basename(filePath).toLowerCase();
+  if (NOISY_LOCK_FILENAMES.has(lower)) return true;
+  if (/\.(?:min|bundle)\.(?:js|mjs|cjs|css)$/u.test(lower)) return true;
+  if (/\.(?:js|mjs|cjs|jsx|ts|tsx|css|wasm)\.map$/u.test(lower)) return true;
+  return false;
+}
+
+const EXPLICIT_NOISY_INCLUDE_RE =
+  /(?:^|[\\/])(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|cargo\.lock|gemfile\.lock|poetry\.lock|composer\.lock|pipfile\.lock|uv\.lock|go\.sum|flake\.lock|podfile\.lock|pubspec\.lock|packages\.lock\.json|shrinkwrap\.yaml|npm-shrinkwrap\.json)$|(?:^|[\\/.!*?{}])lock(?:\b|\.|file)|\.min\.|\.bundle\.|\.map(?:$|[}*\s])/iu;
+
+function includeExplicitlyTargetsNoisy(include: string | undefined): boolean {
+  if (include === undefined) return false;
+  return EXPLICIT_NOISY_INCLUDE_RE.test(include);
+}
+
+const NOISY_MINIFIED_MAX_LINE_CHARS = 2_000;
+
+function isMinifiedContent(buffer: Buffer): boolean {
+  if (buffer.length < NOISY_MINIFIED_MIN_BYTES) return false;
+  const sampleLen = Math.min(buffer.length, 8_192);
+  let newlines = 0;
+  let currentLineLen = 0;
+  let maxLineLen = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    const byte = buffer[i]!;
+    if (byte === 0x0a) {
+      newlines += 1;
+      if (currentLineLen > maxLineLen) maxLineLen = currentLineLen;
+      currentLineLen = 0;
+    } else if (byte === 0x0d && (i + 1 >= sampleLen || buffer[i + 1] !== 0x0a)) {
+      newlines += 1;
+      if (currentLineLen > maxLineLen) maxLineLen = currentLineLen;
+      currentLineLen = 0;
+    } else if (byte !== 0x0d) {
+      currentLineLen += 1;
+    }
+  }
+  if (currentLineLen > maxLineLen) maxLineLen = currentLineLen;
+  return (
+    maxLineLen >= NOISY_MINIFIED_MAX_LINE_CHARS &&
+    sampleLen / (newlines + 1) > NOISY_MINIFIED_AVG_LINE_CHARS
+  );
+}
+
+function formatTimeBudgetLabel(ms: number): string {
+  return ms >= 1000 ? `${Math.round(ms / 1000)}s` : `${ms}ms`;
+}
+
+function traversalCursorRootHash(targetPath: string): string {
+  const normalized =
+    process.platform === "win32" || process.platform === "darwin"
+      ? targetPath.toLowerCase()
+      : targetPath;
+  return NodeCrypto.createHash("sha256").update(normalized).digest("hex").slice(0, 16);
+}
+
+function traversalCursorQueryHash(queryKey: string): string {
+  return NodeCrypto.createHash("sha256").update(queryKey).digest("hex").slice(0, 16);
+}
+
+interface DecodedTraversalCursor {
+  after: string;
+  afterLine?: number;
+}
+
+function encodeTraversalCursor(
+  tool: "search_files" | "glob",
+  rootPath: string,
+  queryKey: string,
+  after: string,
+  afterLine?: number,
+): string | undefined {
+  if (after.length === 0 || after.length > 4096) return undefined;
+  const payload = {
+    v: 1,
+    tool,
+    root: traversalCursorRootHash(rootPath),
+    query: traversalCursorQueryHash(queryKey),
+    after,
+    ...(afterLine === undefined ? {} : { afterLine }),
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  return encoded.length <= 4096 ? encoded : undefined;
+}
+
+function decodeTraversalCursor(
+  raw: string,
+  tool: "search_files" | "glob",
+  rootPath: string,
+  queryKey: string,
+): DecodedTraversalCursor {
+  const invalid = () =>
+    new ToolInputError(
+      `Invalid ${tool} cursor. Copy the complete cursor from the previous result and try again, or restart without a cursor.`,
+    );
+  let value: unknown;
+  try {
+    if (!/^[a-zA-Z0-9_-]{1,4096}$/u.test(raw)) throw new Error();
+    value = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown;
+  } catch {
+    throw invalid();
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw invalid();
+  const obj = value as Record<string, unknown>;
+  if (
+    obj.v !== 1 ||
+    obj.tool !== tool ||
+    typeof obj.root !== "string" ||
+    !/^[a-f0-9]{16}$/u.test(obj.root) ||
+    typeof obj.query !== "string" ||
+    !/^[a-f0-9]{16}$/u.test(obj.query) ||
+    typeof obj.after !== "string" ||
+    obj.after.length === 0 ||
+    obj.after.length > 4096 ||
+    (obj.afterLine !== undefined &&
+      (!Number.isSafeInteger(obj.afterLine) || (obj.afterLine as number) < 1))
+  ) {
+    throw invalid();
+  }
+  if (obj.root !== traversalCursorRootHash(rootPath)) {
+    throw new ToolInputError(
+      `The ${tool} cursor does not match this path. Reuse the same path argument, or restart without a cursor.`,
+    );
+  }
+  if (obj.query !== traversalCursorQueryHash(queryKey)) {
+    throw new ToolInputError(
+      `The ${tool} cursor does not match these search arguments. Reuse the same pattern and filters, or restart without a cursor.`,
+    );
+  }
+  return {
+    after: obj.after,
+    ...(typeof obj.afterLine === "number" ? { afterLine: obj.afterLine } : {}),
+  };
+}
+
+function buildSearchOverflowSummary(
+  entries: ReadonlyArray<{ relative: string; matchCount: number; hasMore: boolean }>,
+  outputMode: "content" | "files",
+  maxChars = 500,
+): string | undefined {
+  if (entries.length === 0) return undefined;
+  if (entries.length === 1) {
+    const only = entries[0]!;
+    const header =
+      outputMode === "files"
+        ? `Summary (1 matched file: ${only.relative})`
+        : `Summary (1 matched file: ${only.relative} (${only.matchCount}${only.hasMore ? "+" : ""} ${only.matchCount === 1 && !only.hasMore ? "match" : "matches"}))`;
+    return header.length <= maxChars ? header : `${header.slice(0, Math.max(0, maxChars - 3))}...`;
+  }
+  const totalMatches = entries.reduce((sum, entry) => sum + entry.matchCount, 0);
+  const anyMore = entries.some((entry) => entry.hasMore);
+  const byDir = new Map<string, { files: number; matches: number }>();
+  for (const entry of entries) {
+    const normalized = entry.relative.replace(/\\/gu, "/");
+    const slash = normalized.indexOf("/");
+    const dir = slash < 0 ? "." : normalized.slice(0, slash);
+    const existing = byDir.get(dir);
+    if (existing === undefined) {
+      byDir.set(dir, { files: 1, matches: entry.matchCount });
+    } else {
+      existing.files += 1;
+      existing.matches += entry.matchCount;
+    }
+  }
+  const sortedDirs = [...byDir.entries()].sort((a, b) => b[1].matches - a[1].matches || b[1].files - a[1].files);
+  if (outputMode === "files") {
+    const dirPart =
+      sortedDirs.length > 1
+        ? `; folders: ${sortedDirs
+            .slice(0, 5)
+            .map(([dir, stats]) => `${dir} (${stats.files}f)`)
+            .join(", ")}${sortedDirs.length > 5 ? `, +${sortedDirs.length - 5} more` : ""}`
+        : "";
+    const header = `Summary (${entries.length} matched files${dirPart})`;
+    return header.length <= maxChars ? header : `${header.slice(0, Math.max(0, maxChars - 3))}...`;
+  }
+  const topFiles = [...entries]
+    .sort((a, b) => b.matchCount - a.matchCount || a.relative.localeCompare(b.relative))
+    .slice(0, 5)
+    .map((entry) => `${entry.relative} (${entry.matchCount}${entry.hasMore ? "+" : ""})`);
+  const dirPart =
+    sortedDirs.length > 1
+      ? `; folders: ${sortedDirs
+          .slice(0, 5)
+          .map(([dir, stats]) => `${dir} (${stats.files}f/${stats.matches}m)`)
+          .join(", ")}${sortedDirs.length > 5 ? `, +${sortedDirs.length - 5} more` : ""}`
+      : "";
+  const header = `Summary (${entries.length} matched files, ${totalMatches}${anyMore ? "+" : ""} matches${dirPart}; top files: ${topFiles.join(", ")})`;
+  if (header.length <= maxChars) return header;
+  return `${header.slice(0, Math.max(0, maxChars - 3))}...`;
 }
 
 function splitSearchLines(text: string): string[] {
@@ -2717,6 +2970,8 @@ interface BudgetedBlock {
   lines: string[];
   matchCount: number;
   matchFlags?: boolean[];
+  matchLineIndices?: Array<number | undefined>;
+  lastMatchLineIndex?: number;
 }
 
 interface SearchFileMatches {
@@ -2771,37 +3026,49 @@ function buildContextBlocksFromMatches(
       lines: [`${relative}:${index + 1}: ${lineMap.get(index) ?? ""}`],
       matchCount: 1,
       matchFlags: [true],
+      matchLineIndices: [index],
+      lastMatchLineIndex: index,
     }));
   } else {
     const selectedSet = new Set(selectedIndices);
-    const ranges: Array<{ start: number; end: number; firstMatch: number }> = [];
+    const ranges: Array<{ start: number; end: number; firstMatch: number; lastMatch: number }> = [];
     for (const index of selectedIndices) {
       const start = Math.max(0, index - contextLines);
       const end = Math.min(lineCount - 1, index + contextLines);
       const previous = ranges[ranges.length - 1];
       if (previous !== undefined && start <= previous.end + 1) {
         previous.end = Math.max(previous.end, end);
+        previous.lastMatch = index;
       } else {
-        ranges.push({ start, end, firstMatch: index });
+        ranges.push({ start, end, firstMatch: index, lastMatch: index });
       }
     }
     blocks = ranges.map((range) => {
       const blockLines: string[] = [];
       const matchFlags: boolean[] = [];
+      const matchLineIndices: Array<number | undefined> = [];
       let matchCount = 0;
       const enclosing = enclosingByIndex?.get(range.firstMatch);
       if (enclosing !== undefined && (enclosing.line < range.start + 1 || enclosing.line > range.end + 1)) {
         blockLines.push(`# in ${enclosing.signature} (L${enclosing.line})`);
         matchFlags.push(false);
+        matchLineIndices.push(undefined);
       }
       for (let i = range.start; i <= range.end; i++) {
         const isMatch = selectedSet.has(i);
         const formatted = lineMap.get(i) ?? "";
         blockLines.push(isMatch ? `${relative}:${i + 1}: ${formatted}` : `${relative}-${i + 1}- ${formatted}`);
         matchFlags.push(isMatch);
+        matchLineIndices.push(isMatch ? i : undefined);
         if (isMatch) matchCount += 1;
       }
-      return { lines: blockLines, matchCount, matchFlags };
+      return {
+        lines: blockLines,
+        matchCount,
+        matchFlags,
+        matchLineIndices,
+        lastMatchLineIndex: range.lastMatch,
+      };
     });
   }
   if (omittedInFile > 0) {
@@ -2822,12 +3089,15 @@ function formatBudgetedBlocks(
   separator: string,
   maxChars: number,
   buildFooter: (outputBudgetTruncated: boolean) => string | undefined,
+  maxBlocks?: number,
 ): {
   text: string;
   outputBudgetTruncated: boolean;
   emittedBlocks: number;
   emittedMatches: number;
+  clippedLastMatchLineIndex?: number;
 } {
+  const effectiveLimit = maxBlocks === undefined ? blocks.length : Math.min(blocks.length, Math.max(0, maxBlocks));
   const blockTexts = blocks.map((block) => block.lines.join("\n"));
   const totalMatches = blocks.reduce((sum, block) => sum + block.matchCount, 0);
   const fullBodyLength = blockTexts.reduce(
@@ -2836,7 +3106,7 @@ function formatBudgetedBlocks(
   );
   const footerWithoutBudgetCut = buildFooter(false);
   const fullLength = fullBodyLength + (footerWithoutBudgetCut === undefined ? 0 : 1 + footerWithoutBudgetCut.length);
-  if (fullLength <= maxChars) {
+  if (effectiveLimit === blocks.length && fullLength <= maxChars) {
     const body = blockTexts.join(separator);
     return {
       text: footerWithoutBudgetCut === undefined ? body : `${body}\n${footerWithoutBudgetCut}`,
@@ -2852,8 +3122,9 @@ function formatBudgetedBlocks(
   const emitted: string[] = [];
   let used = 0;
   let emittedMatches = 0;
+  let clippedLastMatchLineIndex: number | undefined;
 
-  for (let index = 0; index < blocks.length; index++) {
+  for (let index = 0; index < effectiveLimit; index++) {
     const text = blockTexts[index]!;
     const sepLen = emitted.length > 0 ? separator.length : 0;
     if (used + sepLen + text.length > bodyBudget) break;
@@ -2862,7 +3133,7 @@ function formatBudgetedBlocks(
     emittedMatches += blocks[index]!.matchCount;
   }
 
-  if (emitted.length === 0 && blocks.length > 0 && bodyBudget > 0) {
+  if (emitted.length === 0 && effectiveLimit > 0 && bodyBudget > 0) {
     const first = blocks[0]!;
     const fittedLines: string[] = [];
     let lineUsed = 0;
@@ -2874,6 +3145,8 @@ function formatBudgetedBlocks(
       lineUsed += sepLen + line.length;
       if (first.matchFlags === undefined || first.matchFlags[i]) {
         emittedMatches += 1;
+        const lineIdx = first.matchLineIndices?.[i];
+        if (lineIdx !== undefined) clippedLastMatchLineIndex = lineIdx;
       }
     }
     if (fittedLines.length === 0 && first.lines.length > 0) {
@@ -2882,6 +3155,8 @@ function formatBudgetedBlocks(
       fittedLines.push(sliceLen > 0 ? `${first.lines[0]!.slice(0, sliceLen)}${marker}` : first.lines[0]!.slice(0, bodyBudget));
       if (first.matchFlags === undefined || first.matchFlags[0]) {
         emittedMatches += 1;
+        const lineIdx = first.matchLineIndices?.[0];
+        if (lineIdx !== undefined) clippedLastMatchLineIndex = lineIdx;
       }
     }
     emitted.push(fittedLines.join("\n"));
@@ -2899,6 +3174,7 @@ function formatBudgetedBlocks(
     outputBudgetTruncated: true,
     emittedBlocks: emitted.length,
     emittedMatches,
+    ...(clippedLastMatchLineIndex === undefined ? {} : { clippedLastMatchLineIndex }),
   };
 }
 
@@ -2974,7 +3250,9 @@ type PrefetchedSearchFile = (
   | { kind: "oversized" }
   | { kind: "unreadable" }
   | { kind: "binary" }
+  | { kind: "noisy" }
 ) & {
+  walkRelativePath: string;
   visitedFilesAtEntry: number;
   unreadableDirsAtEntry: number;
 };
@@ -2989,6 +3267,8 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     explicitContextLines,
     literal,
     include,
+    includeNoisy,
+    cursor,
     outputMode,
   } = parseSearchFilesArgs(args);
 
@@ -3046,22 +3326,48 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     throw new Error(`${displayRoot} is neither a file nor a directory.`);
   }
   const workspaceRoot = workspaceRootForPath(context, searchPath, stat.isDirectory());
+  const searchQueryKey = JSON.stringify({
+    pattern,
+    caseSensitive,
+    literal,
+    include: include ?? null,
+    includeNoisy,
+    outputMode,
+  });
+  const decodedCursor =
+    cursor !== undefined
+      ? decodeTraversalCursor(cursor, "search_files", searchPath, searchQueryKey)
+      : undefined;
+  const startAfter = decodedCursor?.after;
+  const startAfterLine = decodedCursor?.afterLine;
+  const searchTimeBudgetMs = context.searchTimeBudgetMs ?? DEFAULT_SEARCH_TIME_BUDGET_MS;
+  const maxVisitedFiles = context.searchMaxVisitedFiles ?? MAX_SEARCH_VISITED_FILES;
+  const deadlineMs = performance.now() + searchTimeBudgetMs;
+  const skipNoisy = !includeNoisy && stat.isDirectory() && !includeExplicitlyTargetsNoisy(include);
 
   const blocks: BudgetedBlock[] = [];
-  const blockPaths: string[] = [];
-  const contentEntries: SearchFileMatches[] = [];
+  const blockWalkPaths: string[] = [];
+  const contentEntries: Array<SearchFileMatches & { walkRelativePath: string }> = [];
   const matchedFiles: string[] = [];
   let selectedCount = 0;
   let resultLimitHit = false;
   let perFileLimitHit = false;
   let perFileProbeInconclusive = false;
   let probeInconclusive = false;
+  let searchTimedOut = false;
   let skippedOversized = 0;
   let skippedUnreadable = 0;
   let skippedBinary = 0;
+  let skippedNoisy = 0;
   let includedFiles = 0;
   let searchedFiles = 0;
-  const walkState = { truncated: false, visitedFiles: 0, unreadableDirs: 0 };
+  let partialBoundaryResume: { walkPath: string; afterLine: number } | undefined;
+  const walkState: import("./gitignore.js").GitIgnoreWalkState = {
+    truncated: false,
+    timedOut: false,
+    visitedFiles: 0,
+    unreadableDirs: 0,
+  };
 
   const lineMatchCache = new Map<string, boolean>();
   let lineMatchCacheChars = 0;
@@ -3079,11 +3385,13 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
 
   const readCandidateFile = async (
     filePath: string,
+    walkRelativePath: string,
     visitedFilesAtEntry: number,
     unreadableDirsAtEntry: number,
   ): Promise<PrefetchedSearchFile> => {
-    const meta = { visitedFilesAtEntry, unreadableDirsAtEntry };
+    const meta = { walkRelativePath, visitedFilesAtEntry, unreadableDirsAtEntry };
     if (context.signal.aborted) return { kind: "skip", ...meta };
+    if (skipNoisy && isNoisyFileName(filePath)) return { kind: "noisy", ...meta };
     let buffer: Buffer;
     let handle: fs.promises.FileHandle | undefined;
     try {
@@ -3104,45 +3412,71 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       }
     }
     if (isBinary(buffer)) return { kind: "binary", ...meta };
+    if (skipNoisy && isMinifiedContent(buffer)) return { kind: "noisy", ...meta };
     return { kind: "ok", filePath, buffer, ...meta };
   };
 
   let consumedVisitedFiles = 0;
   let consumedUnreadableDirs = 0;
+  let lastProcessedWalkPath: string | undefined;
 
   const searchOneFile = async (item: PrefetchedSearchFile): Promise<void> => {
-    if (resultLimitHit || probeInconclusive) return;
+    if (resultLimitHit || probeInconclusive || searchTimedOut) return;
     throwIfAborted(context.signal);
     consumedVisitedFiles = item.visitedFilesAtEntry;
     consumedUnreadableDirs = item.unreadableDirsAtEntry;
-    if (item.kind === "skip") return;
+    if (item.kind === "skip") {
+      lastProcessedWalkPath = item.walkRelativePath;
+      return;
+    }
     includedFiles += 1;
     if (item.kind === "oversized") {
       skippedOversized += 1;
+      lastProcessedWalkPath = item.walkRelativePath;
       return;
     }
     if (item.kind === "unreadable") {
       skippedUnreadable += 1;
+      lastProcessedWalkPath = item.walkRelativePath;
       return;
     }
     if (item.kind === "binary") {
       skippedBinary += 1;
+      lastProcessedWalkPath = item.walkRelativePath;
+      return;
+    }
+    if (item.kind === "noisy") {
+      skippedNoisy += 1;
+      lastProcessedWalkPath = item.walkRelativePath;
       return;
     }
     const { filePath, buffer } = item;
     searchedFiles += 1;
-    if (literalNeedleBuffer !== undefined && buffer.indexOf(literalNeedleBuffer) < 0) return;
+    if (literalNeedleBuffer !== undefined && buffer.indexOf(literalNeedleBuffer) < 0) {
+      lastProcessedWalkPath = item.walkRelativePath;
+      return;
+    }
     const text = buffer.toString("utf8");
-    if (text.length === 0) return;
+    if (text.length === 0) {
+      lastProcessedWalkPath = item.walkRelativePath;
+      return;
+    }
     let lowerText: string | undefined;
     if (literal) {
       if (caseSensitive) {
-        if (literalNeedleBuffer === undefined && !text.includes(literalNeedle)) return;
+        if (literalNeedleBuffer === undefined && !text.includes(literalNeedle)) {
+          lastProcessedWalkPath = item.walkRelativePath;
+          return;
+        }
       } else {
         lowerText = text.toLowerCase();
-        if (!lowerText.includes(literalNeedle)) return;
+        if (!lowerText.includes(literalNeedle)) {
+          lastProcessedWalkPath = item.walkRelativePath;
+          return;
+        }
       }
     } else if (safeWholeFileRegex !== undefined && !safeWholeFileRegex.test(text)) {
+      lastProcessedWalkPath = item.walkRelativePath;
       return;
     }
 
@@ -3155,8 +3489,9 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       if (outputMode === "files") {
         matchedFiles.push(relative);
         blocks.push({ lines: [relative], matchCount: 1 });
-        blockPaths.push(relative);
+        blockWalkPaths.push(item.walkRelativePath);
         selectedCount += 1;
+        lastProcessedWalkPath = item.walkRelativePath;
         return;
       }
     }
@@ -3308,11 +3643,22 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         if (fileHits.length > 0) {
           matchedFiles.push(relative);
           blocks.push({ lines: [relative], matchCount: 1 });
-          blockPaths.push(relative);
+          blockWalkPaths.push(item.walkRelativePath);
           selectedCount += 1;
+          lastProcessedWalkPath = item.walkRelativePath;
           return;
         }
       }
+      lastProcessedWalkPath = item.walkRelativePath;
+      return;
+    }
+
+    const fileStartLine =
+      startAfterLine !== undefined && item.walkRelativePath === startAfter
+        ? startAfterLine
+        : 0;
+    if (fileStartLine >= lines.length) {
+      lastProcessedWalkPath = item.walkRelativePath;
       return;
     }
 
@@ -3320,7 +3666,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     const targetFileHits = Math.min(maxResults - selectedCount, perFileCap);
     const fileSelectedIndices: number[] = [];
     let resumeLine = lines.length;
-    for (let start = 0; start < lines.length && fileSelectedIndices.length < targetFileHits; start += CHUNK_LINES) {
+    for (let start = fileStartLine; start < lines.length && fileSelectedIndices.length < targetFileHits; start += CHUNK_LINES) {
       const need = targetFileHits - fileSelectedIndices.length;
       const before = fileSelectedIndices.length;
       await runChunk(start, need, false, fileSelectedIndices);
@@ -3378,8 +3724,8 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           }
         }
       }
-      contentEntries.push(
-        captureFileMatches(
+      contentEntries.push({
+        ...captureFileMatches(
           relative,
           lines,
           fileSelectedIndices,
@@ -3388,24 +3734,44 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           omittedInFileInconclusive,
           enclosingByIndex,
         ),
-      );
+        walkRelativePath: item.walkRelativePath,
+      });
+      lastProcessedWalkPath = item.walkRelativePath;
+    } else if (!resultLimitHit) {
+      lastProcessedWalkPath = item.walkRelativePath;
     }
 
     if (hitGlobalLimit && resumeLine < lines.length) {
       // Probe separately after committing maxResults so a timeout on a later line
       // never discards already-found matches.
       await probeFrom(resumeLine);
+      if (resultLimitHit || probeInconclusive) {
+        partialBoundaryResume = { walkPath: item.walkRelativePath, afterLine: resumeLine };
+      }
     }
   };
 
   const narrowedSearch = stat.isDirectory()
     ? await narrowWalkStartPath(searchPath, include)
     : { walkPath: searchPath, missing: false };
+  const walkFileFilter =
+    includeMatcher === undefined
+      ? undefined
+      : (entry: import("./gitignore.js").WorkspaceFileEntry) => {
+          const relativeForFilter = stat.isFile()
+            ? path.basename(searchPath)
+            : path.relative(searchPath, entry.absolutePath).split(path.sep).join("/");
+          return includeMatcher!.test(relativeForFilter);
+        };
   const iterator = narrowedSearch.missing
     ? (async function* (): AsyncGenerator<import("./gitignore.js").WorkspaceFileEntry> {})()[Symbol.asyncIterator]()
     : walkGitIgnoredFiles(narrowedSearch.walkPath, {
         root: workspaceRoot,
-        maxFiles: MAX_SEARCH_VISITED_FILES,
+        maxFiles: maxVisitedFiles,
+        deadlineMs,
+        ...(startAfter === undefined ? {} : { startAfter }),
+        ...(startAfterLine === undefined ? {} : { startInclusive: true }),
+        ...(walkFileFilter === undefined ? {} : { fileFilter: walkFileFilter }),
         signal: context.signal,
         state: walkState,
       })[Symbol.asyncIterator]();
@@ -3413,11 +3779,17 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   let deferredWalkError: unknown;
   let hasDeferredWalkError = false;
   const pendingReads: Array<Promise<PrefetchedSearchFile>> = [];
+  let hasUnconsumedPrefetch = false;
 
   const fillQueue = async (): Promise<void> => {
     const targetConcurrency = selectedCount >= maxResults ? 4 : SEARCH_READ_CONCURRENCY;
     while (!iteratorDone && pendingReads.length < targetConcurrency) {
       throwIfAborted(context.signal);
+      if (performance.now() >= deadlineMs) {
+        searchTimedOut = true;
+        iteratorDone = true;
+        break;
+      }
       let next: IteratorResult<import("./gitignore.js").WorkspaceFileEntry>;
       try {
         next = await iterator.next();
@@ -3432,15 +3804,10 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         break;
       }
       const entry = next.value;
-      if (includeMatcher !== undefined) {
-        const relativeForFilter = stat.isFile()
-          ? path.basename(searchPath)
-          : path.relative(searchPath, entry.absolutePath).split(path.sep).join("/");
-        if (!includeMatcher.test(relativeForFilter)) continue;
-      }
       pendingReads.push(
         readCandidateFile(
           entry.absolutePath,
+          entry.relativePath,
           walkState.visitedFiles ?? 0,
           walkState.unreadableDirs ?? 0,
         ),
@@ -3449,28 +3816,38 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   };
 
   try {
-    while (!resultLimitHit && !probeInconclusive) {
+    while (!resultLimitHit && !probeInconclusive && !searchTimedOut) {
       await fillQueue();
       if (pendingReads.length === 0) {
         if (hasDeferredWalkError) throw deferredWalkError;
+        break;
+      }
+      if (performance.now() >= deadlineMs) {
+        searchTimedOut = true;
         break;
       }
       const item = await pendingReads.shift()!;
       await searchOneFile(item);
     }
   } finally {
+    hasUnconsumedPrefetch = pendingReads.length > 0;
     await iterator.return?.(undefined);
     if (pendingReads.length > 0) {
       await Promise.allSettled(pendingReads);
     }
   }
 
-  const stoppedEarly = resultLimitHit || probeInconclusive;
+  const stoppedEarly = resultLimitHit || probeInconclusive || searchTimedOut;
   skippedUnreadable += stoppedEarly ? consumedUnreadableDirs : (walkState.unreadableDirs ?? 0);
   const visitedFiles = stoppedEarly ? consumedVisitedFiles : (walkState.visitedFiles ?? 0);
-  const walkTruncated = !stoppedEarly && walkState.truncated;
+  const timedOut = searchTimedOut || (!resultLimitHit && !probeInconclusive && walkState.timedOut === true);
+  const walkFileLimitHit = !stoppedEarly && walkState.truncated && !timedOut;
+  const walkTruncated = timedOut || walkFileLimitHit;
 
-  const buildSearchIncompleteInfo = (outputBudgetTruncated: boolean): {
+  const buildSearchIncompleteInfo = (
+    outputBudgetTruncated: boolean,
+    continuationCursor?: string,
+  ): {
     truncated: boolean;
     complete: boolean;
     incompleteReasons: string[];
@@ -3496,9 +3873,13 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       incompleteReasons.push("output_budget");
       notes.push("output limit reached");
     }
-    if (walkTruncated) {
+    if (timedOut) {
+      incompleteReasons.push("time_budget");
+      notes.push(`stopped after ${formatTimeBudgetLabel(searchTimeBudgetMs)} search time budget before traversal completed`);
+    }
+    if (walkFileLimitHit) {
       incompleteReasons.push("visited_file_limit");
-      notes.push(`stopped after visiting ${MAX_SEARCH_VISITED_FILES} files before traversal completed`);
+      notes.push(`stopped after visiting ${maxVisitedFiles} candidate files before traversal completed`);
     }
     if (anyProbeInconclusive) {
       incompleteReasons.push("probe_inconclusive");
@@ -3513,6 +3894,14 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     if (skippedUnreadable > 0) {
       incompleteReasons.push("unreadable_entries");
       notes.push(`skipped ${skippedUnreadable} unreadable ${skippedUnreadable === 1 ? "entry" : "entries"}`);
+    }
+    if (skippedNoisy > 0) {
+      notes.push(
+        `skipped ${skippedNoisy} noisy/generated ${skippedNoisy === 1 ? "file" : "files"} (pass include_noisy: true to include)`,
+      );
+    }
+    if (continuationCursor !== undefined) {
+      notes.push(`pass cursor: ${JSON.stringify(continuationCursor)} to continue`);
     }
     if (truncated || anyProbeInconclusive) {
       const lowerContextHint =
@@ -3529,15 +3918,25 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     unreadable: skippedUnreadable,
     oversized: skippedOversized,
     binary: skippedBinary,
+    noisy: skippedNoisy,
   };
 
   const hasMatches = outputMode === "files" ? blocks.length > 0 : contentEntries.length > 0;
   if (!hasMatches) {
-    const info = buildSearchIncompleteInfo(false);
+    const zeroMatchResumePath =
+      stat.isDirectory() && walkTruncated
+        ? (hasUnconsumedPrefetch ? lastProcessedWalkPath : (walkState.lastRelativePath ?? lastProcessedWalkPath))
+        : undefined;
+    const zeroMatchCursor =
+      zeroMatchResumePath !== undefined
+        ? encodeTraversalCursor("search_files", searchPath, searchQueryKey, zeroMatchResumePath)
+        : undefined;
+    const info = buildSearchIncompleteInfo(false, zeroMatchCursor);
     const boundedPattern = pattern.length > 200 ? `${pattern.slice(0, 197)}...` : pattern;
     const boundedDisplayRoot = displayRoot.length > 400 ? `${displayRoot.slice(0, 397)}...` : displayRoot;
     const patternLabel = literal ? JSON.stringify(boundedPattern) : `/${boundedPattern}/`;
-    const suffix = info.notes.length > 0 ? ` (incomplete: ${info.notes.join("; ")})` : "";
+    const suffixLabel = info.complete ? "note" : "incomplete";
+    const suffix = info.notes.length > 0 ? ` (${suffixLabel}: ${info.notes.join("; ")})` : "";
     let rawPrefix: string;
     if (include !== undefined && includedFiles === 0) {
       const boundedInclude = include.length > 200 ? `${include.slice(0, 197)}...` : include;
@@ -3581,6 +3980,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         truncated: info.truncated,
         complete: info.complete,
         incompleteReasons: info.incompleteReasons,
+        ...(zeroMatchCursor === undefined ? {} : { cursor: zeroMatchCursor }),
         visitedFiles,
         includedFiles,
         searchedFiles,
@@ -3590,8 +3990,25 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     };
   }
 
-  const buildFooter = (outputBudgetTruncated: boolean, appliedContextLines: number): string | undefined => {
-    const info = buildSearchIncompleteInfo(outputBudgetTruncated);
+  const summaryEntries =
+    outputMode === "content"
+      ? contentEntries.map((entry) => ({
+          relative: entry.relative,
+          matchCount: entry.selectedIndices.length,
+          hasMore: entry.omittedInFile > 0 || entry.omittedInFileInconclusive,
+        }))
+      : matchedFiles.map((relative) => ({
+          relative,
+          matchCount: 1,
+          hasMore: false,
+        }));
+
+  const buildFooter = (
+    outputBudgetTruncated: boolean,
+    appliedContextLines: number,
+    continuationCursor?: string,
+  ): string | undefined => {
+    const info = buildSearchIncompleteInfo(outputBudgetTruncated, continuationCursor);
     const footerNotes = [...info.notes];
     if (outputMode === "content" && appliedContextLines < contextLines) {
       footerNotes.push(
@@ -3600,29 +4017,63 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           : `context reduced to ${appliedContextLines} ${appliedContextLines === 1 ? "line" : "lines"} to fit; re-run with context_lines and a narrower path for more context`,
       );
     }
-    return footerNotes.length > 0 ? `... (${footerNotes.join("; ")})` : undefined;
+    const overflowSummary =
+      outputBudgetTruncated || resultLimitHit
+        ? buildSearchOverflowSummary(summaryEntries, outputMode)
+        : undefined;
+    const footerLine = footerNotes.length > 0 ? `... (${footerNotes.join("; ")})` : undefined;
+    if (overflowSummary !== undefined && footerLine !== undefined) {
+      return `${overflowSummary}\n${footerLine}`;
+    }
+    return overflowSummary ?? footerLine;
   };
 
-  const renderContentForContext = (ctx: number): { blocks: BudgetedBlock[]; blockPaths: string[] } => {
+  const renderContentForContext = (ctx: number): { blocks: BudgetedBlock[]; blockWalkPaths: string[] } => {
     const renderedBlocks: BudgetedBlock[] = [];
-    const renderedPaths: string[] = [];
+    const renderedWalkPaths: string[] = [];
     for (const entry of contentEntries) {
       const fileBlocks = buildContextBlocksFromMatches(entry, ctx);
       renderedBlocks.push(...fileBlocks);
-      for (let i = 0; i < fileBlocks.length; i++) renderedPaths.push(entry.relative);
+      for (let i = 0; i < fileBlocks.length; i++) renderedWalkPaths.push(entry.walkRelativePath);
     }
-    return { blocks: renderedBlocks, blockPaths: renderedPaths };
+    return { blocks: renderedBlocks, blockWalkPaths: renderedWalkPaths };
   };
 
+  let defaultContinuationCursor: string | undefined;
+  if (partialBoundaryResume !== undefined) {
+    defaultContinuationCursor = encodeTraversalCursor(
+      "search_files",
+      searchPath,
+      searchQueryKey,
+      partialBoundaryResume.walkPath,
+      partialBoundaryResume.afterLine,
+    );
+  } else if (stat.isDirectory() && (walkTruncated || resultLimitHit || probeInconclusive)) {
+    const resumeAfterPath =
+      resultLimitHit || probeInconclusive || hasUnconsumedPrefetch
+        ? lastProcessedWalkPath
+        : (walkState.lastRelativePath ?? lastProcessedWalkPath);
+    if (resumeAfterPath !== undefined) {
+      defaultContinuationCursor = encodeTraversalCursor(
+        "search_files",
+        searchPath,
+        searchQueryKey,
+        resumeAfterPath,
+      );
+    }
+  }
+
   let effectiveContextLines = contextLines;
-  let finalBlockPaths: string[];
+  let finalBlocks: BudgetedBlock[];
+  let finalBlockWalkPaths: string[];
   let budgeted: ReturnType<typeof formatBudgetedBlocks>;
 
   if (outputMode === "content" && !explicitContextLines) {
     let chosen:
       | {
           ctx: number;
-          blockPaths: string[];
+          blocks: BudgetedBlock[];
+          blockWalkPaths: string[];
           budgeted: ReturnType<typeof formatBudgetedBlocks>;
         }
       | undefined;
@@ -3631,31 +4082,115 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       const sep = candidateCtx > 0 ? "\n--\n" : "\n";
       const charLimit = candidateCtx > 0 ? DEFAULT_SEARCH_CONTEXT_BUDGET_CHARS : MAX_SEARCH_OUTPUT_CHARS;
       const attempt = formatBudgetedBlocks(rendered.blocks, sep, charLimit, (outputBudgetTruncated) =>
-        buildFooter(outputBudgetTruncated, candidateCtx),
+        buildFooter(outputBudgetTruncated, candidateCtx, defaultContinuationCursor),
       );
       if (!attempt.outputBudgetTruncated || candidateCtx === 0) {
-        chosen = { ctx: candidateCtx, blockPaths: rendered.blockPaths, budgeted: attempt };
+        chosen = {
+          ctx: candidateCtx,
+          blocks: rendered.blocks,
+          blockWalkPaths: rendered.blockWalkPaths,
+          budgeted: attempt,
+        };
         break;
       }
     }
     effectiveContextLines = chosen!.ctx;
-    finalBlockPaths = chosen!.blockPaths;
+    finalBlocks = chosen!.blocks;
+    finalBlockWalkPaths = chosen!.blockWalkPaths;
     budgeted = chosen!.budgeted;
   } else if (outputMode === "content") {
     const rendered = renderContentForContext(contextLines);
     const sep = contextLines > 0 ? "\n--\n" : "\n";
-    finalBlockPaths = rendered.blockPaths;
+    finalBlocks = rendered.blocks;
+    finalBlockWalkPaths = rendered.blockWalkPaths;
     budgeted = formatBudgetedBlocks(rendered.blocks, sep, MAX_SEARCH_OUTPUT_CHARS, (outputBudgetTruncated) =>
-      buildFooter(outputBudgetTruncated, contextLines),
+      buildFooter(outputBudgetTruncated, contextLines, defaultContinuationCursor),
     );
   } else {
-    finalBlockPaths = blockPaths;
+    finalBlocks = blocks;
+    finalBlockWalkPaths = blockWalkPaths;
     budgeted = formatBudgetedBlocks(blocks, "\n", MAX_SEARCH_OUTPUT_CHARS, (outputBudgetTruncated) =>
-      buildFooter(outputBudgetTruncated, 0),
+      buildFooter(outputBudgetTruncated, 0, defaultContinuationCursor),
     );
   }
 
-  const finalInfo = buildSearchIncompleteInfo(budgeted.outputBudgetTruncated);
+  // If output_budget truncated the emitted blocks, align the continuation cursor
+  // to the actual last emitted block/match with a monotonic block cap so footer
+  // length changes can never oscillate or drop files/matches between pages.
+  let finalCursor = defaultContinuationCursor;
+  if (budgeted.outputBudgetTruncated) {
+    const sep = outputMode === "content" && effectiveContextLines > 0 ? "\n--\n" : "\n";
+    const computeCursorForBudgeted = (
+      current: ReturnType<typeof formatBudgetedBlocks>,
+    ): string | undefined => {
+      if (!current.outputBudgetTruncated) return defaultContinuationCursor;
+      if (current.emittedBlocks <= 0 || current.emittedMatches <= 0) return undefined;
+      const lastIdx = current.emittedBlocks - 1;
+      const lastWalkPath = finalBlockWalkPaths[lastIdx];
+      if (lastWalkPath === undefined) return undefined;
+      if (current.clippedLastMatchLineIndex !== undefined) {
+        return encodeTraversalCursor(
+          "search_files",
+          searchPath,
+          searchQueryKey,
+          lastWalkPath,
+          current.clippedLastMatchLineIndex + 1,
+        );
+      }
+      const nextWalkPath = finalBlockWalkPaths[current.emittedBlocks];
+      if (nextWalkPath === lastWalkPath) {
+        const lastMatchLine = finalBlocks[lastIdx]?.lastMatchLineIndex;
+        if (lastMatchLine !== undefined) {
+          return encodeTraversalCursor(
+            "search_files",
+            searchPath,
+            searchQueryKey,
+            lastWalkPath,
+            lastMatchLine + 1,
+          );
+        }
+      }
+      if (partialBoundaryResume !== undefined && partialBoundaryResume.walkPath === lastWalkPath) {
+        return encodeTraversalCursor(
+          "search_files",
+          searchPath,
+          searchQueryKey,
+          lastWalkPath,
+          partialBoundaryResume.afterLine,
+        );
+      }
+      if (!stat.isDirectory()) return undefined;
+      return encodeTraversalCursor("search_files", searchPath, searchQueryKey, lastWalkPath);
+    };
+    let maxAllowedBlocks = budgeted.emittedBlocks;
+    for (let pass = 0; pass < 6; pass++) {
+      const refinedCursor = computeCursorForBudgeted(budgeted);
+      if (refinedCursor === finalCursor) break;
+      finalCursor = refinedCursor;
+      const prevEmitted = budgeted.emittedBlocks;
+      const prevClippedLine = budgeted.clippedLastMatchLineIndex;
+      maxAllowedBlocks = Math.min(maxAllowedBlocks, prevEmitted);
+      budgeted = formatBudgetedBlocks(
+        finalBlocks,
+        sep,
+        MAX_SEARCH_OUTPUT_CHARS,
+        (outputBudgetTruncated) => buildFooter(outputBudgetTruncated, effectiveContextLines, finalCursor),
+        maxAllowedBlocks,
+      );
+      if (
+        budgeted.emittedBlocks === prevEmitted &&
+        budgeted.clippedLastMatchLineIndex === prevClippedLine
+      ) {
+        break;
+      }
+    }
+  }
+
+  const finalInfo = buildSearchIncompleteInfo(budgeted.outputBudgetTruncated, finalCursor);
+  const overflowSummary =
+    budgeted.outputBudgetTruncated || resultLimitHit
+      ? buildSearchOverflowSummary(summaryEntries, outputMode)
+      : undefined;
   const rawSearchOutput =
     outputMode === "content"
       ? formatSearchRawOutputText(contentEntries, finalInfo.notes)
@@ -3663,7 +4198,6 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   return {
     output: budgeted.text,
     isError: false,
-    instructionTargets: [...new Set(finalBlockPaths.slice(0, budgeted.emittedBlocks))],
     rawOutput: {
       path: searchPath,
       matches: budgeted.emittedMatches,
@@ -3672,6 +4206,8 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       truncated: finalInfo.truncated,
       complete: finalInfo.complete,
       incompleteReasons: finalInfo.incompleteReasons,
+      ...(finalCursor === undefined ? {} : { cursor: finalCursor }),
+      ...(overflowSummary === undefined ? {} : { overflowSummary }),
       visitedFiles,
       includedFiles,
       searchedFiles,
@@ -3719,6 +4255,13 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
   if (pattern.length === 0) throw new Error('Argument "pattern" cannot be empty.');
   const inputPath = stringArg(args, "path", { optional: true }) ?? ".";
   const limit = integerArg(args, "limit", { optional: true, min: 1, max: 1000 }) ?? DEFAULT_GLOB_LIMIT;
+  const rawCursor = stringArg(args, "cursor", { optional: true });
+  let cursor: string | undefined;
+  if (rawCursor !== undefined) {
+    const trimmed = rawCursor.trim();
+    if (trimmed.length === 0) throw new ToolInputError('Argument "cursor" cannot be empty.');
+    cursor = trimmed;
+  }
   const startPath = context.workspace.resolve(inputPath, "read");
   const displayRoot = context.workspace.display(startPath);
   const stat = await fs.promises.stat(startPath);
@@ -3726,6 +4269,14 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     throw new Error(`${displayRoot} is neither a file nor a directory.`);
   }
   const workspaceRoot = workspaceRootForPath(context, startPath, stat.isDirectory());
+  const globQueryKey = JSON.stringify({ pattern });
+  const startAfter =
+    cursor !== undefined
+      ? decodeTraversalCursor(cursor, "glob", startPath, globQueryKey).after
+      : undefined;
+  const searchTimeBudgetMs = context.searchTimeBudgetMs ?? DEFAULT_SEARCH_TIME_BUDGET_MS;
+  const maxVisitedFiles = context.searchMaxVisitedFiles ?? MAX_SEARCH_VISITED_FILES;
+  const deadlineMs = performance.now() + searchTimeBudgetMs;
   let regex: ReturnType<typeof compilePathGlob>;
   try {
     regex = compilePathGlob(pattern);
@@ -3733,34 +4284,51 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     throw new Error(`Invalid glob pattern: ${errorMessage(error)}`);
   }
   const matches: string[] = [];
+  const matchWalkPaths: string[] = [];
   let resultLimitHit = false;
-  const walkState = { truncated: false, visitedFiles: 0, unreadableDirs: 0 };
+  const walkState: import("./gitignore.js").GitIgnoreWalkState = {
+    truncated: false,
+    timedOut: false,
+    visitedFiles: 0,
+    unreadableDirs: 0,
+  };
   const narrowedGlob = stat.isDirectory()
     ? await narrowWalkStartPath(startPath, pattern)
     : { walkPath: startPath, missing: false };
+  const globFileFilter = (entry: import("./gitignore.js").WorkspaceFileEntry) => {
+    const relative = stat.isFile()
+      ? path.basename(startPath)
+      : path.relative(startPath, entry.absolutePath).split(path.sep).join("/");
+    return regex.test(relative);
+  };
   if (!narrowedGlob.missing) {
     for await (const entry of walkGitIgnoredFiles(narrowedGlob.walkPath, {
       root: workspaceRoot,
-      maxFiles: MAX_SEARCH_VISITED_FILES,
+      maxFiles: maxVisitedFiles,
+      deadlineMs,
+      ...(startAfter === undefined ? {} : { startAfter }),
+      fileFilter: globFileFilter,
       signal: context.signal,
       state: walkState,
     })) {
-      const relative = stat.isFile()
-        ? path.basename(startPath)
-        : path.relative(startPath, entry.absolutePath).split(path.sep).join("/");
-      if (!regex.test(relative)) continue;
       if (matches.length >= limit) {
         resultLimitHit = true;
         break;
       }
       matches.push(context.workspace.display(entry.absolutePath));
+      matchWalkPaths.push(entry.relativePath);
     }
   }
   const visitedFiles = walkState.visitedFiles ?? 0;
   const skippedUnreadable = walkState.unreadableDirs ?? 0;
-  const walkTruncated = walkState.truncated && !resultLimitHit;
+  const timedOut = !resultLimitHit && walkState.timedOut === true;
+  const walkFileLimitHit = !resultLimitHit && walkState.truncated && !timedOut;
+  const walkTruncated = timedOut || walkFileLimitHit;
 
-  const buildGlobIncompleteInfo = (outputBudgetTruncated: boolean): {
+  const buildGlobIncompleteInfo = (
+    outputBudgetTruncated: boolean,
+    continuationCursor?: string,
+  ): {
     truncated: boolean;
     complete: boolean;
     incompleteReasons: string[];
@@ -3777,13 +4345,20 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
       incompleteReasons.push("output_budget");
       notes.push("output limit reached");
     }
-    if (walkTruncated) {
+    if (timedOut) {
+      incompleteReasons.push("time_budget");
+      notes.push(`stopped after ${formatTimeBudgetLabel(searchTimeBudgetMs)} search time budget before traversal completed`);
+    }
+    if (walkFileLimitHit) {
       incompleteReasons.push("visited_file_limit");
-      notes.push(`stopped after visiting ${MAX_SEARCH_VISITED_FILES} files before traversal completed`);
+      notes.push(`stopped after visiting ${maxVisitedFiles} candidate files before traversal completed`);
     }
     if (skippedUnreadable > 0) {
       incompleteReasons.push("unreadable_entries");
       notes.push(`skipped ${skippedUnreadable} unreadable ${skippedUnreadable === 1 ? "directory" : "directories"}`);
+    }
+    if (continuationCursor !== undefined) {
+      notes.push(`pass cursor: ${JSON.stringify(continuationCursor)} to continue`);
     }
     if (truncated) {
       notes.push("narrow path or pattern for complete results");
@@ -3793,7 +4368,13 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
   };
 
   if (matches.length === 0) {
-    const info = buildGlobIncompleteInfo(false);
+    const zeroMatchResumePath =
+      stat.isDirectory() && walkTruncated ? walkState.lastRelativePath : undefined;
+    const zeroMatchCursor =
+      zeroMatchResumePath !== undefined
+        ? encodeTraversalCursor("glob", startPath, globQueryKey, zeroMatchResumePath)
+        : undefined;
+    const info = buildGlobIncompleteInfo(false, zeroMatchCursor);
     const suffix = info.notes.length > 0 ? ` (incomplete: ${info.notes.join("; ")})` : "";
     const output = `No files matching ${pattern} in ${displayRoot}.${suffix}`;
     return {
@@ -3806,6 +4387,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
         truncated: info.truncated,
         complete: info.complete,
         incompleteReasons: info.incompleteReasons,
+        ...(zeroMatchCursor === undefined ? {} : { cursor: zeroMatchCursor }),
         visitedFiles,
         skipped: { unreadable: skippedUnreadable },
         output: boundRawOutputText(output),
@@ -3813,21 +4395,57 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     };
   }
 
+  const defaultResumeAfterPath =
+    stat.isDirectory() && (walkTruncated || resultLimitHit)
+      ? (resultLimitHit
+          ? (matchWalkPaths[matchWalkPaths.length - 1] ?? walkState.lastRelativePath)
+          : (walkState.lastRelativePath ?? matchWalkPaths[matchWalkPaths.length - 1]))
+      : undefined;
+  let finalCursor =
+    defaultResumeAfterPath !== undefined
+      ? encodeTraversalCursor("glob", startPath, globQueryKey, defaultResumeAfterPath)
+      : undefined;
+
   const globBlocks: BudgetedBlock[] = matches.map((file) => ({ lines: [file], matchCount: 1 }));
-  const budgeted = formatBudgetedBlocks(
+  let budgeted = formatBudgetedBlocks(
     globBlocks,
     "\n",
     MAX_SEARCH_OUTPUT_CHARS,
     (outputBudgetTruncated) => {
-      const info = buildGlobIncompleteInfo(outputBudgetTruncated);
+      const info = buildGlobIncompleteInfo(outputBudgetTruncated, finalCursor);
       return info.notes.length > 0 ? `... (${info.notes.join("; ")})` : undefined;
     },
   );
-  const finalInfo = buildGlobIncompleteInfo(budgeted.outputBudgetTruncated);
+  if (stat.isDirectory() && budgeted.outputBudgetTruncated) {
+    let maxAllowedBlocks = budgeted.emittedBlocks;
+    for (let pass = 0; pass < 6; pass++) {
+      const lastEmitted =
+        budgeted.emittedBlocks > 0 ? matchWalkPaths[budgeted.emittedBlocks - 1] : undefined;
+      const refinedCursor =
+        lastEmitted !== undefined
+          ? encodeTraversalCursor("glob", startPath, globQueryKey, lastEmitted)
+          : undefined;
+      if (refinedCursor === finalCursor) break;
+      finalCursor = refinedCursor;
+      const prevEmitted = budgeted.emittedBlocks;
+      maxAllowedBlocks = Math.min(maxAllowedBlocks, prevEmitted);
+      budgeted = formatBudgetedBlocks(
+        globBlocks,
+        "\n",
+        MAX_SEARCH_OUTPUT_CHARS,
+        (outputBudgetTruncated) => {
+          const info = buildGlobIncompleteInfo(outputBudgetTruncated, finalCursor);
+          return info.notes.length > 0 ? `... (${info.notes.join("; ")})` : undefined;
+        },
+        maxAllowedBlocks,
+      );
+      if (budgeted.emittedBlocks === prevEmitted) break;
+    }
+  }
+  const finalInfo = buildGlobIncompleteInfo(budgeted.outputBudgetTruncated, finalCursor);
   return {
     output: budgeted.text,
     isError: false,
-    instructionTargets: matches.slice(0, budgeted.emittedBlocks),
     rawOutput: {
       pattern,
       path: startPath,
@@ -3835,6 +4453,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
       truncated: finalInfo.truncated,
       complete: finalInfo.complete,
       incompleteReasons: finalInfo.incompleteReasons,
+      ...(finalCursor === undefined ? {} : { cursor: finalCursor }),
       visitedFiles,
       skipped: { unreadable: skippedUnreadable },
       output: boundRawOutputText(budgeted.text),

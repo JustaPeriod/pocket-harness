@@ -105,6 +105,8 @@ export interface ToolContext {
   jobs?: ShellJobManager;
   loadedSkills?: readonly { id: string; path: string }[];
   onOutput?: (stream: "stdout" | "stderr", text: string) => void;
+  searchTimeBudgetMs?: number;
+  searchMaxVisitedFiles?: number;
 }
 
 export type AgentEvent =

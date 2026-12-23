@@ -289,14 +289,16 @@ test("additional workspace roots load parent guidance once and discover only dee
   }
 });
 
-test("search results load instructions without trusting tool text or emitting another ACP completion", async () => {
+test("read_file loads nested instructions without trusting tool text or emitting another ACP completion, while search_files does not dump them", async () => {
   const root = tempDir("instruction-search");
   const data = tempDir("instruction-search-data");
   writeFile(root, "src/AGENTS.md", "Follow source rules.");
   writeFile(root, "src/deep/a.txt", "needle in the file");
   const model = await startScriptedModel((body) => {
     const toolCount = body.messages.slice(body.messages.findLastIndex((m) => m.role === "user") + 1).filter((m) => m.role === "tool").length;
-    return toolCount === 0 ? { toolCalls: [{ id: "search", name: "search_files", arguments: JSON.stringify({ pattern: "needle", literal: true }) }] } : { content: "done" };
+    if (toolCount === 0) return { toolCalls: [{ id: "search", name: "search_files", arguments: JSON.stringify({ pattern: "needle", literal: true }) }] };
+    if (toolCount === 1) return { toolCalls: [{ id: "read", name: "read_file", arguments: JSON.stringify({ path: "src/deep/a.txt" }) }] };
+    return { content: "done" };
   });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, data), new SessionStore(data, { snapshotFsync: false }));
@@ -305,12 +307,15 @@ test("search results load instructions without trusting tool text or emitting an
     session.messages.push({ role: "tool", tool_call_id: "invalid-metadata", content: "old result", loadedInstructionPaths: 123 });
     const events = [];
     await core.prompt(session, { text: "find it" }, makeHost(events), new AbortController().signal);
-    const result = model.calls[1].messages.find((m) => m.tool_call_id === "search");
-    assert.match(result.content, /Follow source rules\./u);
-    assert.equal(result.loadedInstructionPaths, undefined);
-    const stored = session.messages.find((m) => m.tool_call_id === "search");
+    const searchResult = model.calls[1].messages.find((m) => m.tool_call_id === "search");
+    assert.doesNotMatch(searchResult.content, /Follow source rules\./u);
+    assert.equal(session.messages.find((m) => m.tool_call_id === "search").loadedInstructionPaths, undefined);
+    const readResult = model.calls[2].messages.find((m) => m.tool_call_id === "read");
+    assert.match(readResult.content, /Follow source rules\./u);
+    assert.equal(readResult.loadedInstructionPaths, undefined);
+    const stored = session.messages.find((m) => m.tool_call_id === "read");
     assert.equal(stored.loadedInstructionPaths.length, 1);
-    const updates = events.filter((event) => event.type === "tool_call_update" && event.toolCallId === "search" && event.status === "completed");
+    const updates = events.filter((event) => event.type === "tool_call_update" && event.toolCallId === "read" && event.status === "completed");
     assert.equal(updates.length, 1);
     assert.doesNotMatch(JSON.stringify(updates), /Follow source rules|Pocket instruction path/u);
   } finally {
@@ -355,7 +360,7 @@ test("instruction budget keeps fitting files intact and reloads files skipped by
   }
 });
 
-test("broad glob reads each applicable instruction file only once", async () => {
+test("broad glob does not read or dump nested instruction files", async () => {
   const root = tempDir("instruction-glob-reads");
   const data = tempDir("instruction-glob-reads-data");
   writeFile(root, "src/AGENTS.md", "source instructions");
@@ -372,7 +377,8 @@ test("broad glob reads each applicable instruction file only once", async () => 
     };
     syncBuiltinESMExports();
     await core.prompt(session, { text: "glob" }, makeHost([]), new AbortController().signal);
-    assert.equal(reads, 1);
+    assert.equal(reads, 0);
+    assert.doesNotMatch(model.calls[1].messages.find((m) => m.tool_call_id === "glob").content, /source instructions/u);
   } finally {
     fsBuiltin.readFileSync = original;
     syncBuiltinESMExports();
@@ -437,20 +443,27 @@ test("an oversized startup instruction is not repeatedly injected or used to def
   }
 });
 
-test("glob matches load instructions and pruned tool output clears their provenance", async () => {
+test("read_file loads nested instructions and pruned tool output clears their provenance while glob stays clean", async () => {
   const root = tempDir("instruction-glob");
   const data = tempDir("instruction-glob-data");
   writeFile(root, "src/AGENTS.md", "Source guidance. " + "x".repeat(1000));
   writeFile(root, "src/a.ts", "export {};");
-  const model = await startScriptedModel((body) => body.messages.some((m) => m.role === "tool") ? { content: "done" } : { toolCalls: [{ id: "glob", name: "glob", arguments: JSON.stringify({ pattern: "**/*.ts" }) }] });
+  const model = await startScriptedModel((body) => {
+    const toolCount = body.messages.filter((m) => m.role === "tool").length;
+    if (toolCount === 0) return { toolCalls: [{ id: "glob", name: "glob", arguments: JSON.stringify({ pattern: "**/*.ts" }) }] };
+    if (toolCount === 1) return { toolCalls: [{ id: "read", name: "read_file", arguments: JSON.stringify({ path: "src/a.ts" }) }] };
+    return { content: "done" };
+  });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, data), new SessionStore(data, { snapshotFsync: false }));
     const session = core.newSession(root);
     await core.prompt(session, { text: "find files" }, makeHost([]), new AbortController().signal);
-    assert.match(model.calls[1].messages.find((m) => m.tool_call_id === "glob").content, /Source guidance/u);
-    assert.equal(session.messages.find((m) => m.tool_call_id === "glob").loadedInstructionPaths.length, 1);
-    assert.equal(core.pruneOldToolOutputs(session, 0, [], { protectTokens: 0, minSavingsTokens: 0 }), true);
+    assert.doesNotMatch(model.calls[1].messages.find((m) => m.tool_call_id === "glob").content, /Source guidance/u);
     assert.equal(session.messages.find((m) => m.tool_call_id === "glob").loadedInstructionPaths, undefined);
+    assert.match(model.calls[2].messages.find((m) => m.tool_call_id === "read").content, /Source guidance/u);
+    assert.equal(session.messages.find((m) => m.tool_call_id === "read").loadedInstructionPaths.length, 1);
+    assert.equal(core.pruneOldToolOutputs(session, 0, [], { protectTokens: 0, minSavingsTokens: 0 }), true);
+    assert.equal(session.messages.find((m) => m.tool_call_id === "read").loadedInstructionPaths, undefined);
   } finally {
     await model.close();
     removeDir(root);

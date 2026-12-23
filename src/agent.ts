@@ -2260,7 +2260,7 @@ export class HarnessCore {
           for (let index = 0; index < batch.calls.length; index++) {
             const call = batch.calls[index]!;
             const outcome = outcomes[index]!;
-            if (!outcome.cancelled && outcome.instructionTargets !== undefined && ["read_file", "list_dir", "search_files", "glob"].includes(call.name)) {
+            if (!outcome.cancelled && outcome.instructionTargets !== undefined && ["read_file", "list_dir"].includes(call.name)) {
               try {
                 const args = parseToolArguments(call.arguments);
                 const target = typeof args.path === "string" ? args.path : ".";

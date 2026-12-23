@@ -5,7 +5,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import {
+  DEFAULT_SEARCH_TIME_BUDGET_MS,
   MAX_ACP_TEXT_CHARS,
+  MAX_SEARCH_VISITED_FILES,
   describeToolCall,
   executeTool,
   toolResultForAcp,
@@ -814,6 +816,389 @@ test("search_files handles per-file probe timeout after confirmed hit, incomplet
     assert.ok(longPathRes.output.length <= MAX_ACP_TEXT_CHARS);
     assert.ok(longPathRes.output.length < 1_000, `expected bounded empty response, got ${longPathRes.output.length}`);
     assert.match(longPathRes.output, /matched 0 files/);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("search_files and glob use time budget with higher ceiling and only count filter-matching files", async () => {
+  const root = tempDir("search-filter-and-budget");
+  try {
+    assert.equal(MAX_SEARCH_VISITED_FILES, 100_000);
+    assert.equal(DEFAULT_SEARCH_TIME_BUDGET_MS, 16_000);
+
+    // 25 non-matching .txt files and 4 matching .ts files; ceiling of 5 must NOT stop early when filtering for .ts.
+    for (let i = 0; i < 25; i++) {
+      writeFile(root, `noise_${String(i).padStart(2, "0")}.txt`, "needle\n");
+    }
+    for (let i = 0; i < 4; i++) {
+      writeFile(root, `src/mod_${i}.ts`, `export const v${i} = "needle";\n`);
+    }
+
+    const boundedCtx = { ...makeContext(root), searchMaxVisitedFiles: 5 };
+    const filteredSearch = await executeTool(
+      "search_files",
+      { pattern: "needle", literal: true, include: "**/*.ts", output_mode: "files" },
+      boundedCtx,
+    );
+    assert.equal(filteredSearch.isError, false);
+    assert.equal(filteredSearch.rawOutput.complete, true);
+    assert.equal(filteredSearch.rawOutput.visitedFiles, 4);
+    assert.equal(filteredSearch.rawOutput.files.length, 4);
+
+    const filteredGlob = await executeTool("glob", { pattern: "**/*.ts" }, boundedCtx);
+    assert.equal(filteredGlob.isError, false);
+    assert.equal(filteredGlob.rawOutput.complete, true);
+    assert.equal(filteredGlob.rawOutput.visitedFiles, 4);
+    assert.equal(filteredGlob.rawOutput.files.length, 4);
+
+    // Time budget expiration stops cleanly with time_budget reason and continuation cursor.
+    const timedOutCtx = { ...makeContext(root), searchTimeBudgetMs: 0 };
+    const timedSearch = await executeTool("search_files", { pattern: "needle", literal: true }, timedOutCtx);
+    assert.equal(timedSearch.isError, false);
+    assert.equal(timedSearch.rawOutput.complete, false);
+    assert.equal(timedSearch.rawOutput.truncated, true);
+    assert.ok(timedSearch.rawOutput.incompleteReasons.includes("time_budget"));
+    assert.match(timedSearch.output, /search time budget/);
+
+    const timedGlob = await executeTool("glob", { pattern: "**/*" }, timedOutCtx);
+    assert.equal(timedGlob.isError, false);
+    assert.equal(timedGlob.rawOutput.complete, false);
+    assert.equal(timedGlob.rawOutput.truncated, true);
+    assert.ok(timedGlob.rawOutput.incompleteReasons.includes("time_budget"));
+    assert.match(timedGlob.output, /search time budget/);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("search_files skips noisy/generated files by default with a clear note and supports include_noisy: true", async () => {
+  const root = tempDir("search-noisy-files");
+  try {
+    writeFile(root, "src/app.ts", "const targetToken = 'from-app';\n");
+    writeFile(root, "small-config.json", '{"targetToken":"small-one-liner"}');
+    writeFile(root, "package-lock.json", '{\n  "name": "targetToken"\n}\n');
+    writeFile(root, "dist/app.min.js", "var a='targetToken';");
+    writeFile(root, "dist/app.js.map", '{"sources":["targetToken"]}');
+    writeFile(root, "generated/blob.txt", "var x = 'targetToken'; " + "a".repeat(5_000));
+
+    const ctx = makeContext(root);
+
+    // Default directory search skips lockfile, .min.js, .js.map, and large single-line minified file,
+    // keeps real source and small 1-line JSON, and reports skipped count + include_noisy hint.
+    const defaultRes = await executeTool(
+      "search_files",
+      { pattern: "targetToken", literal: true, output_mode: "files" },
+      ctx,
+    );
+    assert.equal(defaultRes.isError, false);
+    assert.deepEqual(
+      defaultRes.rawOutput.files.map((f) => f.replace(/\\/g, "/")),
+      ["small-config.json", "src/app.ts"],
+    );
+    assert.equal(defaultRes.rawOutput.skipped.noisy, 4);
+    assert.match(defaultRes.output, /skipped 4 noisy\/generated files \(pass include_noisy: true to include\)/);
+
+    // Zero-match search also reports skipped noisy files clearly.
+    const onlyInNoisy = await executeTool(
+      "search_files",
+      { pattern: "from-app-missing", literal: true },
+      ctx,
+    );
+    assert.equal(onlyInNoisy.isError, false);
+    assert.equal(onlyInNoisy.rawOutput.matches, 0);
+    assert.equal(onlyInNoisy.rawOutput.skipped.noisy, 4);
+    assert.match(onlyInNoisy.output, /skipped 4 noisy\/generated files \(pass include_noisy: true to include\)/);
+
+    // include_noisy: true searches everything.
+    const withNoisy = await executeTool(
+      "search_files",
+      { pattern: "targetToken", literal: true, include_noisy: true, output_mode: "files" },
+      ctx,
+    );
+    assert.equal(withNoisy.isError, false);
+    assert.equal(withNoisy.rawOutput.skipped.noisy, 0);
+    assert.equal(withNoisy.rawOutput.files.length, 6);
+    assert.doesNotMatch(withNoisy.output, /noisy\/generated/);
+
+    // Explicit file path or explicit noisy include still searches without include_noisy: true.
+    const explicitFile = await executeTool(
+      "search_files",
+      { pattern: "targetToken", path: "package-lock.json", literal: true },
+      ctx,
+    );
+    assert.equal(explicitFile.isError, false);
+    assert.equal(explicitFile.rawOutput.matches, 1);
+    assert.equal(explicitFile.rawOutput.skipped.noisy, 0);
+
+    const explicitInclude = await executeTool(
+      "search_files",
+      { pattern: "targetToken", include: "**/*.min.js", literal: true, output_mode: "files" },
+      ctx,
+    );
+    assert.equal(explicitInclude.isError, false);
+    assert.deepEqual(
+      explicitInclude.rawOutput.files.map((f) => f.replace(/\\/g, "/")),
+      ["dist/app.min.js"],
+    );
+    assert.equal(explicitInclude.rawOutput.skipped.noisy, 0);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("search_files emits a compact overflow summary and paginates completely via cursor (and glob too)", async () => {
+  const root = tempDir("search-cursor-summary");
+  try {
+    for (let i = 0; i < 8; i++) {
+      const folder = i < 4 ? "alpha" : "beta";
+      writeFile(root, `${folder}/f_${String(i).padStart(2, "0")}.ts`, `hit_${i} common_token\n`);
+    }
+    const ctx = makeContext(root);
+
+    // Paginate search_files with max_results: 3 until complete, checking summary and zero duplicates/misses.
+    const seenFiles = [];
+    let cursor;
+    let pages = 0;
+    while (true) {
+      pages += 1;
+      assert.ok(pages <= 5, "pagination should terminate quickly");
+      const res = await executeTool(
+        "search_files",
+        {
+          pattern: "common_token",
+          literal: true,
+          max_results: 3,
+          context_lines: 0,
+          ...(cursor === undefined ? {} : { cursor }),
+        },
+        ctx,
+      );
+      assert.equal(res.isError, false);
+      const matchedInPage = [...res.output.matchAll(/(?:alpha|beta)[\\/]f_\d+\.ts/g)].map((m) =>
+        m[0].replace(/\\/g, "/"),
+      );
+      seenFiles.push(...new Set(matchedInPage));
+      if (pages === 1) {
+        assert.equal(res.rawOutput.truncated, true);
+        assert.ok(typeof res.rawOutput.cursor === "string" && res.rawOutput.cursor.length > 0);
+        assert.ok(typeof res.rawOutput.overflowSummary === "string");
+        assert.match(res.output, /Summary \(3 matched files/);
+        assert.match(res.output, /pass cursor: "/);
+      }
+      if (res.rawOutput.complete) break;
+      cursor = res.rawOutput.cursor;
+      assert.ok(cursor, "incomplete page must provide cursor");
+    }
+    assert.deepEqual(seenFiles, [
+      "alpha/f_00.ts",
+      "alpha/f_01.ts",
+      "alpha/f_02.ts",
+      "alpha/f_03.ts",
+      "beta/f_04.ts",
+      "beta/f_05.ts",
+      "beta/f_06.ts",
+      "beta/f_07.ts",
+    ]);
+
+    // Paginate glob with limit: 3 until complete.
+    const globSeen = [];
+    let globCursor;
+    let globPages = 0;
+    while (true) {
+      globPages += 1;
+      assert.ok(globPages <= 5, "glob pagination should terminate quickly");
+      const res = await executeTool(
+        "glob",
+        { pattern: "**/*.ts", limit: 3, ...(globCursor === undefined ? {} : { cursor: globCursor }) },
+        ctx,
+      );
+      assert.equal(res.isError, false);
+      globSeen.push(...res.rawOutput.files.map((f) => f.replace(/\\/g, "/")));
+      if (res.rawOutput.complete) break;
+      globCursor = res.rawOutput.cursor;
+      assert.ok(globCursor, "incomplete glob must provide cursor");
+    }
+    assert.deepEqual(globSeen, seenFiles);
+
+    // Invalid cursor and mismatched-path cursor are rejected cleanly.
+    const badCursor = await executeTool(
+      "search_files",
+      { pattern: "common_token", cursor: "not-a-valid-cursor!" },
+      ctx,
+    );
+    assert.equal(badCursor.isError, true);
+    assert.match(badCursor.output, /Invalid search_files cursor/);
+
+    const firstPage = await executeTool(
+      "search_files",
+      { pattern: "common_token", literal: true, max_results: 2, output_mode: "files" },
+      ctx,
+    );
+    const wrongPath = await executeTool(
+      "search_files",
+      { pattern: "common_token", path: "alpha", cursor: firstPage.rawOutput.cursor },
+      ctx,
+    );
+    assert.equal(wrongPath.isError, true);
+    assert.match(wrongPath.output, /does not match this path/);
+
+    // Query mismatch (different pattern/filter) is rejected cleanly.
+    const wrongQuery = await executeTool(
+      "search_files",
+      { pattern: "other_token", literal: true, output_mode: "files", cursor: firstPage.rawOutput.cursor },
+      ctx,
+    );
+    assert.equal(wrongQuery.isError, true);
+    assert.match(wrongQuery.output, /does not match these search arguments/);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("review regressions: output-budget cursor drops no files, intra-file cursor preserves all matches, and heuristics avoid false skips", async () => {
+  const root = tempDir("search-review-regressions");
+  try {
+    const ctx = makeContext(root);
+
+    // 1. Output-budget pagination in glob across 260 long-path files must return all 260 with zero drops/duplicates.
+    const longDir = "a".repeat(40) + "/" + "b".repeat(40) + "/" + "c".repeat(40);
+    for (let i = 0; i < 260; i++) {
+      writeFile(root, `${longDir}/item_${String(i).padStart(4, "0")}.txt`, `item ${i}\n`);
+    }
+    const globCollected = [];
+    let gCursor;
+    for (let page = 0; page < 10; page++) {
+      const res = await executeTool(
+        "glob",
+        { pattern: `${longDir}/*.txt`, limit: 300, ...(gCursor === undefined ? {} : { cursor: gCursor }) },
+        ctx,
+      );
+      assert.equal(res.isError, false);
+      globCollected.push(...res.rawOutput.files);
+      if (res.rawOutput.complete) break;
+      gCursor = res.rawOutput.cursor;
+      assert.ok(gCursor, "expected continuation cursor on output_budget truncation");
+    }
+    assert.equal(globCollected.length, 260);
+    assert.equal(new Set(globCollected).size, 260);
+
+    // 2. Intra-file continuation preserves every match inside a boundary file (both directory and explicit file).
+    const multiLines = Array.from({ length: 10 }, (_, i) => `line_${i + 1} intra_needle`);
+    writeFile(root, "intra/one.ts", multiLines.join("\n") + "\n");
+    writeFile(root, "intra/two.ts", "two_a intra_needle\ntwo_b intra_needle\n");
+
+    const collectAllMatchLines = async (baseArgs) => {
+      const lines = [];
+      let cur;
+      for (let page = 0; page < 10; page++) {
+        const res = await executeTool("search_files", { ...baseArgs, ...(cur === undefined ? {} : { cursor: cur }) }, ctx);
+        assert.equal(res.isError, false);
+        for (const m of res.output.matchAll(/(?:line_\d+|two_[ab]) intra_needle/g)) {
+          lines.push(m[0]);
+        }
+        if (res.rawOutput.complete) break;
+        cur = res.rawOutput.cursor;
+        assert.ok(cur, "expected cursor when more matches remain");
+      }
+      return lines;
+    };
+
+    const dirIntra = await collectAllMatchLines({
+      pattern: "intra_needle",
+      path: "intra",
+      literal: true,
+      max_results: 4,
+      context_lines: 0,
+    });
+    assert.equal(dirIntra.length, 12);
+    assert.equal(new Set(dirIntra).size, 12);
+
+    const singleFileIntra = await collectAllMatchLines({
+      pattern: "intra_needle",
+      path: "intra/one.ts",
+      literal: true,
+      max_results: 3,
+      context_lines: 0,
+    });
+    assert.equal(singleFileIntra.length, 10);
+    assert.equal(new Set(singleFileIntra).size, 10);
+
+    // 3. Normal multiline Markdown with 600-char paragraphs (>4KB total) is NOT mistaken for minified,
+    //    while .tsx.map/.jsx.map ARE skipped, and include "**/block.json" does NOT disable noisy skipping.
+    const paragraphs = Array.from({ length: 12 }, (_, i) => `Paragraph ${i}: ${"word ".repeat(120)} prose_needle`);
+    writeFile(root, "docs/guide.md", paragraphs.join("\n") + "\n");
+    writeFile(root, "maps/app.tsx.map", '{"sources":["prose_needle"]}');
+    writeFile(root, "maps/app.jsx.map", '{"sources":["prose_needle"]}');
+    writeFile(root, "cfg/block.json", '{"v":"prose_needle"}');
+
+    const proseRes = await executeTool(
+      "search_files",
+      { pattern: "prose_needle", literal: true, output_mode: "files" },
+      ctx,
+    );
+    assert.equal(proseRes.isError, false);
+    const proseFiles = proseRes.rawOutput.files.map((f) => f.replace(/\\/g, "/"));
+    assert.ok(proseFiles.includes("docs/guide.md"));
+    assert.ok(proseFiles.includes("cfg/block.json"));
+    assert.ok(!proseFiles.includes("maps/app.tsx.map"));
+    assert.ok(!proseFiles.includes("maps/app.jsx.map"));
+    assert.equal(proseRes.rawOutput.skipped.noisy, 2);
+
+    // 4. Single-file overflow emits a summary, and files-mode overflow summary omits match counts.
+    const singleOverflow = await executeTool(
+      "search_files",
+      { pattern: "intra_needle", path: "intra/one.ts", literal: true, max_results: 3, context_lines: 0 },
+      ctx,
+    );
+    assert.match(singleOverflow.output, /Summary \(1 matched file:/);
+
+    const filesOverflow = await executeTool(
+      "search_files",
+      { pattern: "item", path: longDir, literal: true, max_results: 3, output_mode: "files" },
+      ctx,
+    );
+    assert.match(filesOverflow.output, /Summary \(3 matched files/);
+    assert.doesNotMatch(filesOverflow.output, /3 matches/);
+
+    // 5. Clipped single context block on output_budget resumes from the last actually emitted match line
+    //    (both directory search and explicit single-file search) without losing remaining matches.
+    const clippedLines = [];
+    for (let i = 0; i < 300; i++) {
+      if (i % 20 === 0) {
+        clippedLines.push(`CLIP_HIT_${String(i / 20).padStart(2, "0")} ${"x".repeat(220)}`);
+      } else {
+        clippedLines.push(`filler_${i} ${"y".repeat(220)}`);
+      }
+    }
+    writeFile(root, "clipped/big.ts", clippedLines.join("\n") + "\n");
+    for (const targetPath of ["clipped", "clipped/big.ts"]) {
+      const seenHits = [];
+      let cur;
+      for (let page = 0; page < 10; page++) {
+        const res = await executeTool(
+          "search_files",
+          {
+            pattern: "CLIP_HIT_",
+            path: targetPath,
+            literal: true,
+            context_lines: 10,
+            max_results: 100,
+            ...(cur === undefined ? {} : { cursor: cur }),
+          },
+          ctx,
+        );
+        assert.equal(res.isError, false);
+        for (const m of res.output.matchAll(/:\d+: (CLIP_HIT_\d+)/g)) {
+          seenHits.push(m[1]);
+        }
+        if (res.rawOutput.complete) break;
+        cur = res.rawOutput.cursor;
+        assert.ok(cur, `expected cursor for clipped block on ${targetPath}`);
+      }
+      assert.equal(seenHits.length, 15, `expected all 15 clipped hits for ${targetPath}`);
+      assert.equal(new Set(seenHits).size, 15, `expected no duplicate clipped hits for ${targetPath}`);
+    }
   } finally {
     removeDir(root);
   }

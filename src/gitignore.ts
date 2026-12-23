@@ -3,13 +3,19 @@ import * as path from "node:path";
 
 export interface GitIgnoreWalkState {
   truncated: boolean;
+  timedOut?: boolean;
   visitedFiles?: number;
   unreadableDirs?: number;
+  lastRelativePath?: string;
 }
 
 export interface GitIgnoreWalkOptions {
   root: string;
   maxFiles?: number;
+  deadlineMs?: number;
+  startAfter?: string;
+  startInclusive?: boolean;
+  fileFilter?: (entry: WorkspaceFileEntry) => boolean;
   signal?: AbortSignal;
   state?: GitIgnoreWalkState;
 }
@@ -37,6 +43,11 @@ const MAX_GLOB_PATTERN_CHARS = 4096;
 const MAX_GLOB_MATCH_WORK = 2_000_000;
 const DIR_PREFETCH_WINDOW = 12;
 const NAME_COLLATOR = new Intl.Collator();
+function compareEntryNames(left: string, right: string): number {
+  const cmp = NAME_COLLATOR.compare(left, right);
+  if (cmp !== 0) return cmp;
+  return left < right ? -1 : left > right ? 1 : 0;
+}
 const GLOB_META_CHARS = /[*?[\]{}\\]/u;
 class GlobLimitError extends Error {}
 
@@ -469,9 +480,30 @@ export async function* walkGitIgnoredFiles(
   }
 
   const maxFiles = options.maxFiles ?? Number.POSITIVE_INFINITY;
+  const deadlineMs = options.deadlineMs;
+  const fileFilter = options.fileFilter;
+  const startAfterSegments =
+    options.startAfter !== undefined && options.startAfter.length > 0
+      ? options.startAfter.split("/").filter((segment) => segment.length > 0)
+      : undefined;
+  const startInclusive = options.startInclusive === true;
   let yielded = 0;
+  let scanned = 0;
+  let stopped = false;
   const signal = options.signal;
   const isCaseInsensitiveFs = process.platform === "win32" || process.platform === "darwin";
+
+  const checkDeadline = (): boolean => {
+    if (deadlineMs !== undefined && performance.now() >= deadlineMs) {
+      if (options.state !== undefined) {
+        options.state.timedOut = true;
+        options.state.truncated = true;
+      }
+      stopped = true;
+      return true;
+    }
+    return false;
+  };
 
   type DirSnapshot =
     | { kind: "aborted" }
@@ -484,14 +516,14 @@ export async function* walkGitIgnoredFiles(
     relativeDirectory: string,
     loadDirIgnore: boolean,
   ): Promise<DirSnapshot> => {
-    if (signal?.aborted) return { kind: "aborted" };
+    if (signal?.aborted || stopped) return { kind: "aborted" };
     let entries: fs.Dirent[];
     try {
       entries = await fs.promises.readdir(directory, { withFileTypes: true });
     } catch {
       return { kind: "unreadable" };
     }
-    if (signal?.aborted) return { kind: "aborted" };
+    if (signal?.aborted || stopped) return { kind: "aborted" };
     let addedRules: IgnoreRule[] = [];
     const hasDirIgnore = loadDirIgnore && entries.some((entry) =>
       isCaseInsensitiveFs ? entry.name.toLowerCase() === ".gitignore" : entry.name === ".gitignore",
@@ -505,7 +537,7 @@ export async function* walkGitIgnoredFiles(
         return { kind: "error", error };
       }
     }
-    entries.sort((left, right) => NAME_COLLATOR.compare(left.name, right.name));
+    entries.sort((left, right) => compareEntryNames(left.name, right.name));
     return { kind: "ok", entries, addedRules };
   };
 
@@ -515,12 +547,13 @@ export async function* walkGitIgnoredFiles(
     activeRules: readonly IgnoreRule[],
     loadDirIgnore: boolean,
     prefetched?: Promise<DirSnapshot>,
+    onResumePath = false,
   ): AsyncGenerator<WorkspaceFileEntry> {
-    if (signal?.aborted) return;
+    if (signal?.aborted || stopped || checkDeadline()) return;
     const snapshot = prefetched !== undefined
       ? await prefetched
       : await readDirectorySnapshot(directory, relativeDirectory, loadDirIgnore);
-    if (snapshot.kind === "aborted" || signal?.aborted) return;
+    if (snapshot.kind === "aborted" || signal?.aborted || stopped || checkDeadline()) return;
     if (snapshot.kind === "error") throw snapshot.error;
     if (snapshot.kind === "unreadable") {
       recordUnreadable();
@@ -530,13 +563,35 @@ export async function* walkGitIgnoredFiles(
       ? [...activeRules, ...snapshot.addedRules]
       : activeRules;
 
+    const resumeDepth =
+      onResumePath && startAfterSegments !== undefined
+        ? (relativeDirectory.length === 0 ? 0 : relativeDirectory.split("/").length)
+        : -1;
+    const resumeTarget =
+      resumeDepth >= 0 && startAfterSegments !== undefined
+        ? startAfterSegments[resumeDepth]
+        : undefined;
+
     // Pre-identify non-ignored child directories so we can prefetch a bounded window
     // of sibling readdir + .gitignore reads while still yielding in exact sorted order.
-    const pendingChildDirs: Array<{ entryIndex: number; fullPath: string; relativePath: string }> = [];
+    const pendingChildDirs: Array<{
+      entryIndex: number;
+      fullPath: string;
+      relativePath: string;
+      childOnResumePath: boolean;
+    }> = [];
     const childDirPosByEntryIndex = new Map<number, number>();
     for (let i = 0; i < snapshot.entries.length; i++) {
       const entry = snapshot.entries[i]!;
       if (!entry.isDirectory() || entry.name === ".git") continue;
+      let childOnResumePath = false;
+      if (resumeTarget !== undefined) {
+        const cmp = compareEntryNames(entry.name, resumeTarget);
+        if (cmp < 0) continue;
+        if (cmp === 0 && resumeDepth < startAfterSegments!.length - 1) {
+          childOnResumePath = true;
+        }
+      }
       const relativePath = relativeDirectory.length === 0 ? entry.name : `${relativeDirectory}/${entry.name}`;
       if (isIgnored(dirRules, relativePath, true)) continue;
       childDirPosByEntryIndex.set(i, pendingChildDirs.length);
@@ -544,13 +599,14 @@ export async function* walkGitIgnoredFiles(
         entryIndex: i,
         fullPath: path.join(directory, entry.name),
         relativePath,
+        childOnResumePath,
       });
     }
 
     const prefetchedDirs = new Map<number, Promise<DirSnapshot>>();
     let nextPrefetchPos = 0;
     const refillDirPrefetch = (): void => {
-      if (signal?.aborted || yielded >= maxFiles) return;
+      if (signal?.aborted || stopped) return;
       while (
         nextPrefetchPos < pendingChildDirs.length &&
         prefetchedDirs.size < DIR_PREFETCH_WINDOW
@@ -566,12 +622,20 @@ export async function* walkGitIgnoredFiles(
     refillDirPrefetch();
 
     for (let i = 0; i < snapshot.entries.length; i++) {
-      if (signal?.aborted) return;
-      if (yielded >= maxFiles) {
-        if (options.state !== undefined) options.state.truncated = true;
-        return;
-      }
+      if (signal?.aborted || stopped) return;
       const entry = snapshot.entries[i]!;
+      if (resumeTarget !== undefined) {
+        const cmp = compareEntryNames(entry.name, resumeTarget);
+        if (cmp < 0) continue;
+        if (
+          cmp === 0 &&
+          entry.isFile() &&
+          resumeDepth === startAfterSegments!.length - 1 &&
+          !startInclusive
+        ) {
+          continue;
+        }
+      }
       if (entry.isDirectory()) {
         const childPos = childDirPosByEntryIndex.get(i);
         if (childPos === undefined) continue;
@@ -579,29 +643,87 @@ export async function* walkGitIgnoredFiles(
         const childPrefetch = prefetchedDirs.get(childPos);
         prefetchedDirs.delete(childPos);
         refillDirPrefetch();
-        yield* visit(child.fullPath, child.relativePath, dirRules, true, childPrefetch);
+        yield* visit(
+          child.fullPath,
+          child.relativePath,
+          dirRules,
+          true,
+          childPrefetch,
+          child.childOnResumePath,
+        );
       } else if (entry.isFile()) {
         const relativePath = relativeDirectory.length === 0 ? entry.name : `${relativeDirectory}/${entry.name}`;
         if (isIgnored(dirRules, relativePath, false)) continue;
+        scanned += 1;
+        if ((scanned & 63) === 0 && checkDeadline()) return;
+        const absolutePath = path.join(directory, entry.name);
+        if (fileFilter !== undefined && !fileFilter({ absolutePath, relativePath })) {
+          if (options.state !== undefined) options.state.lastRelativePath = relativePath;
+          continue;
+        }
+        if (checkDeadline()) return;
+        if (yielded >= maxFiles) {
+          if (options.state !== undefined) options.state.truncated = true;
+          stopped = true;
+          return;
+        }
         yielded += 1;
-        if (options.state !== undefined) options.state.visitedFiles = yielded;
-        yield { absolutePath: path.join(directory, entry.name), relativePath };
+        if (options.state !== undefined) {
+          options.state.visitedFiles = yielded;
+          options.state.lastRelativePath = relativePath;
+        }
+        yield { absolutePath, relativePath };
       }
     }
   }
 
   if (startIsDirectory) {
-    yield* visit(start, toPosix(path.relative(root, start)), rules, false);
+    const startRelative = toPosix(path.relative(root, start));
+    let onResumePath = false;
+    if (startAfterSegments !== undefined) {
+      const startSegments = startRelative.length === 0 ? [] : startRelative.split("/");
+      let cmpResult = 0;
+      const shared = Math.min(startSegments.length, startAfterSegments.length);
+      for (let i = 0; i < shared; i++) {
+        cmpResult = compareEntryNames(startSegments[i]!, startAfterSegments[i]!);
+        if (cmpResult !== 0) break;
+      }
+      if (cmpResult < 0) return;
+      if (cmpResult === 0 && startSegments.length < startAfterSegments.length) {
+        onResumePath = true;
+      }
+    }
+    yield* visit(start, startRelative, rules, false, undefined, onResumePath);
     return;
   }
   const relativeFile = toPosix(path.relative(root, start));
+  if (startAfterSegments !== undefined) {
+    const fileSegments = relativeFile.split("/");
+    const shared = Math.min(fileSegments.length, startAfterSegments.length);
+    let cmp = 0;
+    for (let i = 0; i < shared; i++) {
+      cmp = compareEntryNames(fileSegments[i]!, startAfterSegments[i]!);
+      if (cmp !== 0) break;
+    }
+    if (cmp === 0) cmp = fileSegments.length - startAfterSegments.length;
+    if (startInclusive ? cmp < 0 : cmp <= 0) return;
+  }
   if (!isIgnored(rules, relativeFile, false)) {
+    scanned += 1;
+    if (fileFilter !== undefined && !fileFilter({ absolutePath: start, relativePath: relativeFile })) {
+      if (options.state !== undefined) options.state.lastRelativePath = relativeFile;
+      return;
+    }
+    if (checkDeadline()) return;
     if (yielded >= maxFiles) {
       if (options.state !== undefined) options.state.truncated = true;
       return;
     }
     yielded += 1;
-    if (options.state !== undefined) options.state.visitedFiles = yielded;
+    if (options.state !== undefined) {
+      options.state.visitedFiles = yielded;
+      options.state.lastRelativePath = relativeFile;
+    }
     yield { absolutePath: start, relativePath: relativeFile };
   }
 }
