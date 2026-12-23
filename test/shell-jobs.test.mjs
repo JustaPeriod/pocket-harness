@@ -136,7 +136,7 @@ test("foreground shell streams output chunks and background jobs can be listed, 
   }
 });
 
-async function startStreamingModel() {
+async function startStreamingModel(command) {
   const sockets = new Set();
   const server = http.createServer(async (request, response) => {
     let body = "";
@@ -159,7 +159,7 @@ async function startStreamingModel() {
                     function: {
                       name: "shell",
                       arguments: JSON.stringify({
-                        command:
+                        command: command !== undefined ? command :
                           process.platform === "win32"
                             ? "Write-Output 'streamed output'"
                             : "printf 'streamed output\\n'",
@@ -256,6 +256,54 @@ test("agent emits in-progress streaming tool updates before a shell completes", 
     removeDir(workspace);
     removeDir(dataDir);
   }
+});
+
+async function collectLiveOutput(source) {
+  const workspace = tempDir("live-output-ws");
+  const dataDir = tempDir("live-output-data");
+  fs.writeFileSync(path.join(workspace, "print.mjs"), source);
+  const model = await startStreamingModel("node print.mjs");
+  try {
+    const core = new HarnessCore(makeConfig(dataDir, { baseUrl: model.baseUrl }), new SessionStore(dataDir));
+    const updates = [];
+    const host = {
+      async emit(event) {
+        if (event.type === "tool_call_update" && event.status === "in_progress" && event.content !== undefined) updates.push(event);
+      },
+      requestPermission: async () => "allow",
+    };
+    const stop = await core.prompt(await core.newSession(workspace), { text: "Run shell" }, host, new AbortController().signal);
+    assert.equal(stop, "end_turn");
+    return {
+      shown: updates.map((event) => event.content[0].content.text),
+      deltas: updates.map((event) => event.rawOutput.delta).join(""),
+    };
+  } finally {
+    await model.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+}
+
+test("live command output is grouped and every update shows the output so far", async () => {
+  const lines = 60;
+  const { shown, deltas } = await collectLiveOutput(
+    `for (let i = 1; i <= ${lines}; i++) { console.log("line " + i + " " + "x".repeat(80)); await new Promise((resolve) => setTimeout(resolve, 10)); }`,
+  );
+  assert.ok(shown.length > 1 && shown.length < lines / 2, `expected grouped updates, got ${shown.length}`);
+  for (const text of shown) assert.match(text, /^line 1 /);
+  assert.match(shown.at(-1), new RegExp(`line ${lines} x+\\s*$`));
+  assert.equal(deltas.match(/^line \d+ /gmu).length, lines);
+});
+
+test("live command output shows the last 8,000 characters and passes on every character", async () => {
+  const { shown, deltas } = await collectLiveOutput(
+    'for (let i = 0; i < 4; i++) { process.stdout.write(String(i).repeat(3000)); await new Promise((resolve) => setTimeout(resolve, 15)); }',
+  );
+  assert.ok(shown.length > 0);
+  assert.equal(shown.at(-1).replace(/\s+$/u, "").at(-1), "3");
+  assert.ok(shown.at(-1).length <= 8_000);
+  assert.equal(deltas.replace(/\s/gu, ""), ["0", "1", "2", "3"].map((digit) => digit.repeat(3000)).join(""));
 });
 
 test("background jobs keep newest output on overflow and tolerate non-fatal PowerShell warnings", async () => {

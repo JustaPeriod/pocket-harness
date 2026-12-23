@@ -867,6 +867,26 @@ test("metadata-only saves skip attachment staging and message replacement compac
   }
 });
 
+test("output of a running command reaches the client but is not saved", async () => {
+  const sent = [];
+  const client = { notify: async (_method, params) => { sent.push(params.update); } };
+  const session = { transcript: [] };
+  const host = makeAcpHost(client, "ph_live", { debug: false }, { supportsSubagents: true }, session);
+  const update = (status, text) => ({
+    type: "tool_call_update", toolCallId: "c1", status,
+    ...(text === undefined ? {} : { content: [{ type: "content", content: { type: "text", text } }] }),
+  });
+  await host.emit(update("in_progress"));
+  await host.emit(update("in_progress", "line 1"));
+  await host.emit({ type: "subagent_event", sessionId: "ph_child", event: update("in_progress", "line 1") });
+  await host.emit(update("completed", "line 1\nline 2"));
+  assert.equal(sent.length, 4);
+  assert.deepEqual(session.transcript.map((entry) => [entry.event.status, entry.event.content?.[0].content.text]), [
+    ["in_progress", undefined],
+    ["completed", "line 1\nline 2"],
+  ]);
+});
+
 test("primitive fingerprint reuse detects in-place mutations and text-only appends skip attachment dir scans", async () => {
   const dataDir = tempDir("store-fp-reuse");
   const originalReaddir = fs.promises.readdir;

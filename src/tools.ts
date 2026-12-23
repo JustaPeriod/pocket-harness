@@ -7841,20 +7841,16 @@ async function runChildProcess(
     context.signal.addEventListener("abort", onAbort, { once: true });
 
     const appendClean = (stream: "stdout" | "stderr", clean: string): void => {
-      if (clean.length === 0) return;
+      if (settled || clean.length === 0) return;
       if (stream === "stdout") {
-        if (!stdoutTruncated) {
-          context.onOutput?.("stdout", clean.slice(0, 4000));
-        }
+        if (!aborted && !timedOut) context.onOutput?.("stdout", clean);
         stdout += clean;
         if (stdout.length > maxStreamChars) {
           stdout = stdout.slice(-maxStreamChars);
           stdoutTruncated = true;
         }
       } else {
-        if (!stderrTruncated) {
-          context.onOutput?.("stderr", clean.slice(0, 4000));
-        }
+        if (!aborted && !timedOut) context.onOutput?.("stderr", clean);
         stderr += clean;
         if (stderr.length > maxStreamChars) {
           stderr = stderr.slice(-maxStreamChars);
@@ -7863,7 +7859,7 @@ async function runChildProcess(
       }
     };
     const appendOutput = (stream: "stdout" | "stderr", text: string): void => {
-      if (text.length === 0) return;
+      if (settled || text.length === 0) return;
       const clean = stream === "stdout" ? stdoutAnsi.push(text) : stderrAnsi.push(text);
       appendClean(stream, clean);
     };
@@ -7874,10 +7870,13 @@ async function runChildProcess(
       appendClean("stderr", stderrAnsi.end());
     };
     child.stdout?.on("data", (chunk: Buffer | string) => {
+      // A detached child can keep the pipe open and write after the command was cancelled or timed out.
+      if (settled || aborted || timedOut) return;
       stdoutBytes += typeof chunk === "string" ? Buffer.byteLength(chunk, "utf8") : chunk.byteLength;
       appendOutput("stdout", decodeChunk(stdoutDecoder, chunk));
     });
     child.stderr?.on("data", (chunk: Buffer | string) => {
+      if (settled || aborted || timedOut) return;
       stderrBytes += typeof chunk === "string" ? Buffer.byteLength(chunk, "utf8") : chunk.byteLength;
       appendOutput("stderr", decodeChunk(stderrDecoder, chunk));
     });

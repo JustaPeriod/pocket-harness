@@ -335,6 +335,12 @@ function mergeAdjacentDeltaEvents(
   return undefined;
 }
 
+/** Output of a command that is still running. Its final update replaces it, so it is not saved. */
+function isLiveOutput(event: AgentEvent): boolean {
+  if (event.type === "subagent_event") return isLiveOutput(event.event);
+  return event.type === "tool_call_update" && event.status === "in_progress" && event.content !== undefined;
+}
+
 function recordTranscriptEvent(transcript: TranscriptEntry[], event: AgentEvent): void {
   const last = transcript.at(-1);
   if (
@@ -389,7 +395,7 @@ export function makeAcpHost(
     async emit(event: AgentEvent): Promise<void> {
       const ephemeralUsage = event.type === "token_usage" ||
         (event.type === "subagent_event" && event.event.type === "token_usage");
-      if (session !== undefined && !options.replay && event.type !== "usage_update" && !ephemeralUsage) {
+      if (session !== undefined && !options.replay && event.type !== "usage_update" && !ephemeralUsage && !isLiveOutput(event)) {
         recordTranscriptEvent(session.transcript, event);
       }
       switch (event.type) {
