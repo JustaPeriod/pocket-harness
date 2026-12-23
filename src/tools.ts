@@ -201,23 +201,48 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "glob",
       description:
-        "Find workspace files by path pattern such as **/*.ts, src/**/*.tsx, or **/*.{json,yaml} in sorted depth-first traversal order. Honors .gitignore and nested ignore files and reports when results are incomplete.",
+        'Find workspace files or directories by path pattern such as **/*.ts, src/**/*.tsx, **/sessions, or **/*.{json,yaml}. Supports filtering by entry type ("files", "dirs", or "all"), modification time (modified_within or modified_since), sorting by path or newest modified first (sort: "mtime"), and searching multiple roots via paths. Honors .gitignore and nested ignore files, skips noisy/generated files by default, and reports when results are incomplete.',
       parameters: {
         type: "object",
         properties: {
           pattern: {
             type: "string",
-            description: "Glob pattern matched against paths relative to the search path.",
+            description: "Glob pattern matched against paths relative to each search root.",
           },
           path: {
             type: "string",
-            description: "Directory or file to start from. Defaults to the workspace cwd.",
+            description: "Directory or file to start from. Defaults to the workspace cwd. Cannot be combined with paths.",
+          },
+          paths: {
+            type: "array",
+            minItems: 1,
+            maxItems: 20,
+            items: { type: "string" },
+            description: "Multiple directories or files to search in order under one shared budget. Missing paths are skipped and noted when multiple paths are given. Cannot be combined with path.",
+          },
+          type: {
+            type: "string",
+            enum: ["files", "dirs", "all"],
+            description: 'Entry type to return: "files" (default), "dirs" (directories, suffixed with /), or "all".',
+          },
+          modified_within: {
+            type: "string",
+            description: 'Only include entries modified within this duration (e.g. "30m", "2h", "7d", "1w").',
+          },
+          modified_since: {
+            type: "string",
+            description: 'Only include entries modified at or after this ISO-8601 date or timestamp (e.g. "2026-12-20" or "2026-12-20T12:00:00Z").',
+          },
+          sort: {
+            type: "string",
+            enum: ["path", "mtime"],
+            description: 'Sort order: "path" (default, sorted depth-first order; supports cursor) or "mtime" (newest modified first; cannot be combined with cursor).',
           },
           limit: {
             type: "integer",
             minimum: 1,
             maximum: 1000,
-            description: "Maximum matching files to return. Defaults to 200.",
+            description: "Maximum matching entries to return. Defaults to 200.",
           },
           include_noisy: {
             type: "boolean",
@@ -225,7 +250,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
           cursor: {
             type: "string",
-            description: "Continue a previous glob call that stopped early due to time, file, result, or output limits.",
+            description: 'Continue a previous glob call that stopped early due to time, file, result, or output limits. Cannot be combined with sort: "mtime".',
           },
         },
         required: ["pattern"],
@@ -1052,31 +1077,28 @@ export function describeToolCall(
       };
     }
     case "glob": {
-      const pattern = requiredString(args, "pattern").trim();
-      if (pattern.length === 0) throw new ToolInputError('Argument "pattern" cannot be empty.');
-      const inputPath = stringArg(args, "path", { optional: true }) ?? ".";
-      const startPath = workspace.resolve(inputPath, "read");
-      const limit = integerArg(args, "limit", { optional: true, min: 1, max: 1000 });
-      const includeNoisy = booleanArg(args, "include_noisy") ?? false;
-      const rawCursor = stringArg(args, "cursor", { optional: true });
-      let cursor: string | undefined;
-      if (rawCursor !== undefined) {
-        const trimmed = rawCursor.trim();
-        if (trimmed.length === 0) throw new ToolInputError('Argument "cursor" cannot be empty.');
-        cursor = trimmed;
-      }
+      const parsed = parseGlobArgs(args);
+      const resolvedPaths = parsed.inputPaths.map((p) => workspace.resolve(p, "read"));
+      const displayTarget =
+        resolvedPaths.length === 1
+          ? workspace.display(resolvedPaths[0]!)
+          : `${resolvedPaths.length} paths`;
       return {
         name,
-        title: `Glob ${quotedPreview(pattern, 60)} in ${workspace.display(startPath)}`,
+        title: `Glob ${quotedPreview(parsed.pattern, 60)} in ${displayTarget}`,
         kind: "search",
         rawInput: {
-          pattern,
-          path: startPath,
-          ...(limit === undefined ? {} : { limit }),
-          ...(includeNoisy ? { include_noisy: true } : {}),
-          ...(cursor === undefined ? {} : { cursor }),
+          pattern: parsed.pattern,
+          ...(parsed.multiPath ? { paths: resolvedPaths } : { path: resolvedPaths[0]! }),
+          ...(parsed.entryType !== "files" ? { type: parsed.entryType } : {}),
+          ...(parsed.modifiedWithin === undefined ? {} : { modified_within: parsed.modifiedWithin }),
+          ...(parsed.modifiedSince === undefined ? {} : { modified_since: parsed.modifiedSince }),
+          ...(parsed.sort !== "path" ? { sort: parsed.sort } : {}),
+          ...(parsed.explicitLimit === undefined ? {} : { limit: parsed.explicitLimit }),
+          ...(parsed.includeNoisy ? { include_noisy: true } : {}),
+          ...(parsed.cursor === undefined ? {} : { cursor: parsed.cursor }),
         },
-        locations: locationsFor(startPath),
+        locations: resolvedPaths.flatMap((p) => locationsFor(p)),
         requiresPermission: false,
       };
     }
@@ -2838,6 +2860,7 @@ interface CappedFileResume {
 interface DecodedTraversalCursor {
   after?: string;
   afterLine?: number;
+  rootIndex?: number;
   cappedFiles?: CappedFileResume[];
 }
 
@@ -2848,10 +2871,12 @@ function encodeTraversalCursor(
   after: string | undefined,
   afterLine?: number,
   cappedFiles?: readonly CappedFileResume[],
+  rootIndex?: number,
 ): string | undefined {
   const hasCapped = cappedFiles !== undefined && cappedFiles.length > 0;
+  const hasRootIndex = rootIndex !== undefined && rootIndex > 0;
   if (after !== undefined && (after.length === 0 || after.length > 4096)) return undefined;
-  if (after === undefined && !hasCapped) return undefined;
+  if (after === undefined && !hasCapped && !hasRootIndex) return undefined;
   const payload = {
     v: 1,
     tool,
@@ -2859,6 +2884,7 @@ function encodeTraversalCursor(
     query: traversalCursorQueryHash(queryKey),
     ...(after === undefined ? {} : { after }),
     ...(afterLine === undefined ? {} : { afterLine }),
+    ...(hasRootIndex ? { rootIndex } : {}),
     ...(hasCapped ? { cappedFiles } : {}),
   };
   const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
@@ -2885,6 +2911,7 @@ function decodeTraversalCursor(
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw invalid();
   const obj = value as Record<string, unknown>;
   const hasAfter = obj.after !== undefined;
+  const hasRootIndex = obj.rootIndex !== undefined;
   let cappedFiles: CappedFileResume[] | undefined;
   if (obj.cappedFiles !== undefined) {
     if (!Array.isArray(obj.cappedFiles) || obj.cappedFiles.length === 0 || obj.cappedFiles.length > 50) {
@@ -2916,10 +2943,11 @@ function decodeTraversalCursor(
     !/^[a-f0-9]{16}$/u.test(obj.root) ||
     typeof obj.query !== "string" ||
     !/^[a-f0-9]{16}$/u.test(obj.query) ||
-    (!hasAfter && cappedFiles === undefined) ||
+    (!hasAfter && cappedFiles === undefined && (!hasRootIndex || tool !== "glob")) ||
     (hasAfter && (typeof obj.after !== "string" || obj.after.length === 0 || obj.after.length > 4096)) ||
     (obj.afterLine !== undefined &&
-      (!hasAfter || !Number.isSafeInteger(obj.afterLine) || (obj.afterLine as number) < 1))
+      (!hasAfter || !Number.isSafeInteger(obj.afterLine) || (obj.afterLine as number) < 1)) ||
+    (hasRootIndex && (tool !== "glob" || !Number.isSafeInteger(obj.rootIndex) || (obj.rootIndex as number) < 0))
   ) {
     throw invalid();
   }
@@ -2936,6 +2964,7 @@ function decodeTraversalCursor(
   return {
     ...(typeof obj.after === "string" ? { after: obj.after } : {}),
     ...(typeof obj.afterLine === "number" ? { afterLine: obj.afterLine } : {}),
+    ...(typeof obj.rootIndex === "number" ? { rootIndex: obj.rootIndex } : {}),
     ...(cappedFiles === undefined ? {} : { cappedFiles }),
   };
 }
@@ -4464,12 +4493,119 @@ function suggestRelativeInclude(
 }
 
 const DEFAULT_GLOB_LIMIT = 200;
+const GLOB_STAT_BATCH_SIZE = 32;
 
-async function toolGlob(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
+function parseDurationMs(raw: string): number {
+  const match = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d|w)$/iu.exec(raw.trim());
+  if (match === null) {
+    throw new ToolInputError(
+      'Argument "modified_within" must be a duration like "30m", "2h", "7d", or "1w".',
+    );
+  }
+  const amount = Number(match[1]);
+  const unit = match[2]!.toLowerCase();
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new ToolInputError('Argument "modified_within" must be greater than 0.');
+  }
+  const multiplier =
+    unit === "ms"
+      ? 1
+      : unit === "s"
+        ? 1_000
+        : unit === "m"
+          ? 60_000
+          : unit === "h"
+            ? 3_600_000
+            : unit === "d"
+              ? 86_400_000
+              : 7 * 86_400_000;
+  const ms = Math.round(amount * multiplier);
+  if (!Number.isFinite(ms) || ms <= 0) {
+    throw new ToolInputError('Argument "modified_within" must be a finite positive duration.');
+  }
+  return ms;
+}
+
+interface ParsedGlobArgs {
+  pattern: string;
+  inputPaths: string[];
+  multiPath: boolean;
+  entryType: "files" | "dirs" | "all";
+  modifiedWithin?: string;
+  modifiedWithinMs?: number;
+  modifiedSince?: string;
+  modifiedSinceMs?: number;
+  sort: "path" | "mtime";
+  limit: number;
+  explicitLimit?: number;
+  includeNoisy: boolean;
+  cursor?: string;
+}
+
+function parseGlobArgs(args: Record<string, unknown>): ParsedGlobArgs {
   const pattern = requiredString(args, "pattern").trim();
-  if (pattern.length === 0) throw new Error('Argument "pattern" cannot be empty.');
-  const inputPath = stringArg(args, "path", { optional: true }) ?? ".";
-  const limit = integerArg(args, "limit", { optional: true, min: 1, max: 1000 }) ?? DEFAULT_GLOB_LIMIT;
+  if (pattern.length === 0) throw new ToolInputError('Argument "pattern" cannot be empty.');
+  const rawPath = stringArg(args, "path", { optional: true });
+  const rawPaths = args.paths;
+  if (rawPath !== undefined && rawPaths !== undefined) {
+    throw new ToolInputError('Provide either "path" or "paths", not both.');
+  }
+  let inputPaths: string[];
+  let multiPath = false;
+  if (rawPaths !== undefined) {
+    if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > 20) {
+      throw new ToolInputError('Argument "paths" must be an array of 1 to 20 non-empty path strings.');
+    }
+    inputPaths = [];
+    for (const item of rawPaths) {
+      if (typeof item !== "string" || item.trim().length === 0) {
+        throw new ToolInputError('Argument "paths" must be an array of 1 to 20 non-empty path strings.');
+      }
+      inputPaths.push(item);
+    }
+    multiPath = true;
+  } else {
+    inputPaths = [rawPath ?? "."];
+  }
+
+  const rawType = stringArg(args, "type", { optional: true }) ?? "files";
+  if (rawType !== "files" && rawType !== "dirs" && rawType !== "all") {
+    throw new ToolInputError('Argument "type" must be "files", "dirs", or "all".');
+  }
+
+  const rawModifiedWithin = stringArg(args, "modified_within", { optional: true });
+  let modifiedWithin: string | undefined;
+  let modifiedWithinMs: number | undefined;
+  if (rawModifiedWithin !== undefined) {
+    const trimmed = rawModifiedWithin.trim();
+    if (trimmed.length === 0) throw new ToolInputError('Argument "modified_within" cannot be empty.');
+    modifiedWithin = trimmed;
+    modifiedWithinMs = parseDurationMs(trimmed);
+  }
+
+  const rawModifiedSince = stringArg(args, "modified_since", { optional: true });
+  let modifiedSince: string | undefined;
+  let modifiedSinceMs: number | undefined;
+  if (rawModifiedSince !== undefined) {
+    const trimmed = rawModifiedSince.trim();
+    if (trimmed.length === 0) throw new ToolInputError('Argument "modified_since" cannot be empty.');
+    const parsed = Date.parse(trimmed);
+    if (!Number.isFinite(parsed)) {
+      throw new ToolInputError(
+        'Argument "modified_since" must be a valid ISO-8601 date or timestamp (e.g. "2026-12-20").',
+      );
+    }
+    modifiedSince = trimmed;
+    modifiedSinceMs = parsed;
+  }
+
+  const rawSort = stringArg(args, "sort", { optional: true }) ?? "path";
+  if (rawSort !== "path" && rawSort !== "mtime") {
+    throw new ToolInputError('Argument "sort" must be "path" or "mtime".');
+  }
+
+  const explicitLimit = integerArg(args, "limit", { optional: true, min: 1, max: 1000 });
+  const limit = explicitLimit ?? DEFAULT_GLOB_LIMIT;
   const includeNoisy = booleanArg(args, "include_noisy") ?? false;
   const rawCursor = stringArg(args, "cursor", { optional: true });
   let cursor: string | undefined;
@@ -4478,79 +4614,339 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     if (trimmed.length === 0) throw new ToolInputError('Argument "cursor" cannot be empty.');
     cursor = trimmed;
   }
-  const startPath = context.workspace.resolve(inputPath, "read");
-  const displayRoot = context.workspace.display(startPath);
-  const stat = await fs.promises.stat(startPath);
-  if (!stat.isFile() && !stat.isDirectory()) {
-    throw new Error(`${displayRoot} is neither a file nor a directory.`);
+  if (cursor !== undefined && rawSort === "mtime") {
+    throw new ToolInputError('Argument "cursor" cannot be combined with sort: "mtime".');
   }
-  const workspaceRoot = workspaceRootForPath(context, startPath, stat.isDirectory());
-  const globQueryKey = JSON.stringify({ pattern, includeNoisy });
-  const startAfter =
+
+  return {
+    pattern,
+    inputPaths,
+    multiPath,
+    entryType: rawType,
+    ...(modifiedWithin === undefined ? {} : { modifiedWithin, modifiedWithinMs }),
+    ...(modifiedSince === undefined ? {} : { modifiedSince, modifiedSinceMs }),
+    sort: rawSort,
+    limit,
+    ...(explicitLimit === undefined ? {} : { explicitLimit }),
+    includeNoisy,
+    ...(cursor === undefined ? {} : { cursor }),
+  };
+}
+
+interface GlobMatchedItem {
+  display: string;
+  walkPath: string;
+  rootIndex: number;
+  mtimeMs: number;
+  skippedNoisySnapshot: number;
+}
+
+async function toolGlob(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
+  const {
+    pattern,
+    inputPaths,
+    multiPath,
+    entryType,
+    modifiedWithin,
+    modifiedWithinMs,
+    modifiedSince,
+    modifiedSinceMs,
+    sort,
+    limit,
+    includeNoisy,
+    cursor,
+  } = parseGlobArgs(args);
+
+  const resolvedRaw = inputPaths.map((p) => context.workspace.resolve(p, "read"));
+  const resolvedPaths: string[] = [];
+  const seenResolved = new Set<string>();
+  for (const resolved of resolvedRaw) {
+    const key = process.platform === "win32" || process.platform === "darwin" ? resolved.toLowerCase() : resolved;
+    if (seenResolved.has(key)) continue;
+    seenResolved.add(key);
+    resolvedPaths.push(resolved);
+  }
+  const singleStartPath = resolvedPaths[0]!;
+  const displayRoot =
+    resolvedPaths.length === 1
+      ? context.workspace.display(singleStartPath)
+      : `${resolvedPaths.length} paths`;
+  const cursorRootKey = resolvedPaths.join("\0");
+  const globQueryKey = JSON.stringify({
+    pattern,
+    entryType,
+    modifiedWithin: modifiedWithin ?? null,
+    modifiedSince: modifiedSince ?? null,
+    sort,
+    includeNoisy,
+  });
+  const decodedCursor =
     cursor !== undefined
-      ? decodeTraversalCursor(cursor, "glob", startPath, globQueryKey).after
+      ? decodeTraversalCursor(cursor, "glob", cursorRootKey, globQueryKey)
       : undefined;
+  const startRootIndex = decodedCursor?.rootIndex ?? 0;
+  const startAfter = decodedCursor?.after;
+  if (startRootIndex >= resolvedPaths.length) {
+    throw new ToolInputError(
+      'Invalid glob cursor. Copy the complete cursor from the previous result and try again, or restart without a cursor.',
+    );
+  }
+
+  let minMtimeMs: number | undefined;
+  if (modifiedWithinMs !== undefined) {
+    minMtimeMs = Date.now() - modifiedWithinMs;
+  }
+  if (modifiedSinceMs !== undefined) {
+    minMtimeMs = minMtimeMs === undefined ? modifiedSinceMs : Math.max(minMtimeMs, modifiedSinceMs);
+  }
+  const needsStat = minMtimeMs !== undefined || sort === "mtime";
+
   const searchTimeBudgetMs = context.searchTimeBudgetMs ?? DEFAULT_SEARCH_TIME_BUDGET_MS;
   const maxVisitedFiles = context.searchMaxVisitedFiles ?? MAX_SEARCH_VISITED_FILES;
   const deadlineMs = performance.now() + searchTimeBudgetMs;
-  const skipNoisy = !includeNoisy && stat.isDirectory() && !includeExplicitlyTargetsNoisy(pattern);
   let regex: ReturnType<typeof compilePathGlob>;
   try {
     regex = compilePathGlob(pattern);
   } catch (error) {
     throw new Error(`Invalid glob pattern: ${errorMessage(error)}`);
   }
-  const matches: string[] = [];
-  const matchWalkPaths: string[] = [];
-  const matchSkippedNoisy: number[] = [];
+
+  const matchedItems: GlobMatchedItem[] = [];
+  let totalMtimeMatched = 0;
   let resultLimitHit = false;
   let skippedNoisy = 0;
-  const walkState: import("./gitignore.js").GitIgnoreWalkState = {
-    truncated: false,
-    timedOut: false,
-    visitedFiles: 0,
-    unreadableDirs: 0,
+  let skippedMissingRoots = 0;
+  let totalVisitedFiles = 0;
+  let totalSkippedUnreadableDirs = 0;
+  let totalSkippedUnreadableEntries = 0;
+  let anyTimedOut = false;
+  let anyWalkFileLimitHit = false;
+  let lastWalkRootIndex: number | undefined;
+  let lastWalkRelativePath: string | undefined;
+  let lastProcessedRootIndex: number | undefined;
+  let lastProcessedWalkPath: string | undefined;
+  let hasUnflushedStatBatch = false;
+  let resumeRootStartIndex: number | undefined;
+
+  const formatEntryDisplay = (absolutePath: string, kind: "file" | "dir"): string => {
+    const displayed = context.workspace.display(absolutePath);
+    if (kind === "dir" && !displayed.endsWith("/") && !displayed.endsWith("\\")) {
+      return `${displayed}/`;
+    }
+    return displayed;
   };
-  const narrowedGlob = stat.isDirectory()
-    ? await narrowWalkStartPath(startPath, pattern)
-    : { walkPath: startPath, missing: false };
-  const globFileFilter = (entry: import("./gitignore.js").WorkspaceFileEntry) => {
-    const relative = stat.isFile()
-      ? path.basename(startPath)
-      : path.relative(startPath, entry.absolutePath).split(path.sep).join("/");
-    if (!regex.test(relative)) return false;
-    if (skipNoisy && isNoisyFileName(entry.absolutePath)) {
-      skippedNoisy += 1;
+
+  const sortMtimeItems = (items: GlobMatchedItem[]): void => {
+    items.sort((a, b) => b.mtimeMs - a.mtimeMs || a.display.localeCompare(b.display));
+  };
+
+  const recordMatchedItem = (item: GlobMatchedItem): boolean => {
+    if (sort === "mtime") {
+      totalMtimeMatched += 1;
+      matchedItems.push(item);
+      if (matchedItems.length >= limit * 4) {
+        sortMtimeItems(matchedItems);
+        matchedItems.length = limit;
+      }
       return false;
     }
-    return true;
+    if (matchedItems.length >= limit) {
+      resultLimitHit = true;
+      return true;
+    }
+    matchedItems.push(item);
+    return false;
   };
-  if (!narrowedGlob.missing) {
-    for await (const entry of walkGitIgnoredFiles(narrowedGlob.walkPath, {
-      root: workspaceRoot,
-      maxFiles: maxVisitedFiles,
-      deadlineMs,
-      ...(startAfter === undefined ? {} : { startAfter }),
-      fileFilter: globFileFilter,
-      signal: context.signal,
-      state: walkState,
-    })) {
-      if (matches.length >= limit) {
-        resultLimitHit = true;
-        break;
+
+  for (let rootIndex = startRootIndex; rootIndex < resolvedPaths.length; rootIndex++) {
+    if (resultLimitHit || anyTimedOut || anyWalkFileLimitHit) break;
+    if (performance.now() >= deadlineMs) {
+      anyTimedOut = true;
+      if (rootIndex > startRootIndex) resumeRootStartIndex = rootIndex;
+      break;
+    }
+    const startPath = resolvedPaths[rootIndex]!;
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(startPath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (inputPaths.length > 1 && (code === "ENOENT" || code === "ENOTDIR")) {
+        skippedMissingRoots += 1;
+        continue;
       }
-      matches.push(context.workspace.display(entry.absolutePath));
-      matchWalkPaths.push(entry.relativePath);
-      matchSkippedNoisy.push(skippedNoisy);
+      throw error;
+    }
+    if (!stat.isFile() && !stat.isDirectory()) {
+      if (inputPaths.length > 1) {
+        skippedMissingRoots += 1;
+        continue;
+      }
+      throw new Error(`${context.workspace.display(startPath)} is neither a file nor a directory.`);
+    }
+    const remainingBudgetFiles = Math.max(0, maxVisitedFiles - totalVisitedFiles);
+    if (remainingBudgetFiles === 0) {
+      anyWalkFileLimitHit = true;
+      if (rootIndex > startRootIndex) resumeRootStartIndex = rootIndex;
+      break;
+    }
+    const workspaceRoot = workspaceRootForPath(context, startPath, stat.isDirectory());
+    const skipNoisy = !includeNoisy && stat.isDirectory() && !includeExplicitlyTargetsNoisy(pattern);
+    const walkState: import("./gitignore.js").GitIgnoreWalkState = {
+      truncated: false,
+      timedOut: false,
+      visitedFiles: 0,
+      unreadableDirs: 0,
+    };
+    const narrowedGlob =
+      stat.isDirectory() && entryType === "files"
+        ? await narrowWalkStartPath(startPath, pattern)
+        : { walkPath: startPath, missing: false };
+    const globFileFilter = (entry: import("./gitignore.js").WorkspaceFileEntry) => {
+      const relative = stat.isFile()
+        ? path.basename(startPath)
+        : path.relative(startPath, entry.absolutePath).split(path.sep).join("/");
+      if (!regex.test(relative)) return false;
+      if (entry.kind !== "dir" && skipNoisy && isNoisyFileName(entry.absolutePath)) {
+        skippedNoisy += 1;
+        return false;
+      }
+      return true;
+    };
+
+    const rootStartAfter = rootIndex === startRootIndex ? startAfter : undefined;
+    if (!narrowedGlob.missing) {
+      const statBatch: Array<{
+        entry: import("./gitignore.js").WorkspaceFileEntry;
+        skippedNoisyAtEntry: number;
+      }> = [];
+
+      const flushStatBatch = async (): Promise<boolean> => {
+        if (statBatch.length === 0) return false;
+        throwIfAborted(context.signal);
+        const batch = statBatch.splice(0, statBatch.length);
+        const results = await Promise.all(
+          batch.map(async (item) => {
+            try {
+              const s = await fs.promises.stat(item.entry.absolutePath);
+              return { item, mtimeMs: s.mtimeMs, unreadable: false };
+            } catch {
+              return { item, mtimeMs: 0, unreadable: true };
+            }
+          }),
+        );
+        throwIfAborted(context.signal);
+        for (const res of results) {
+          if (res.unreadable) {
+            totalSkippedUnreadableEntries += 1;
+            lastProcessedRootIndex = rootIndex;
+            lastProcessedWalkPath = res.item.entry.relativePath;
+            continue;
+          }
+          if (minMtimeMs !== undefined && res.mtimeMs < minMtimeMs) {
+            lastProcessedRootIndex = rootIndex;
+            lastProcessedWalkPath = res.item.entry.relativePath;
+            continue;
+          }
+          const kind = res.item.entry.kind === "dir" ? "dir" : "file";
+          const stop = recordMatchedItem({
+            display: formatEntryDisplay(res.item.entry.absolutePath, kind),
+            walkPath: res.item.entry.relativePath,
+            rootIndex,
+            mtimeMs: res.mtimeMs,
+            skippedNoisySnapshot: res.item.skippedNoisyAtEntry,
+          });
+          if (stop) return true;
+          lastProcessedRootIndex = rootIndex;
+          lastProcessedWalkPath = res.item.entry.relativePath;
+        }
+        return false;
+      };
+
+      for await (const entry of walkGitIgnoredFiles(narrowedGlob.walkPath, {
+        root: workspaceRoot,
+        maxFiles: remainingBudgetFiles,
+        deadlineMs,
+        ...(rootStartAfter === undefined ? {} : { startAfter: rootStartAfter }),
+        entryTypes: entryType,
+        fileFilter: globFileFilter,
+        signal: context.signal,
+        state: walkState,
+      })) {
+        if (!needsStat) {
+          const kind = entry.kind === "dir" ? "dir" : "file";
+          const stop = recordMatchedItem({
+            display: formatEntryDisplay(entry.absolutePath, kind),
+            walkPath: entry.relativePath,
+            rootIndex,
+            mtimeMs: 0,
+            skippedNoisySnapshot: skippedNoisy,
+          });
+          if (stop) break;
+          lastProcessedRootIndex = rootIndex;
+          lastProcessedWalkPath = entry.relativePath;
+        } else {
+          statBatch.push({ entry, skippedNoisyAtEntry: skippedNoisy });
+          if (statBatch.length >= GLOB_STAT_BATCH_SIZE) {
+            if (performance.now() >= deadlineMs) {
+              anyTimedOut = true;
+              hasUnflushedStatBatch = true;
+              break;
+            }
+            const stop = await flushStatBatch();
+            if (stop) break;
+          }
+        }
+      }
+      if (needsStat && !resultLimitHit && !anyTimedOut) {
+        if (performance.now() >= deadlineMs && statBatch.length > 0) {
+          anyTimedOut = true;
+          hasUnflushedStatBatch = true;
+        } else {
+          await flushStatBatch();
+        }
+      } else if (statBatch.length > 0) {
+        hasUnflushedStatBatch = true;
+      }
+    }
+
+    totalVisitedFiles += walkState.visitedFiles ?? 0;
+    totalSkippedUnreadableDirs += walkState.unreadableDirs ?? 0;
+    if (!hasUnflushedStatBatch && walkState.lastRelativePath !== undefined) {
+      lastWalkRootIndex = rootIndex;
+      lastWalkRelativePath = walkState.lastRelativePath;
+    }
+    if (!resultLimitHit && walkState.timedOut === true) {
+      anyTimedOut = true;
+      if (rootIndex > startRootIndex && lastProcessedRootIndex !== rootIndex && lastWalkRootIndex !== rootIndex) {
+        resumeRootStartIndex = rootIndex;
+      }
+    } else if (!resultLimitHit && walkState.truncated) {
+      anyWalkFileLimitHit = true;
+      if (rootIndex > startRootIndex && lastProcessedRootIndex !== rootIndex && lastWalkRootIndex !== rootIndex) {
+        resumeRootStartIndex = rootIndex;
+      }
     }
   }
-  if (resultLimitHit && matchSkippedNoisy.length > 0) {
-    skippedNoisy = matchSkippedNoisy[matchSkippedNoisy.length - 1]!;
+  throwIfAborted(context.signal);
+
+  if (sort === "mtime") {
+    sortMtimeItems(matchedItems);
+    if (totalMtimeMatched > limit) {
+      resultLimitHit = true;
+      matchedItems.length = Math.min(matchedItems.length, limit);
+    }
+  } else if (resultLimitHit && matchedItems.length > 0) {
+    skippedNoisy = matchedItems[matchedItems.length - 1]!.skippedNoisySnapshot;
   }
-  const visitedFiles = walkState.visitedFiles ?? 0;
-  const skippedUnreadable = walkState.unreadableDirs ?? 0;
-  const timedOut = !resultLimitHit && walkState.timedOut === true;
-  const walkFileLimitHit = !resultLimitHit && walkState.truncated && !timedOut;
+
+  const visitedFiles = totalVisitedFiles;
+  const skippedUnreadable = totalSkippedUnreadableDirs + totalSkippedUnreadableEntries;
+  const timedOut = sort === "mtime" ? anyTimedOut : !resultLimitHit && anyTimedOut;
+  const walkFileLimitHit =
+    sort === "mtime"
+      ? anyWalkFileLimitHit && !timedOut
+      : !resultLimitHit && anyWalkFileLimitHit && !timedOut;
   const walkTruncated = timedOut || walkFileLimitHit;
 
   const buildGlobIncompleteInfo = (
@@ -4583,7 +4979,14 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     }
     if (skippedUnreadable > 0) {
       incompleteReasons.push("unreadable_entries");
-      notes.push(`skipped ${skippedUnreadable} unreadable ${skippedUnreadable === 1 ? "directory" : "directories"}`);
+      const unreadableNoun =
+        totalSkippedUnreadableEntries > 0
+          ? (skippedUnreadable === 1 ? "entry" : "entries")
+          : (skippedUnreadable === 1 ? "directory" : "directories");
+      notes.push(`skipped ${skippedUnreadable} unreadable ${unreadableNoun}`);
+    }
+    if (skippedMissingRoots > 0) {
+      notes.push(`skipped ${skippedMissingRoots} missing ${skippedMissingRoots === 1 ? "path" : "paths"}`);
     }
     if (skippedNoisy > 0) {
       notes.push(
@@ -4600,47 +5003,124 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     return { truncated, complete, incompleteReasons, notes };
   };
 
-  if (matches.length === 0) {
-    const zeroMatchResumePath =
-      stat.isDirectory() && walkTruncated ? walkState.lastRelativePath : undefined;
-    const zeroMatchCursor =
-      zeroMatchResumePath !== undefined
-        ? encodeTraversalCursor("glob", startPath, globQueryKey, zeroMatchResumePath)
-        : undefined;
+  const skippedSummary = {
+    unreadable: skippedUnreadable,
+    noisy: skippedNoisy,
+    ...(skippedMissingRoots > 0 ? { missingPaths: skippedMissingRoots } : {}),
+  };
+
+  if (matchedItems.length === 0) {
+    let zeroMatchCursor: string | undefined;
+    if (sort === "path" && walkTruncated) {
+      if (
+        resumeRootStartIndex !== undefined &&
+        (lastProcessedRootIndex === undefined || resumeRootStartIndex > lastProcessedRootIndex)
+      ) {
+        zeroMatchCursor = encodeTraversalCursor(
+          "glob",
+          cursorRootKey,
+          globQueryKey,
+          undefined,
+          undefined,
+          undefined,
+          resumeRootStartIndex,
+        );
+      } else if (hasUnflushedStatBatch && lastProcessedWalkPath !== undefined) {
+        zeroMatchCursor = encodeTraversalCursor(
+          "glob",
+          cursorRootKey,
+          globQueryKey,
+          lastProcessedWalkPath,
+          undefined,
+          undefined,
+          lastProcessedRootIndex,
+        );
+      } else if (!hasUnflushedStatBatch && lastWalkRelativePath !== undefined) {
+        zeroMatchCursor = encodeTraversalCursor(
+          "glob",
+          cursorRootKey,
+          globQueryKey,
+          lastWalkRelativePath,
+          undefined,
+          undefined,
+          lastWalkRootIndex,
+        );
+      } else if (cursor !== undefined) {
+        zeroMatchCursor = cursor;
+      }
+    }
     const info = buildGlobIncompleteInfo(false, zeroMatchCursor);
     const suffixLabel = info.complete ? "note" : "incomplete";
     const suffix = info.notes.length > 0 ? ` (${suffixLabel}: ${info.notes.join("; ")})` : "";
-    const output = `No files matching ${pattern} in ${displayRoot}.${suffix}`;
+    const noun = entryType === "dirs" ? "directories" : entryType === "all" ? "entries" : "files";
+    const output = `No ${noun} matching ${pattern} in ${displayRoot}.${suffix}`;
     return {
       output,
       isError: false,
       rawOutput: {
         pattern,
-        path: startPath,
+        ...(multiPath ? { paths: resolvedPaths } : { path: singleStartPath }),
+        type: entryType,
+        sort,
         files: [],
         truncated: info.truncated,
         complete: info.complete,
         incompleteReasons: info.incompleteReasons,
         ...(zeroMatchCursor === undefined ? {} : { cursor: zeroMatchCursor }),
         visitedFiles,
-        skipped: { unreadable: skippedUnreadable, noisy: skippedNoisy },
+        skipped: skippedSummary,
         output: boundRawOutputText(output),
       },
     };
   }
 
-  const defaultResumeAfterPath =
-    stat.isDirectory() && (walkTruncated || resultLimitHit)
-      ? (resultLimitHit
-          ? (matchWalkPaths[matchWalkPaths.length - 1] ?? walkState.lastRelativePath)
-          : (walkState.lastRelativePath ?? matchWalkPaths[matchWalkPaths.length - 1]))
-      : undefined;
-  let finalCursor =
-    defaultResumeAfterPath !== undefined
-      ? encodeTraversalCursor("glob", startPath, globQueryKey, defaultResumeAfterPath)
-      : undefined;
+  let finalCursor: string | undefined;
+  if (sort === "path" && (walkTruncated || resultLimitHit)) {
+    const lastMatched = matchedItems[matchedItems.length - 1]!;
+    if (resultLimitHit) {
+      finalCursor = encodeTraversalCursor(
+        "glob",
+        cursorRootKey,
+        globQueryKey,
+        lastMatched.walkPath,
+        undefined,
+        undefined,
+        lastMatched.rootIndex,
+      );
+    } else if (hasUnflushedStatBatch) {
+      finalCursor = encodeTraversalCursor(
+        "glob",
+        cursorRootKey,
+        globQueryKey,
+        lastProcessedWalkPath ?? lastMatched.walkPath,
+        undefined,
+        undefined,
+        lastProcessedRootIndex ?? lastMatched.rootIndex,
+      );
+    } else if (resumeRootStartIndex !== undefined) {
+      finalCursor = encodeTraversalCursor(
+        "glob",
+        cursorRootKey,
+        globQueryKey,
+        undefined,
+        undefined,
+        undefined,
+        resumeRootStartIndex,
+      );
+    } else {
+      finalCursor = encodeTraversalCursor(
+        "glob",
+        cursorRootKey,
+        globQueryKey,
+        lastWalkRelativePath ?? lastMatched.walkPath,
+        undefined,
+        undefined,
+        lastWalkRootIndex ?? lastMatched.rootIndex,
+      );
+    }
+  }
 
-  const globBlocks: BudgetedBlock[] = matches.map((file) => ({ lines: [file], matchCount: 1 }));
+  const globBlocks: BudgetedBlock[] = matchedItems.map((item) => ({ lines: [item.display], matchCount: 1 }));
   let budgeted = formatBudgetedBlocks(
     globBlocks,
     "\n",
@@ -4650,38 +5130,46 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
       return info.notes.length > 0 ? `... (${info.notes.join("; ")})` : undefined;
     },
   );
-  if (stat.isDirectory() && budgeted.outputBudgetTruncated) {
-    let maxAllowedBlocks = budgeted.emittedBlocks;
-    for (let pass = 0; pass < 6; pass++) {
-      if (budgeted.emittedBlocks > 0) {
-        const snapshotAtEmitted = matchSkippedNoisy[budgeted.emittedBlocks - 1];
-        if (snapshotAtEmitted !== undefined) skippedNoisy = snapshotAtEmitted;
+  if (budgeted.outputBudgetTruncated) {
+    if (sort === "path") {
+      let maxAllowedBlocks = budgeted.emittedBlocks;
+      for (let pass = 0; pass < 6; pass++) {
+        if (budgeted.emittedBlocks > 0) {
+          skippedNoisy = matchedItems[budgeted.emittedBlocks - 1]!.skippedNoisySnapshot;
+        }
+        const lastEmittedItem =
+          budgeted.emittedBlocks > 0 ? matchedItems[budgeted.emittedBlocks - 1] : undefined;
+        const refinedCursor =
+          lastEmittedItem !== undefined
+            ? encodeTraversalCursor(
+                "glob",
+                cursorRootKey,
+                globQueryKey,
+                lastEmittedItem.walkPath,
+                undefined,
+                undefined,
+                lastEmittedItem.rootIndex,
+              )
+            : undefined;
+        if (refinedCursor === finalCursor) break;
+        finalCursor = refinedCursor;
+        const prevEmitted = budgeted.emittedBlocks;
+        maxAllowedBlocks = Math.min(maxAllowedBlocks, prevEmitted);
+        budgeted = formatBudgetedBlocks(
+          globBlocks,
+          "\n",
+          MAX_SEARCH_OUTPUT_CHARS,
+          (outputBudgetTruncated) => {
+            const info = buildGlobIncompleteInfo(outputBudgetTruncated, finalCursor);
+            return info.notes.length > 0 ? `... (${info.notes.join("; ")})` : undefined;
+          },
+          maxAllowedBlocks,
+        );
+        if (budgeted.emittedBlocks === prevEmitted) break;
       }
-      const lastEmitted =
-        budgeted.emittedBlocks > 0 ? matchWalkPaths[budgeted.emittedBlocks - 1] : undefined;
-      const refinedCursor =
-        lastEmitted !== undefined
-          ? encodeTraversalCursor("glob", startPath, globQueryKey, lastEmitted)
-          : undefined;
-      if (refinedCursor === finalCursor) break;
-      finalCursor = refinedCursor;
-      const prevEmitted = budgeted.emittedBlocks;
-      maxAllowedBlocks = Math.min(maxAllowedBlocks, prevEmitted);
-      budgeted = formatBudgetedBlocks(
-        globBlocks,
-        "\n",
-        MAX_SEARCH_OUTPUT_CHARS,
-        (outputBudgetTruncated) => {
-          const info = buildGlobIncompleteInfo(outputBudgetTruncated, finalCursor);
-          return info.notes.length > 0 ? `... (${info.notes.join("; ")})` : undefined;
-        },
-        maxAllowedBlocks,
-      );
-      if (budgeted.emittedBlocks === prevEmitted) break;
-    }
-    if (budgeted.emittedBlocks > 0) {
-      const snapshotAtEmitted = matchSkippedNoisy[budgeted.emittedBlocks - 1];
-      if (snapshotAtEmitted !== undefined) skippedNoisy = snapshotAtEmitted;
+      if (budgeted.emittedBlocks > 0) {
+        skippedNoisy = matchedItems[budgeted.emittedBlocks - 1]!.skippedNoisySnapshot;
+      }
     }
   }
   const finalInfo = buildGlobIncompleteInfo(budgeted.outputBudgetTruncated, finalCursor);
@@ -4690,14 +5178,20 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     isError: false,
     rawOutput: {
       pattern,
-      path: startPath,
-      files: matches.slice(0, budgeted.emittedBlocks),
+      ...(multiPath ? { paths: resolvedPaths } : { path: singleStartPath }),
+      type: entryType,
+      sort,
+      files: matchedItems.slice(0, budgeted.emittedBlocks).map((item) => item.display),
       truncated: finalInfo.truncated,
       complete: finalInfo.complete,
       incompleteReasons: finalInfo.incompleteReasons,
       ...(finalCursor === undefined ? {} : { cursor: finalCursor }),
       visitedFiles,
-      skipped: { unreadable: skippedUnreadable, noisy: skippedNoisy },
+      skipped: {
+        unreadable: skippedUnreadable,
+        noisy: skippedNoisy,
+        ...(skippedMissingRoots > 0 ? { missingPaths: skippedMissingRoots } : {}),
+      },
       output: boundRawOutputText(budgeted.text),
     },
   };

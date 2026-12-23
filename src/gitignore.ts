@@ -15,6 +15,7 @@ export interface GitIgnoreWalkOptions {
   deadlineMs?: number;
   startAfter?: string;
   startInclusive?: boolean;
+  entryTypes?: "files" | "dirs" | "all";
   fileFilter?: (entry: WorkspaceFileEntry) => boolean;
   signal?: AbortSignal;
   state?: GitIgnoreWalkState;
@@ -23,6 +24,7 @@ export interface GitIgnoreWalkOptions {
 export interface WorkspaceFileEntry {
   absolutePath: string;
   relativePath: string;
+  kind?: "file" | "dir";
 }
 
 export interface IgnoreRule {
@@ -482,6 +484,9 @@ export async function* walkGitIgnoredFiles(
   const maxFiles = options.maxFiles ?? Number.POSITIVE_INFINITY;
   const deadlineMs = options.deadlineMs;
   const fileFilter = options.fileFilter;
+  const entryTypes = options.entryTypes ?? "files";
+  const includeFiles = entryTypes === "files" || entryTypes === "all";
+  const includeDirs = entryTypes === "dirs" || entryTypes === "all";
   const startAfterSegments =
     options.startAfter !== undefined && options.startAfter.length > 0
       ? options.startAfter.split("/").filter((segment) => segment.length > 0)
@@ -624,11 +629,12 @@ export async function* walkGitIgnoredFiles(
     for (let i = 0; i < snapshot.entries.length; i++) {
       if (signal?.aborted || stopped) return;
       const entry = snapshot.entries[i]!;
+      let resumeCmp = 1;
       if (resumeTarget !== undefined) {
-        const cmp = compareEntryNames(entry.name, resumeTarget);
-        if (cmp < 0) continue;
+        resumeCmp = compareEntryNames(entry.name, resumeTarget);
+        if (resumeCmp < 0) continue;
         if (
-          cmp === 0 &&
+          resumeCmp === 0 &&
           entry.isFile() &&
           resumeDepth === startAfterSegments!.length - 1 &&
           !startInclusive
@@ -643,6 +649,38 @@ export async function* walkGitIgnoredFiles(
         const childPrefetch = prefetchedDirs.get(childPos);
         prefetchedDirs.delete(childPos);
         refillDirPrefetch();
+        if (includeDirs) {
+          const skipDirYield =
+            resumeTarget !== undefined &&
+            resumeCmp === 0 &&
+            (resumeDepth < startAfterSegments!.length - 1 || !startInclusive);
+          if (!skipDirYield) {
+            scanned += 1;
+            if ((scanned & 63) === 0 && checkDeadline()) return;
+            const dirEntry: WorkspaceFileEntry = {
+              absolutePath: child.fullPath,
+              relativePath: child.relativePath,
+              kind: "dir",
+            };
+            if (fileFilter !== undefined && !fileFilter(dirEntry)) {
+              if (options.state !== undefined) options.state.lastRelativePath = child.relativePath;
+            } else {
+              if (checkDeadline()) return;
+              if (yielded >= maxFiles) {
+                if (options.state !== undefined) options.state.truncated = true;
+                stopped = true;
+                return;
+              }
+              yielded += 1;
+              if (options.state !== undefined) {
+                options.state.visitedFiles = yielded;
+                options.state.lastRelativePath = child.relativePath;
+              }
+              yield dirEntry;
+              if (signal?.aborted || stopped) return;
+            }
+          }
+        }
         yield* visit(
           child.fullPath,
           child.relativePath,
@@ -652,12 +690,17 @@ export async function* walkGitIgnoredFiles(
           child.childOnResumePath,
         );
       } else if (entry.isFile()) {
-        const relativePath = relativeDirectory.length === 0 ? entry.name : `${relativeDirectory}/${entry.name}`;
-        if (isIgnored(dirRules, relativePath, false)) continue;
         scanned += 1;
         if ((scanned & 63) === 0 && checkDeadline()) return;
+        const relativePath = relativeDirectory.length === 0 ? entry.name : `${relativeDirectory}/${entry.name}`;
+        if (!includeFiles) {
+          if (options.state !== undefined) options.state.lastRelativePath = relativePath;
+          continue;
+        }
+        if (isIgnored(dirRules, relativePath, false)) continue;
         const absolutePath = path.join(directory, entry.name);
-        if (fileFilter !== undefined && !fileFilter({ absolutePath, relativePath })) {
+        const fileEntry: WorkspaceFileEntry = { absolutePath, relativePath, kind: "file" };
+        if (fileFilter !== undefined && !fileFilter(fileEntry)) {
           if (options.state !== undefined) options.state.lastRelativePath = relativePath;
           continue;
         }
@@ -672,7 +715,7 @@ export async function* walkGitIgnoredFiles(
           options.state.visitedFiles = yielded;
           options.state.lastRelativePath = relativePath;
         }
-        yield { absolutePath, relativePath };
+        yield fileEntry;
       }
     }
   }
@@ -696,6 +739,7 @@ export async function* walkGitIgnoredFiles(
     yield* visit(start, startRelative, rules, false, undefined, onResumePath);
     return;
   }
+  if (!includeFiles) return;
   const relativeFile = toPosix(path.relative(root, start));
   if (startAfterSegments !== undefined) {
     const fileSegments = relativeFile.split("/");
@@ -724,6 +768,6 @@ export async function* walkGitIgnoredFiles(
       options.state.visitedFiles = yielded;
       options.state.lastRelativePath = relativeFile;
     }
-    yield { absolutePath: start, relativePath: relativeFile };
+    yield { absolutePath: start, relativePath: relativeFile, kind: "file" };
   }
 }

@@ -1434,3 +1434,175 @@ test("glob skips noisy files by default with a note and supports include_noisy, 
     removeDir(root);
   }
 });
+
+test("glob supports directory matching (type), modification time filtering/sorting, and multi-path search", async () => {
+  const root = tempDir("glob-dirs-mtime-paths");
+  try {
+    writeFile(root, ".gitignore", "ignored_dir/\n");
+    writeFile(root, "ignored_dir/sessions/a.json", "{}");
+    writeFile(root, "alpha/sessions/s1.jsonl", "{}");
+    writeFile(root, "beta/nested/sessions/s2.jsonl", "{}");
+    writeFile(root, "beta/old.jsonl", "{}");
+    writeFile(root, "beta/mid.jsonl", "{}");
+    writeFile(root, "beta/new.jsonl", "{}");
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const oldTime = nowSec - 10 * 86_400; // 10 days ago
+    const midTime = nowSec - 3 * 3_600;   // 3 hours ago
+    const newTime = nowSec - 60;          // 1 minute ago
+    fs.utimesSync(path.join(root, "beta/old.jsonl"), oldTime, oldTime);
+    fs.utimesSync(path.join(root, "beta/mid.jsonl"), midTime, midTime);
+    fs.utimesSync(path.join(root, "beta/new.jsonl"), newTime, newTime);
+
+    const ctx = makeContext(root);
+
+    // 1. Directory matching (type: "dirs") finds non-ignored matching directories with trailing / and supports cursor.
+    const dirsAll = await executeTool("glob", { pattern: "**/sessions", type: "dirs" }, ctx);
+    assert.equal(dirsAll.isError, false);
+    assert.deepEqual(
+      dirsAll.rawOutput.files.map((f) => f.replace(/\\/g, "/")),
+      ["alpha/sessions/", "beta/nested/sessions/"],
+    );
+
+    const dirPage1 = await executeTool("glob", { pattern: "**/sessions", type: "dirs", limit: 1 }, ctx);
+    assert.equal(dirPage1.isError, false);
+    assert.deepEqual(dirPage1.rawOutput.files.map((f) => f.replace(/\\/g, "/")), ["alpha/sessions/"]);
+    assert.ok(dirPage1.rawOutput.cursor);
+    const dirPage2 = await executeTool(
+      "glob",
+      { pattern: "**/sessions", type: "dirs", limit: 1, cursor: dirPage1.rawOutput.cursor },
+      ctx,
+    );
+    assert.equal(dirPage2.isError, false);
+    assert.deepEqual(dirPage2.rawOutput.files.map((f) => f.replace(/\\/g, "/")), ["beta/nested/sessions/"]);
+    assert.equal(dirPage2.rawOutput.complete, true);
+
+    // type: "all" returns both directories and files.
+    const allEntries = await executeTool("glob", { pattern: "**/*", path: "alpha", type: "all" }, ctx);
+    assert.equal(allEntries.isError, false);
+    assert.deepEqual(
+      allEntries.rawOutput.files.map((f) => f.replace(/\\/g, "/")),
+      ["alpha/sessions/", "alpha/sessions/s1.jsonl"],
+    );
+
+    // 2. modified_within, modified_since, and sort: "mtime" (newest first).
+    const recentRes = await executeTool(
+      "glob",
+      { pattern: "*.jsonl", path: "beta", modified_within: "1d", sort: "mtime" },
+      ctx,
+    );
+    assert.equal(recentRes.isError, false);
+    assert.deepEqual(
+      recentRes.rawOutput.files.map((f) => f.replace(/\\/g, "/")),
+      ["beta/new.jsonl", "beta/mid.jsonl"],
+    );
+
+    const sinceIso = new Date((midTime - 60) * 1000).toISOString();
+    const sinceRes = await executeTool(
+      "glob",
+      { pattern: "*.jsonl", path: "beta", modified_since: sinceIso, sort: "mtime" },
+      ctx,
+    );
+    assert.equal(sinceRes.isError, false);
+    assert.deepEqual(
+      sinceRes.rawOutput.files.map((f) => f.replace(/\\/g, "/")),
+      ["beta/new.jsonl", "beta/mid.jsonl"],
+    );
+
+    const top2Newest = await executeTool(
+      "glob",
+      { pattern: "*.jsonl", path: "beta", sort: "mtime", limit: 2 },
+      ctx,
+    );
+    assert.equal(top2Newest.isError, false);
+    assert.equal(top2Newest.rawOutput.truncated, true);
+    assert.ok(top2Newest.rawOutput.incompleteReasons.includes("result_limit"));
+    assert.equal(top2Newest.rawOutput.cursor, undefined);
+    assert.deepEqual(
+      top2Newest.rawOutput.files.map((f) => f.replace(/\\/g, "/")),
+      ["beta/new.jsonl", "beta/mid.jsonl"],
+    );
+
+    // 3. Multi-path search skips missing paths with a note and paginates across roots via cursor.
+    const multiAll = await executeTool(
+      "glob",
+      { pattern: "**/*.jsonl", paths: ["alpha", "does-not-exist", "beta"] },
+      ctx,
+    );
+    assert.equal(multiAll.isError, false);
+    assert.equal(multiAll.rawOutput.skipped.missingPaths, 1);
+    assert.match(multiAll.output, /skipped 1 missing path/);
+    assert.equal(multiAll.rawOutput.files.length, 5);
+
+    const multiCollected = [];
+    let mCur;
+    for (let page = 0; page < 6; page++) {
+      const res = await executeTool(
+        "glob",
+        {
+          pattern: "**/*.jsonl",
+          paths: ["alpha", "does-not-exist", "beta"],
+          limit: 2,
+          ...(mCur === undefined ? {} : { cursor: mCur }),
+        },
+        ctx,
+      );
+      assert.equal(res.isError, false);
+      multiCollected.push(...res.rawOutput.files.map((f) => f.replace(/\\/g, "/")));
+      if (res.rawOutput.complete) break;
+      mCur = res.rawOutput.cursor;
+      assert.ok(mCur);
+    }
+    assert.deepEqual(
+      multiCollected,
+      multiAll.rawOutput.files.map((f) => f.replace(/\\/g, "/")),
+    );
+
+    // Validation checks.
+    const bothPathAndPaths = await executeTool("glob", { pattern: "*", path: "alpha", paths: ["beta"] }, ctx);
+    assert.equal(bothPathAndPaths.isError, true);
+    const mtimeWithCursor = await executeTool(
+      "glob",
+      { pattern: "*", sort: "mtime", cursor: dirPage1.rawOutput.cursor },
+      ctx,
+    );
+    assert.equal(mtimeWithCursor.isError, true);
+    const badDuration = await executeTool("glob", { pattern: "*", modified_within: "abc" }, ctx);
+    assert.equal(badDuration.isError, true);
+    const badSince = await executeTool("glob", { pattern: "*", modified_since: "not-a-date" }, ctx);
+    assert.equal(badSince.isError, true);
+    const subMsDuration = await executeTool("glob", { pattern: "*", modified_within: "0.1ms" }, ctx);
+    assert.equal(subMsDuration.isError, true);
+
+    // Duplicate missing paths skip cleanly instead of throwing ENOENT.
+    const dupMissing = await executeTool("glob", { pattern: "*", paths: ["missing-a", "missing-a"] }, ctx);
+    assert.equal(dupMissing.isError, false);
+    assert.equal(dupMissing.rawOutput.skipped.missingPaths, 1);
+
+    // sort: "mtime" still reports visited_file_limit even when > limit matches were found.
+    const mtimeTrunc = await executeTool(
+      "glob",
+      { pattern: "*.jsonl", path: "beta", sort: "mtime", limit: 1 },
+      { ...ctx, searchMaxVisitedFiles: 2 },
+    );
+    assert.equal(mtimeTrunc.isError, false);
+    assert.ok(mtimeTrunc.rawOutput.incompleteReasons.includes("result_limit"));
+    assert.ok(mtimeTrunc.rawOutput.incompleteReasons.includes("visited_file_limit"));
+
+    // describeToolCall preserves paths array when caller passed paths.
+    const singlePathsDesc = describeToolCall("glob", { pattern: "*", paths: ["alpha"] }, ctx.workspace);
+    assert.ok(Array.isArray(singlePathsDesc.rawInput.paths));
+    assert.equal(singlePathsDesc.rawInput.path, undefined);
+
+    // Forged search_files cursor with rootIndex only is rejected.
+    const forgedRootIdx = Buffer.from(
+      JSON.stringify({ v: 1, tool: "search_files", root: "0".repeat(16), query: "0".repeat(16), rootIndex: 1 }),
+      "utf8",
+    ).toString("base64url");
+    const forgedSearch = await executeTool("search_files", { pattern: "x", cursor: forgedRootIdx }, ctx);
+    assert.equal(forgedSearch.isError, true);
+    assert.match(forgedSearch.output, /Invalid search_files cursor/);
+  } finally {
+    removeDir(root);
+  }
+});
