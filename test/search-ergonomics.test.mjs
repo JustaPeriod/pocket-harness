@@ -48,11 +48,12 @@ test("search_files returns 5 context lines by default, merges blocks, clips clea
     assert.equal(defaultRes.isError, false);
     assert.equal(defaultRes.rawOutput.matches, 1);
     assert.equal(defaultRes.rawOutput.contextLines, 5);
-    assert.match(defaultRes.output, /default-ctx\.ts-10- row 10/);
-    assert.doesNotMatch(defaultRes.output, /default-ctx\.ts-9- row 9/);
-    assert.match(defaultRes.output, /default-ctx\.ts:15: default target/);
-    assert.match(defaultRes.output, /default-ctx\.ts-20- row 20/);
-    assert.doesNotMatch(defaultRes.output, /default-ctx\.ts-21- row 21/);
+    assert.match(defaultRes.output, /^src[\\/]default-ctx\.ts\n/);
+    assert.match(defaultRes.output, /^10- row 10$/m);
+    assert.doesNotMatch(defaultRes.output, /^9- row 9$/m);
+    assert.match(defaultRes.output, /^15: default target$/m);
+    assert.match(defaultRes.output, /^20- row 20$/m);
+    assert.doesNotMatch(defaultRes.output, /^21- row 21$/m);
 
     writeFile(
       root,
@@ -85,28 +86,30 @@ test("search_files returns 5 context lines by default, merges blocks, clips clea
     assert.deepEqual(res.rawOutput.incompleteReasons, []);
 
     const expectedPrefix = [
-      "src/example.ts-1- line 1",
-      "src/example.ts-2-   indented 2",
-      "src/example.ts:3: target A",
-      "src/example.ts-4- line 4",
-      "src/example.ts-5- line 5",
-      "src/example.ts-6- line 6",
-      "src/example.ts-7- line 7",
-      "src/example.ts:8: target B",
-      "src/example.ts-9- line 9",
-      "src/example.ts-10- line 10",
+      "src/example.ts",
+      "1- line 1",
+      "2-   indented 2",
+      "3: target A",
+      "4- line 4",
+      "5- line 5",
+      "6- line 6",
+      "7- line 7",
+      "8: target B",
+      "9- line 9",
+      "10- line 10",
       "--",
-      "src/example.ts-12- line 12",
-      "src/example.ts-13- line 13",
-      "src/example.ts:14: target C",
-      "src/example.ts-15- last line",
-      "--",
-      "src/other.ts-1- alpha",
-      "src/other.ts:2: target D",
+      "12- line 12",
+      "13- line 13",
+      "14: target C",
+      "15- last line",
+      "",
+      "src/other.ts",
+      "1- alpha",
+      "2: target D",
     ].join("\n");
     assert.equal(res.output.replace(/\\/g, "/"), expectedPrefix);
 
-    // Compact mode (context_lines: 0) emits match lines only with no separators.
+    // Compact mode (context_lines: 0) emits file headers and match lines only with no -- separators.
     const compact = await executeTool(
       "search_files",
       { pattern: "target [ABCD]", context_lines: 0 },
@@ -115,8 +118,19 @@ test("search_files returns 5 context lines by default, merges blocks, clips clea
     assert.equal(compact.isError, false);
     assert.equal(compact.rawOutput.matches, 4);
     assert.doesNotMatch(compact.output, /^--$/m);
-    assert.doesNotMatch(compact.output, /-\d+- /);
-    assert.equal(compact.output.split("\n").length, 4);
+    assert.doesNotMatch(compact.output, /^\d+- /m);
+    assert.equal(
+      compact.output.replace(/\\/g, "/"),
+      [
+        "src/example.ts",
+        "3: target A",
+        "8: target B",
+        "14: target C",
+        "",
+        "src/other.ts",
+        "2: target D",
+      ].join("\n"),
+    );
 
     // Default max_results is 100.
     const manyLines = Array.from({ length: 105 }, (_, index) => `many-hit-${index + 1}`);
@@ -135,7 +149,7 @@ test("search_files returns 5 context lines by default, merges blocks, clips clea
     writeFile(root, "long.txt", `    ${"x".repeat(300)} target\n`);
     const clipped = await executeTool("search_files", { pattern: "target", path: "long.txt", context_lines: 0 }, ctx);
     assert.equal(clipped.isError, false);
-    assert.match(clipped.output, /^long\.txt:1:     x+\.\.\. \[line clipped; use read_file for full line\]$/);
+    assert.match(clipped.output, /^long\.txt\n1:     x+\.\.\. \[line clipped; use read_file for full line\]$/);
   } finally {
     removeDir(root);
   }
@@ -157,10 +171,7 @@ test("search_files labels unselected matches in after-context as context and rep
     assert.equal(capped.rawOutput.truncated, true);
     assert.equal(capped.rawOutput.complete, false);
     assert.deepEqual(capped.rawOutput.incompleteReasons, ["result_limit"]);
-    assert.match(capped.output, /capped\.txt-1- before/);
-    assert.match(capped.output, /capped\.txt:2: match one/);
-    assert.match(capped.output, /capped\.txt-3- match two/);
-    assert.match(capped.output, /capped\.txt-4- after/);
+    assert.match(capped.output, /^capped\.txt\n1- before\n2: match one\n3- match two\n4- after/m);
     assert.match(capped.output, /stopped at 1 matches/);
 
     // Probe timeout after max_results is reached reports completeness unknown, not confirmed truncation.
@@ -175,7 +186,7 @@ test("search_files labels unselected matches in after-context as context and rep
     assert.equal(probed.rawOutput.truncated, false);
     assert.equal(probed.rawOutput.complete, false);
     assert.deepEqual(probed.rawOutput.incompleteReasons, ["probe_inconclusive"]);
-    assert.match(probed.output, /timeout-probe\.txt:1: MATCH/);
+    assert.match(probed.output, /timeout-probe\.txt\n1: MATCH/);
     assert.match(probed.output, /completeness unknown/);
   } finally {
     removeDir(root);
@@ -201,8 +212,8 @@ test("search_files supports literal mode, include filter, files output mode, and
     );
     assert.equal(lit.isError, false);
     assert.equal(lit.rawOutput.matches, 3);
-    assert.match(lit.output, /src[\\/]a\.ts:1:/);
-    assert.match(lit.output, /src[\\/]b\.tsx:1:/);
+    assert.match(lit.output, /src[\\/]a\.ts\n1:/);
+    assert.match(lit.output, /src[\\/]b\.tsx\n1:/);
     assert.doesNotMatch(lit.output, /c\.md/);
     assert.doesNotMatch(lit.output, /ignored\.ts/);
 
@@ -408,7 +419,7 @@ test("unreadable .gitignore skips its directory and marks search_files and glob 
     const ctx = makeContext(root);
     const searchRes = await executeTool("search_files", { pattern: "needle" }, ctx);
     assert.equal(searchRes.isError, false);
-    assert.match(searchRes.output, /ok\.txt:1: needle/);
+    assert.match(searchRes.output, /ok\.txt\n1: needle/);
     assert.doesNotMatch(searchRes.output, /secret\.txt/);
     assert.equal(searchRes.rawOutput.complete, false);
     assert.ok(searchRes.rawOutput.incompleteReasons.includes("unreadable_entries"));
@@ -737,8 +748,7 @@ test("search_files caps matches per file in directory searches without starving 
     assert.equal(dirRes.rawOutput.complete, false);
     assert.deepEqual(dirRes.rawOutput.incompleteReasons, ["per_file_limit"]);
     assert.match(dirRes.output, /\.\.\. 25 more matches in a_dense\.ts; narrow with path, include, or pattern/);
-    assert.match(dirRes.output, /c_later\.ts:1: CAP_NEEDLE later one/);
-    assert.match(dirRes.output, /c_later\.ts:2: CAP_NEEDLE later two/);
+    assert.match(dirRes.output, /c_later\.ts\n1: CAP_NEEDLE later one\n2: CAP_NEEDLE later two/);
     assert.match(dirRes.output, /capped at 15 matches per file/);
 
     // Exactly 15 matches in a file during a directory search is complete (not capped).
@@ -1189,7 +1199,7 @@ test("review regressions: output-budget cursor drops no files, intra-file cursor
           ctx,
         );
         assert.equal(res.isError, false);
-        for (const m of res.output.matchAll(/:\d+: (CLIP_HIT_\d+)/g)) {
+        for (const m of res.output.matchAll(/^\d+: (CLIP_HIT_\d+)/gm)) {
           seenHits.push(m[1]);
         }
         if (res.rawOutput.complete) break;
@@ -1266,7 +1276,7 @@ test("glob skips noisy files by default with a note and supports include_noisy, 
           denseCtx,
         );
         assert.equal(res.isError, false);
-        const pageHits = [...res.output.matchAll(/:\d+: (DENSE_HIT_[A-Z0-9_]+)/g)].map((m) => m[1]);
+        const pageHits = [...res.output.matchAll(/^\d+: (DENSE_HIT_[A-Z0-9_]+)/gm)].map((m) => m[1]);
         if (pages === 1) {
           // Page 1 shows first 15 of a_dense.ts AND both hits from b_later.ts (no starvation).
           assert.equal(pageHits.length, 17);
@@ -1602,6 +1612,90 @@ test("glob supports directory matching (type), modification time filtering/sorti
     const forgedSearch = await executeTool("search_files", { pattern: "x", cursor: forgedRootIdx }, ctx);
     assert.equal(forgedSearch.isError, true);
     assert.match(forgedSearch.output, /Invalid search_files cursor/);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("search_files whole-file regex pre-check handles quantifiers, anchors, CRLF, and disables pre-check for negative lookarounds", async () => {
+  const root = tempDir("search-regex-precheck");
+  try {
+    writeFile(root, "lf.txt", "alpha  beta\nfoo\nbar\nbaz\n");
+    writeFile(root, "crlf.txt", "first line\r\nexact_anchor\r\nfoo_123\r\n");
+    writeFile(root, "lookaround.txt", "foo\nbar\nkeep\n");
+    writeFile(root, "nomatch.txt", "nothing relevant here\njust plain lines\n");
+
+    const ctx = makeContext(root);
+
+    // Quantifiers and alternations (\s+, \w*, .*, (a|b))
+    const wsRes = await executeTool("search_files", { pattern: "alpha\\s+beta", context_lines: 0 }, ctx);
+    assert.equal(wsRes.isError, false);
+    assert.equal(wsRes.rawOutput.matches, 1);
+    assert.match(wsRes.output, /^lf\.txt\n1: alpha  beta$/);
+
+    const altRes = await executeTool("search_files", { pattern: "(exact_anchor|alpha\\s+beta)", context_lines: 0 }, ctx);
+    assert.equal(altRes.isError, false);
+    assert.equal(altRes.rawOutput.matches, 2);
+    assert.match(altRes.output, /crlf\.txt\n2: exact_anchor/);
+    assert.match(altRes.output, /lf\.txt\n1: alpha  beta/);
+
+    // Multiline anchors (^ and $) on both LF and CRLF files
+    const anchorRes = await executeTool("search_files", { pattern: "^exact_anchor$", context_lines: 0 }, ctx);
+    assert.equal(anchorRes.isError, false);
+    assert.equal(anchorRes.rawOutput.matches, 1);
+    assert.match(anchorRes.output, /^crlf\.txt\n2: exact_anchor$/);
+
+    // Negative lookahead across newline: on single-line "foo", foo(?!\nbar) MUST match
+    // (a naive whole-file /m pre-check would falsely skip lookaround.txt because "foo\nbar" fails the lookahead).
+    const negLookahead = await executeTool(
+      "search_files",
+      { pattern: "foo(?!\\nbar)", path: "lookaround.txt", context_lines: 0 },
+      ctx,
+    );
+    assert.equal(negLookahead.isError, false);
+    assert.equal(negLookahead.rawOutput.matches, 1);
+    assert.match(negLookahead.output, /^lookaround\.txt\n1: foo$/);
+
+    // Negative lookbehind across newline: on single-line "bar", (?<!foo\n)bar MUST match.
+    const negLookbehind = await executeTool(
+      "search_files",
+      { pattern: "(?<!foo\\n)bar", path: "lookaround.txt", context_lines: 0 },
+      ctx,
+    );
+    assert.equal(negLookbehind.isError, false);
+    assert.equal(negLookbehind.rawOutput.matches, 1);
+    assert.match(negLookbehind.output, /^lookaround\.txt\n2: bar$/);
+
+    // Escaped negative lookahead literal text still works cleanly.
+    writeFile(root, "literal-paren.txt", "test(?!x)\n");
+    const escapedLookahead = await executeTool(
+      "search_files",
+      { pattern: "test\\(\\?!x\\)", path: "literal-paren.txt", context_lines: 0 },
+      ctx,
+    );
+    assert.equal(escapedLookahead.isError, false);
+    assert.equal(escapedLookahead.rawOutput.matches, 1);
+
+    // Cross-line backtracking regex disables whole-file pre-check after one fast timeout and scans cleanly.
+    const btDir = tempDir("search-crossline-bt");
+    try {
+      const wsBody = `${" \n".repeat(40)}x\n`;
+      for (let i = 0; i < 6; i++) {
+        writeFile(btDir, `f${i}.txt`, i === 5 ? `${wsBody}  Z\n` : wsBody);
+      }
+      const btStarted = Date.now();
+      const btRes = await executeTool(
+        "search_files",
+        { pattern: "(\\s+)+Z$", context_lines: 0 },
+        makeContext(btDir),
+      );
+      assert.equal(btRes.isError, false);
+      assert.equal(btRes.rawOutput.complete, true);
+      assert.equal(btRes.rawOutput.matches, 1);
+      assert.ok(Date.now() - btStarted < 1000, "cross-line backtracking should not exhaust search budget");
+    } finally {
+      removeDir(btDir);
+    }
   } finally {
     removeDir(root);
   }

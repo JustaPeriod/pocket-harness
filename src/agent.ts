@@ -5997,6 +5997,50 @@ export class HarnessCore {
               : [...result.acpContent, { type: "content", content: { type: "text", text: extras } }],
         };
       }
+      const imageCandidates: WireImage[] = [...(result.images ?? [])];
+      for (const block of result.acpContent ?? []) {
+        if (block.type === "content" && block.content.type === "image") {
+          imageCandidates.push(block.content);
+        }
+      }
+      if (imageCandidates.length > 0) {
+        const { acceptedData, omitted } = this.reserveSessionImages(session, reservedImages, imageCandidates);
+        const acceptedImages = result.images?.filter((image) => acceptedData.has(image.data));
+        if (acceptedImages !== undefined) {
+          pendingImages.push(...acceptedImages);
+        }
+        const filteredAcpContent = result.acpContent?.filter(
+          (block) =>
+            block.type !== "content" ||
+            block.content.type !== "image" ||
+            acceptedData.has(block.content.data),
+        );
+        if (omitted) {
+          if (filteredAcpContent !== undefined) {
+            filteredAcpContent.push({
+              type: "content",
+              content: { type: "text", text: TOOL_IMAGE_QUOTA_OMISSION },
+            });
+          }
+          const updatedOutput = truncateMiddle(`${result.output}\n${TOOL_IMAGE_QUOTA_OMISSION}`, MAX_MODEL_OUTPUT_CHARS);
+          const updatedRawOutput =
+            result.rawOutput !== null &&
+            typeof result.rawOutput === "object" &&
+            !Array.isArray(result.rawOutput) &&
+            "output" in result.rawOutput
+              ? { ...(result.rawOutput as Record<string, unknown>), output: updatedOutput }
+              : result.rawOutput;
+          result = {
+            ...result,
+            output: updatedOutput,
+            ...(acceptedImages === undefined ? {} : { images: acceptedImages }),
+            ...(updatedRawOutput === undefined ? {} : { rawOutput: updatedRawOutput }),
+            ...(filteredAcpContent === undefined ? {} : { acpContent: filteredAcpContent }),
+          };
+        } else if (filteredAcpContent !== undefined) {
+          result = { ...result, acpContent: filteredAcpContent };
+        }
+      }
       const status = result.isError ? "failed" : "completed";
       if (toolMetadata !== undefined && !result.isError) {
         toolMetadata.success = true;

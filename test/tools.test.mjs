@@ -298,8 +298,8 @@ test("read, write, edit, list, and search tools handle normal and error paths", 
 
     const search = await executeTool("search_files", { pattern: "hello" }, context);
     assert.equal(search.isError, false);
-    assert.match(search.output, /a\.ts:1: Hello world/);
-    assert.match(search.output, /b\.txt:2: hello again/);
+    assert.match(search.output, /a\.ts\n1: Hello world/);
+    assert.match(search.output, /b\.txt\n1- nothing\n2: hello again/);
     assert.doesNotMatch(search.output, /node_modules/);
     assert.doesNotMatch(search.output, /c\.ts/);
 
@@ -308,7 +308,7 @@ test("read, write, edit, list, and search tools handle normal and error paths", 
       { pattern: "hello", case_sensitive: true },
       context,
     );
-    assert.match(exactCase.output, /b\.txt:2: hello again/);
+    assert.match(exactCase.output, /b\.txt\n1- nothing\n2: hello again/);
     assert.doesNotMatch(exactCase.output, /a\.ts/);
 
     const oneMatch = await executeTool(
@@ -413,19 +413,17 @@ test("read_file stops early on huge files, search_files guards against catastrop
     fs.writeFileSync(path.join(root, "early-match.txt"), `MATCH\n${"a".repeat(30)}!\n`);
     const earlyMatch = await executeTool("search_files", { pattern: "^MATCH$|(a+)+$", path: "early-match.txt", max_results: 1 }, context);
     assert.equal(earlyMatch.isError, false);
-    assert.match(earlyMatch.output, /early-match\.txt:1: MATCH/);
+    assert.match(earlyMatch.output, /early-match\.txt\n1: MATCH/);
 
     fs.writeFileSync(path.join(root, "dup-match.txt"), `MATCH\nMATCH\n${"a".repeat(30)}!\n`);
     const dupMatch = await executeTool("search_files", { pattern: "^MATCH$|(a+)+$", path: "dup-match.txt", max_results: 2 }, context);
     assert.equal(dupMatch.isError, false);
-    assert.match(dupMatch.output, /dup-match\.txt:1: MATCH/);
-    assert.match(dupMatch.output, /dup-match\.txt:2: MATCH/);
+    assert.match(dupMatch.output, /dup-match\.txt\n1: MATCH\n2: MATCH/);
 
     fs.writeFileSync(path.join(root, "order-alpha.txt"), "alpha\nbeta\nalpha\n");
     const orderedSearch = await executeTool("search_files", { pattern: "alpha|beta", path: "order-alpha.txt", max_results: 2 }, context);
     assert.equal(orderedSearch.isError, false);
-    assert.match(orderedSearch.output, /order-alpha\.txt:1: alpha/);
-    assert.match(orderedSearch.output, /order-alpha\.txt:2: beta/);
+    assert.match(orderedSearch.output, /order-alpha\.txt\n1: alpha\n2: beta/);
 
     const cachedDir = path.join(root, "cached-order");
     fs.mkdirSync(cachedDir, { recursive: true });
@@ -433,9 +431,8 @@ test("read_file stops early on huge files, search_files guards against catastrop
     fs.writeFileSync(path.join(cachedDir, "b.txt"), "beta\nalpha\nalpha\n");
     const cachedOrder = await executeTool("search_files", { pattern: "alpha|beta", path: "cached-order", max_results: 3 }, context);
     assert.equal(cachedOrder.isError, false);
-    assert.match(cachedOrder.output, /a\.txt:1: alpha/);
-    assert.match(cachedOrder.output, /b\.txt:1: beta/);
-    assert.match(cachedOrder.output, /b\.txt:2: alpha/);
+    assert.match(cachedOrder.output, /a\.txt\n1: alpha/);
+    assert.match(cachedOrder.output, /b\.txt\n1: beta\n2: alpha/);
 
     const hugeCrlfPath = path.join(root, "huge-crlf.log");
     fs.writeFileSync(hugeCrlfPath, `${"x".repeat(6 * 1024 * 1024)}\r\n`);
@@ -985,5 +982,56 @@ test("PH-10: Running-agent probe server survives abrupt client disconnects witho
   } finally {
     release?.();
     removeDir(root);
+  }
+});
+
+test("read_file opens local PNG, JPEG, GIF, and WebP images as image attachments and rejects text-only options", async () => {
+  const root = tempDir("read-image");
+  const dataDir = tempDir("read-image-data");
+  try {
+    const workspace = new Workspace(root);
+    const context = contextFor(workspace, makeConfig(dataDir));
+
+    // Minimal valid magic-byte headers for each supported image format.
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    ]);
+    const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+    const gifBytes = Buffer.from("GIF89a\x01\x00\x01\x00", "latin1");
+    const webpBytes = Buffer.from("RIFF\x12\x00\x00\x00WEBP\x56\x50\x38\x20", "latin1");
+
+    const fixtures = [
+      { name: "shot.png", bytes: pngBytes, mime: "image/png" },
+      { name: "photo.jpg", bytes: jpgBytes, mime: "image/jpeg" },
+      { name: "anim.gif", bytes: gifBytes, mime: "image/gif" },
+      { name: "pic.webp", bytes: webpBytes, mime: "image/webp" },
+    ];
+
+    for (const fx of fixtures) {
+      fs.writeFileSync(path.join(root, fx.name), fx.bytes);
+      const res = await executeTool("read_file", { path: fx.name }, context);
+      assert.equal(res.isError, false, `${fx.name} should succeed`);
+      assert.match(res.output, new RegExp(`Image ${fx.name.replace(".", "\\.")} \\(${fx.mime}, ${fx.bytes.length} bytes\\)`));
+      assert.equal(res.images?.length, 1);
+      assert.equal(res.images[0].mimeType, fx.mime);
+      assert.equal(res.images[0].data, fx.bytes.toString("base64"));
+      assert.ok(
+        res.acpContent?.some((b) => b.type === "content" && b.content.type === "image" && b.content.mimeType === fx.mime),
+        `${fx.name} should include ACP image content`,
+      );
+    }
+
+    // Text-only options (offset, limit, outline) are rejected on images.
+    const withOffset = await executeTool("read_file", { path: "shot.png", offset: 1 }, context);
+    assert.equal(withOffset.isError, true);
+    assert.match(withOffset.output, /not supported for image files/i);
+
+    const withOutline = await executeTool("read_file", { path: "shot.png", outline: true }, context);
+    assert.equal(withOutline.isError, true);
+    assert.match(withOutline.output, /not supported for image files/i);
+  } finally {
+    removeDir(root);
+    removeDir(dataDir);
   }
 });

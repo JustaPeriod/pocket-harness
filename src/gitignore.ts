@@ -7,6 +7,8 @@ export interface GitIgnoreWalkState {
   visitedFiles?: number;
   unreadableDirs?: number;
   lastRelativePath?: string;
+  startIgnored?: boolean;
+  ignoredRootPath?: string;
 }
 
 export interface GitIgnoreWalkOptions {
@@ -52,6 +54,18 @@ function compareEntryNames(left: string, right: string): number {
 }
 const GLOB_META_CHARS = /[*?[\]{}\\]/u;
 class GlobLimitError extends Error {}
+
+export function extractExactGlobPath(pattern: string): string | undefined {
+  if (pattern.length === 0 || pattern.length > MAX_GLOB_PATTERN_CHARS) return undefined;
+  const normalized = pattern.replace(/\\/gu, "/").replace(/^\.\//u, "").replace(/\/+$/u, "");
+  if (GLOB_META_CHARS.test(normalized)) return undefined;
+  if (normalized.length === 0 || normalized.startsWith("/")) return undefined;
+  const segments = normalized.split("/");
+  if (segments.some((segment) => segment.length === 0 || segment === "." || segment === "..")) {
+    return undefined;
+  }
+  return normalized;
+}
 
 export function extractGlobDirectoryPrefix(pattern: string): string | undefined {
   if (pattern.length === 0 || pattern.length > MAX_GLOB_PATTERN_CHARS) return undefined;
@@ -428,6 +442,59 @@ export function isIgnored(rules: readonly IgnoreRule[], relativePath: string, is
   return ignored;
 }
 
+export async function findIgnoredAncestorPath(
+  targetPath: string,
+  rootPath: string,
+): Promise<string | undefined> {
+  const root = path.resolve(rootPath);
+  const target = path.resolve(targetPath);
+  const relativeTarget = path.relative(root, target);
+  if (
+    relativeTarget === "" ||
+    relativeTarget === ".." ||
+    relativeTarget.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relativeTarget)
+  ) {
+    return undefined;
+  }
+  let targetIsDirectory = true;
+  try {
+    const stats = await fs.promises.stat(target);
+    targetIsDirectory = stats.isDirectory();
+  } catch {
+    // Target itself may not exist (e.g. a missing prefix under an ignored directory);
+    // still walk its ancestor segments to see whether an ancestor is ignored.
+    targetIsDirectory = true;
+  }
+  const targetDirectory = targetIsDirectory ? target : path.dirname(target);
+  const relativeTargetDirectory = path.relative(root, targetDirectory);
+  const segments =
+    relativeTargetDirectory.length === 0 ? [] : relativeTargetDirectory.split(path.sep).filter(Boolean);
+
+  const [gitExclude, rootIgnore] = await Promise.all([
+    readIgnoreFile(path.join(root, ".git", "info", "exclude"), ""),
+    readRulesForDirectory(root, ""),
+  ]);
+  if (gitExclude.unreadable || rootIgnore.unreadable) return undefined;
+
+  let rules: IgnoreRule[] = [...gitExclude.rules, ...rootIgnore.rules];
+  let currentDirectory = root;
+  for (const segment of segments) {
+    const nextDirectory = path.join(currentDirectory, segment);
+    const relativeDirectory =
+      currentDirectory === root
+        ? segment
+        : toPosix(path.relative(root, nextDirectory));
+    if (isIgnored(rules, relativeDirectory, true)) return nextDirectory;
+    currentDirectory = nextDirectory;
+    const segmentIgnore = await readRulesForDirectory(currentDirectory, relativeDirectory);
+    if (segmentIgnore.unreadable) return undefined;
+    rules = [...rules, ...segmentIgnore.rules];
+  }
+  if (targetIsDirectory) return undefined;
+  return isIgnored(rules, toPosix(relativeTarget), false) ? target : undefined;
+}
+
 export async function* walkGitIgnoredFiles(
   startPath: string,
   options: GitIgnoreWalkOptions,
@@ -446,6 +513,8 @@ export async function* walkGitIgnoredFiles(
   if (options.state !== undefined) {
     options.state.visitedFiles = 0;
     options.state.unreadableDirs = 0;
+    options.state.startIgnored = false;
+    options.state.ignoredRootPath = undefined;
   }
 
   const recordUnreadable = (): void => {
@@ -471,7 +540,13 @@ export async function* walkGitIgnoredFiles(
       currentDirectory === root
         ? segment
         : toPosix(path.relative(root, nextDirectory));
-    if (isIgnored(rules, relativeDirectory, true)) return;
+    if (isIgnored(rules, relativeDirectory, true)) {
+      if (options.state !== undefined) {
+        options.state.startIgnored = true;
+        options.state.ignoredRootPath = nextDirectory;
+      }
+      return;
+    }
     currentDirectory = nextDirectory;
     const segmentIgnore = await readRulesForDirectory(currentDirectory, relativeDirectory);
     if (segmentIgnore.unreadable) {
@@ -752,7 +827,14 @@ export async function* walkGitIgnoredFiles(
     if (cmp === 0) cmp = fileSegments.length - startAfterSegments.length;
     if (startInclusive ? cmp < 0 : cmp <= 0) return;
   }
-  if (!isIgnored(rules, relativeFile, false)) {
+  if (isIgnored(rules, relativeFile, false)) {
+    if (options.state !== undefined) {
+      options.state.startIgnored = true;
+      options.state.ignoredRootPath = start;
+    }
+    return;
+  }
+  {
     scanned += 1;
     if (fileFilter !== undefined && !fileFilter({ absolutePath: start, relativePath: relativeFile })) {
       if (options.state !== undefined) options.state.lastRelativePath = relativeFile;

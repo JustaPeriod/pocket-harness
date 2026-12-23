@@ -17,7 +17,13 @@ import chardet from "chardet";
 import { abortError, throwIfAborted } from "./abort.js";
 import { buildChildEnv } from "./config.js";
 import { loadSkill, loadSkillsByPaths } from "./extensibility.js";
-import { compilePathGlob, extractGlobDirectoryPrefix, walkGitIgnoredFiles } from "./gitignore.js";
+import {
+  compilePathGlob,
+  extractExactGlobPath,
+  extractGlobDirectoryPrefix,
+  findIgnoredAncestorPath,
+  walkGitIgnoredFiles,
+} from "./gitignore.js";
 import {
   detectOutline,
   findEnclosingSymbol,
@@ -66,6 +72,7 @@ const NOISY_MINIFIED_AVG_LINE_CHARS = 500;
 const SEARCH_FILE_TIMEOUT_MS = 500;
 const MAX_LINE_COUNT_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_READ_SCAN_BYTES = 8 * 1024 * 1024;
+const MAX_READ_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_DIFF_CHARS = 200_000;
 const MAX_EDIT_FILE_BYTES = 20_000_000;
 const MAX_SCRIPT_CONTENT_CHARS = 512_000;
@@ -89,7 +96,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "read_file",
       description:
-        "Read a text file with 1-based line numbers. Paths are absolute or relative to the workspace cwd.",
+        "Read a text file with 1-based line numbers, or open a local image file (PNG, JPEG, GIF, WebP) so it can be inspected visually. Paths are absolute or relative to the workspace cwd.",
       parameters: {
         type: "object",
         properties: {
@@ -2272,6 +2279,50 @@ async function readWholeDecodedFile(
   };
 }
 
+function detectImageMimeType(head: Buffer): string | undefined {
+  if (
+    head.length >= 8 &&
+    head[0] === 0x89 &&
+    head[1] === 0x50 &&
+    head[2] === 0x4e &&
+    head[3] === 0x47 &&
+    head[4] === 0x0d &&
+    head[5] === 0x0a &&
+    head[6] === 0x1a &&
+    head[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    head.length >= 6 &&
+    head[0] === 0x47 &&
+    head[1] === 0x49 &&
+    head[2] === 0x46 &&
+    head[3] === 0x38 &&
+    (head[4] === 0x37 || head[4] === 0x39) &&
+    head[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  if (
+    head.length >= 12 &&
+    head[0] === 0x52 &&
+    head[1] === 0x49 &&
+    head[2] === 0x46 &&
+    head[3] === 0x46 &&
+    head[8] === 0x57 &&
+    head[9] === 0x45 &&
+    head[10] === 0x42 &&
+    head[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return undefined;
+}
+
 async function toolReadFile(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
   const inputPath = requiredString(args, "path");
   const outline = booleanArg(args, "outline") === true;
@@ -2290,6 +2341,73 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   const stat = await fs.promises.stat(filePath);
   if (stat.isDirectory()) throw new Error(`${display} is a directory. Use list_dir instead.`);
 
+  let headSlice: Buffer | undefined;
+  if (stat.isFile() && stat.size >= 2) {
+    const head = Buffer.alloc(12);
+    const peekHandle = await fs.promises.open(filePath, "r");
+    let headBytes = 0;
+    try {
+      const readRes = await peekHandle.read(head, 0, Math.min(12, stat.size), 0);
+      headBytes = readRes.bytesRead;
+    } finally {
+      await peekHandle.close();
+    }
+    headSlice = head.subarray(0, headBytes);
+    const imageMime = detectImageMimeType(headSlice);
+    if (imageMime !== undefined) {
+      if (outline || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined) {
+        throw new ToolInputError(
+          `${display} is an image (${imageMime}); "offset", "limit", "cursor", and "outline" are not supported for image files.`,
+        );
+      }
+      if (stat.size > MAX_READ_IMAGE_BYTES) {
+        throw new Error(
+          `${display} is an image (${imageMime}) larger than the ${Math.round(MAX_READ_IMAGE_BYTES / (1024 * 1024))} MB limit (${stat.size} bytes).`,
+        );
+      }
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      const imgHandle = await fs.promises.open(filePath, "r");
+      try {
+        const chunkBuf = Buffer.alloc(64 * 1024);
+        while (true) {
+          throwIfAborted(context.signal);
+          const remaining = MAX_READ_IMAGE_BYTES - totalBytes + 1;
+          const toRead = Math.min(chunkBuf.length, remaining);
+          const { bytesRead } = await imgHandle.read(chunkBuf, 0, toRead, null);
+          if (bytesRead === 0) break;
+          totalBytes += bytesRead;
+          if (totalBytes > MAX_READ_IMAGE_BYTES) {
+            throw new Error(
+              `${display} is an image (${imageMime}) larger than the ${Math.round(MAX_READ_IMAGE_BYTES / (1024 * 1024))} MB limit.`,
+            );
+          }
+          chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+        }
+      } finally {
+        await imgHandle.close();
+      }
+      const bytes = Buffer.concat(chunks, totalBytes);
+      const data = bytes.toString("base64");
+      const output = `Image ${display} (${imageMime}, ${bytes.length} bytes).`;
+      return {
+        output,
+        isError: false,
+        images: [{ mimeType: imageMime, data }],
+        acpContent: [
+          { type: "content", content: { type: "text", text: output } },
+          { type: "content", content: { type: "image", mimeType: imageMime, data } },
+        ],
+        rawOutput: {
+          path: filePath,
+          mimeType: imageMime,
+          bytes: bytes.length,
+          output,
+        },
+      };
+    }
+  }
+
   if (outline) {
     if (!stat.isFile()) {
       throw new Error(`${display} is not a regular file and cannot be outlined.`);
@@ -2306,17 +2424,8 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   const headerPathForBom = display.length + JSON.stringify(continuationPathForBom).length > MAX_MODEL_OUTPUT_CHARS - 4096 ? "(file)" : display;
   const contentBudgetForBom = Math.max(2, MAX_MODEL_OUTPUT_CHARS - headerPathForBom.length - JSON.stringify(continuationPathForBom).length - 2048);
 
-  if (cursorArg === undefined && stat.isFile() && stat.size >= 2) {
-    const head = Buffer.alloc(4);
-    const peekHandle = await fs.promises.open(filePath, "r");
-    let headBytes = 0;
-    try {
-      const readRes = await peekHandle.read(head, 0, Math.min(4, stat.size), 0);
-      headBytes = readRes.bytesRead;
-    } finally {
-      await peekHandle.close();
-    }
-    const utf16Encoding = detectUtf16Bom(head.subarray(0, headBytes));
+  if (cursorArg === undefined && headSlice !== undefined) {
+    const utf16Encoding = detectUtf16Bom(headSlice.subarray(0, Math.min(4, headSlice.length)));
     if (utf16Encoding !== undefined) {
       if (stat.size > MAX_EDIT_FILE_BYTES) {
         throw new Error(
@@ -3069,6 +3178,7 @@ interface BudgetedBlock {
   matchFlags?: boolean[];
   matchLineIndices?: Array<number | undefined>;
   lastMatchLineIndex?: number;
+  separatorBefore?: string;
 }
 
 interface SearchFileMatches {
@@ -3114,18 +3224,31 @@ function captureFileMatches(
 function buildContextBlocksFromMatches(
   entry: SearchFileMatches,
   contextLines: number,
+  isFirstFile = true,
 ): BudgetedBlock[] {
   const { relative, lineCount, selectedIndices, lineMap, enclosingByIndex, omittedInFile, omittedInFileInconclusive } = entry;
   if (selectedIndices.length === 0) return [];
   let blocks: BudgetedBlock[];
   if (contextLines === 0) {
-    blocks = selectedIndices.map((index) => ({
-      lines: [`${relative}:${index + 1}: ${lineMap.get(index) ?? ""}`],
-      matchCount: 1,
-      matchFlags: [true],
-      matchLineIndices: [index],
-      lastMatchLineIndex: index,
-    }));
+    blocks = selectedIndices.map((index, pos) =>
+      pos === 0
+        ? {
+            lines: [relative, `${index + 1}: ${lineMap.get(index) ?? ""}`],
+            matchCount: 1,
+            matchFlags: [false, true],
+            matchLineIndices: [undefined, index],
+            lastMatchLineIndex: index,
+            ...(isFirstFile ? {} : { separatorBefore: "\n\n" }),
+          }
+        : {
+            lines: [`${index + 1}: ${lineMap.get(index) ?? ""}`],
+            matchCount: 1,
+            matchFlags: [true],
+            matchLineIndices: [index],
+            lastMatchLineIndex: index,
+            separatorBefore: "\n",
+          },
+    );
   } else {
     const selectedSet = new Set(selectedIndices);
     const ranges: Array<{ start: number; end: number; firstMatch: number; lastMatch: number }> = [];
@@ -3140,11 +3263,16 @@ function buildContextBlocksFromMatches(
         ranges.push({ start, end, firstMatch: index, lastMatch: index });
       }
     }
-    blocks = ranges.map((range) => {
+    blocks = ranges.map((range, rangeIndex) => {
       const blockLines: string[] = [];
       const matchFlags: boolean[] = [];
       const matchLineIndices: Array<number | undefined> = [];
       let matchCount = 0;
+      if (rangeIndex === 0) {
+        blockLines.push(relative);
+        matchFlags.push(false);
+        matchLineIndices.push(undefined);
+      }
       const enclosing = enclosingByIndex?.get(range.firstMatch);
       if (enclosing !== undefined && (enclosing.line < range.start + 1 || enclosing.line > range.end + 1)) {
         blockLines.push(`# in ${enclosing.signature} (L${enclosing.line})`);
@@ -3154,7 +3282,7 @@ function buildContextBlocksFromMatches(
       for (let i = range.start; i <= range.end; i++) {
         const isMatch = selectedSet.has(i);
         const formatted = lineMap.get(i) ?? "";
-        blockLines.push(isMatch ? `${relative}:${i + 1}: ${formatted}` : `${relative}-${i + 1}- ${formatted}`);
+        blockLines.push(isMatch ? `${i + 1}: ${formatted}` : `${i + 1}- ${formatted}`);
         matchFlags.push(isMatch);
         matchLineIndices.push(isMatch ? i : undefined);
         if (isMatch) matchCount += 1;
@@ -3165,6 +3293,9 @@ function buildContextBlocksFromMatches(
         matchFlags,
         matchLineIndices,
         lastMatchLineIndex: range.lastMatch,
+        ...(rangeIndex === 0
+          ? (isFirstFile ? {} : { separatorBefore: "\n\n" })
+          : { separatorBefore: "\n--\n" }),
       };
     });
   }
@@ -3176,6 +3307,9 @@ function buildContextBlocksFromMatches(
     last.lines.push(`... ${countLabel} in ${relative}; narrow with path, include, or pattern`);
     if (last.matchFlags !== undefined) {
       last.matchFlags.push(false);
+    }
+    if (last.matchLineIndices !== undefined) {
+      last.matchLineIndices.push(undefined);
     }
   }
   return blocks;
@@ -3196,15 +3330,24 @@ function formatBudgetedBlocks(
 } {
   const effectiveLimit = maxBlocks === undefined ? blocks.length : Math.min(blocks.length, Math.max(0, maxBlocks));
   const blockTexts = blocks.map((block) => block.lines.join("\n"));
+  const sepFor = (index: number): string => (index === 0 ? "" : (blocks[index]!.separatorBefore ?? separator));
+  const joinBlocks = (count: number): string => {
+    let out = "";
+    for (let i = 0; i < count; i++) {
+      if (i > 0) out += sepFor(i);
+      out += blockTexts[i]!;
+    }
+    return out;
+  };
   const totalMatches = blocks.reduce((sum, block) => sum + block.matchCount, 0);
   const fullBodyLength = blockTexts.reduce(
-    (sum, text, index) => sum + text.length + (index > 0 ? separator.length : 0),
+    (sum, text, index) => sum + text.length + sepFor(index).length,
     0,
   );
   const footerWithoutBudgetCut = buildFooter(false);
   const fullLength = fullBodyLength + (footerWithoutBudgetCut === undefined ? 0 : 1 + footerWithoutBudgetCut.length);
   if (effectiveLimit === blocks.length && fullLength <= maxChars) {
-    const body = blockTexts.join(separator);
+    const body = joinBlocks(blocks.length);
     return {
       text: footerWithoutBudgetCut === undefined ? body : `${body}\n${footerWithoutBudgetCut}`,
       outputBudgetTruncated: false,
@@ -3216,21 +3359,22 @@ function formatBudgetedBlocks(
   const footerWithBudgetCut = buildFooter(true);
   const footerOverhead = footerWithBudgetCut === undefined ? 0 : 1 + footerWithBudgetCut.length;
   const bodyBudget = Math.max(0, maxChars - footerOverhead);
-  const emitted: string[] = [];
+  let emittedCount = 0;
   let used = 0;
   let emittedMatches = 0;
   let clippedLastMatchLineIndex: number | undefined;
 
   for (let index = 0; index < effectiveLimit; index++) {
     const text = blockTexts[index]!;
-    const sepLen = emitted.length > 0 ? separator.length : 0;
+    const sepLen = emittedCount > 0 ? sepFor(index).length : 0;
     if (used + sepLen + text.length > bodyBudget) break;
-    emitted.push(text);
+    emittedCount += 1;
     used += sepLen + text.length;
     emittedMatches += blocks[index]!.matchCount;
   }
 
-  if (emitted.length === 0 && effectiveLimit > 0 && bodyBudget > 0) {
+  let body: string;
+  if (emittedCount === 0 && effectiveLimit > 0 && bodyBudget > 0) {
     const first = blocks[0]!;
     const fittedLines: string[] = [];
     let lineUsed = 0;
@@ -3246,20 +3390,38 @@ function formatBudgetedBlocks(
         if (lineIdx !== undefined) clippedLastMatchLineIndex = lineIdx;
       }
     }
-    if (fittedLines.length === 0 && first.lines.length > 0) {
+    if (emittedMatches === 0 && first.lines.length > 0) {
+      const firstMatchIdx =
+        first.matchFlags === undefined ? 0 : first.matchFlags.findIndex((flag) => flag);
+      const targetIdx = firstMatchIdx >= 0 ? firstMatchIdx : 0;
+      const targetLine = first.lines[targetIdx]!;
       const marker = "... [clipped]";
-      const sliceLen = Math.max(0, bodyBudget - marker.length);
-      fittedLines.push(sliceLen > 0 ? `${first.lines[0]!.slice(0, sliceLen)}${marker}` : first.lines[0]!.slice(0, bodyBudget));
-      if (first.matchFlags === undefined || first.matchFlags[0]) {
+      const sepLen = fittedLines.length > 0 ? 1 : 0;
+      const remaining = bodyBudget - lineUsed - sepLen;
+      if (remaining > 0) {
+        const sliceLen = Math.max(0, remaining - marker.length);
+        fittedLines.push(
+          sliceLen > 0 ? `${targetLine.slice(0, sliceLen)}${marker}` : targetLine.slice(0, remaining),
+        );
+      } else {
+        fittedLines.length = 0;
+        const sliceLen = Math.max(0, bodyBudget - marker.length);
+        fittedLines.push(
+          sliceLen > 0 ? `${targetLine.slice(0, sliceLen)}${marker}` : targetLine.slice(0, bodyBudget),
+        );
+      }
+      if (first.matchFlags === undefined || first.matchFlags[targetIdx]) {
         emittedMatches += 1;
-        const lineIdx = first.matchLineIndices?.[0];
+        const lineIdx = first.matchLineIndices?.[targetIdx];
         if (lineIdx !== undefined) clippedLastMatchLineIndex = lineIdx;
       }
     }
-    emitted.push(fittedLines.join("\n"));
+    body = fittedLines.join("\n");
+    emittedCount = 1;
+  } else {
+    body = joinBlocks(emittedCount);
   }
 
-  const body = emitted.join(separator);
   const text =
     footerWithBudgetCut === undefined
       ? body
@@ -3269,7 +3431,7 @@ function formatBudgetedBlocks(
   return {
     text,
     outputBudgetTruncated: true,
-    emittedBlocks: emitted.length,
+    emittedBlocks: emittedCount,
     emittedMatches,
     ...(clippedLastMatchLineIndex === undefined ? {} : { clippedLastMatchLineIndex }),
   };
@@ -3280,38 +3442,40 @@ const SEARCH_READ_CONCURRENCY = 24;
 async function narrowWalkStartPath(
   baseDir: string,
   globPattern: string | undefined,
-): Promise<{ walkPath: string; missing: boolean }> {
-  if (globPattern === undefined) return { walkPath: baseDir, missing: false };
+): Promise<{ walkPath: string; missing: boolean; attemptedPath: string }> {
+  if (globPattern === undefined) return { walkPath: baseDir, missing: false, attemptedPath: baseDir };
   const prefix = extractGlobDirectoryPrefix(globPattern);
-  if (prefix === undefined) return { walkPath: baseDir, missing: false };
+  if (prefix === undefined) return { walkPath: baseDir, missing: false, attemptedPath: baseDir };
   const isCaseInsensitiveFs = process.platform === "win32" || process.platform === "darwin";
+  const prefixSegments = prefix.split("/");
+  const fullAttemptedPath = path.join(baseDir, ...prefixSegments);
   let current = baseDir;
-  for (const segment of prefix.split("/")) {
+  for (const segment of prefixSegments) {
     if (segment === ".git") {
-      return { walkPath: baseDir, missing: true };
+      return { walkPath: baseDir, missing: true, attemptedPath: fullAttemptedPath };
     }
     current = path.join(current, segment);
     try {
       const segmentStat = await fs.promises.lstat(current);
       if (!segmentStat.isDirectory()) {
         // Symlinks and non-directories are skipped by walkGitIgnoredFiles.
-        return { walkPath: baseDir, missing: true };
+        return { walkPath: baseDir, missing: true, attemptedPath: fullAttemptedPath };
       }
       if (isCaseInsensitiveFs) {
         const actualName = path.basename(await fs.promises.realpath(current));
         if (actualName === ".git" || actualName !== segment) {
-          return { walkPath: baseDir, missing: true };
+          return { walkPath: baseDir, missing: true, attemptedPath: fullAttemptedPath };
         }
       }
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
       if (code === "ENOENT" || code === "ENOTDIR") {
-        return { walkPath: baseDir, missing: true };
+        return { walkPath: baseDir, missing: true, attemptedPath: fullAttemptedPath };
       }
-      return { walkPath: baseDir, missing: false };
+      return { walkPath: baseDir, missing: false, attemptedPath: fullAttemptedPath };
     }
   }
-  return { walkPath: current, missing: false };
+  return { walkPath: current, missing: false, attemptedPath: current };
 }
 
 function isGuaranteedLinearRegex(pattern: string): boolean {
@@ -3339,6 +3503,303 @@ function isGuaranteedLinearRegex(pattern: string): boolean {
     }
   }
   return !inClass;
+}
+
+function isPathAtOrAbove(ancestor: string, target: string): boolean {
+  const rel = path.relative(ancestor, target);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function canUseWholeFileRegexPrecheck(pattern: string): boolean {
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "]") inClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      continue;
+    }
+    if (ch === "(" && pattern[i + 1] === "?") {
+      const next = pattern[i + 2];
+      if (next === "!") return false;
+      if (next === "<" && pattern[i + 3] === "!") return false;
+      // Inline flag modifiers like (?-m:...) can disable the /m flag.
+      let j = i + 2;
+      while (j < pattern.length && /[ims]/u.test(pattern[j]!)) j += 1;
+      if (pattern[j] === "-") return false;
+    }
+  }
+  return true;
+}
+
+const SEARCH_CHUNK_LINES = 500;
+const SEARCH_MAX_CACHE_CHARS = 2 * 1024 * 1024;
+const SEARCH_MAX_CACHED_LINE_CHARS = 4_096;
+const SEARCH_WHOLE_FILE_PRECHECK_TIMEOUT_MS = 25;
+
+interface SearchLineMatcher {
+  readonly literalSingleLine: boolean;
+  readonly literalNeedleBuffer: Buffer | undefined;
+  wholeFileMayMatch(
+    text: string,
+    remainingBudgetMs: number,
+    signal: AbortSignal,
+  ): { matched: boolean; lowerText?: string; remainingBudgetMs: number };
+  matchChunk(
+    lines: readonly string[],
+    lowerLines: readonly string[] | undefined,
+    start: number,
+    limitHits: number,
+    isProbing: boolean,
+    remainingBudgetMs: number,
+    relative: string,
+    outHits: number[],
+    signal: AbortSignal,
+  ): Promise<{ remainingBudgetMs: number; probeTimedOut: boolean }>;
+}
+
+function createSearchLineMatcher(
+  pattern: string,
+  literal: boolean,
+  caseSensitive: boolean,
+  maxResults: number,
+): SearchLineMatcher {
+  const literalNeedle = literal ? (caseSensitive ? pattern : pattern.toLowerCase()) : "";
+  const literalSingleLine = literal && !pattern.includes("\n") && !pattern.includes("\r");
+  const literalNeedleBuffer =
+    literal && caseSensitive && !pattern.includes("\uFFFD") ? Buffer.from(pattern, "utf8") : undefined;
+  const flags = caseSensitive ? "" : "i";
+  let safeLineRegex: RegExp | undefined;
+  let safeWholeFileRegex: RegExp | undefined;
+  let searchContext: vm.Context | undefined;
+  let searchOrderedScript: vm.Script | undefined;
+  let searchWholeFileScript: vm.Script | undefined;
+
+  if (!literal) {
+    if (isGuaranteedLinearRegex(pattern)) {
+      try {
+        safeLineRegex = new RegExp(pattern, flags);
+        safeWholeFileRegex = new RegExp(pattern, `${flags}m`);
+      } catch (error) {
+        throw new Error(`Invalid regular expression: ${errorMessage(error)}`);
+      }
+    } else {
+      const useWholeFilePrecheck = canUseWholeFileRegexPrecheck(pattern);
+      searchContext = vm.createContext({
+        pattern,
+        flags,
+        wholeFlags: `${flags}m`,
+        wholeText: "",
+        unique: [] as string[],
+        lineIds: [] as number[],
+        cached: [] as Array<boolean | undefined>,
+        remaining: maxResults,
+      });
+      const initSource = useWholeFilePrecheck
+        ? "var __re = new RegExp(pattern, flags); var __wholeRe = new RegExp(pattern, wholeFlags);"
+        : "var __re = new RegExp(pattern, flags);";
+      const searchInit = new vm.Script(initSource);
+      try {
+        searchInit.runInContext(searchContext, { timeout: SEARCH_FILE_TIMEOUT_MS });
+      } catch (error) {
+        throw new Error(`Invalid regular expression: ${errorMessage(error)}`);
+      }
+      searchOrderedScript = new vm.Script(
+        "var __res = cached.slice(); var __hits = 0; for (var __i = 0; __i < lineIds.length; __i++) { var __id = lineIds[__i]; var __m = __res[__id]; if (__m === undefined) { __m = __re.test(unique[__id]); __res[__id] = __m; } if (__m) { __hits++; if (__hits >= remaining) break; } } __res;",
+      );
+      if (useWholeFilePrecheck) {
+        searchWholeFileScript = new vm.Script("__wholeRe.test(wholeText);");
+      }
+    }
+  }
+
+  const lineMatchCache = new Map<string, boolean>();
+  let lineMatchCacheChars = 0;
+  const rememberLineMatch = (line: string, matched: boolean): void => {
+    if (line.length > SEARCH_MAX_CACHED_LINE_CHARS) return;
+    if (lineMatchCacheChars + line.length > SEARCH_MAX_CACHE_CHARS) return;
+    if (lineMatchCache.has(line)) return;
+    lineMatchCache.set(line, matched);
+    lineMatchCacheChars += line.length;
+  };
+
+  let wholeFilePrecheckDisabled = false;
+
+  return {
+    literalSingleLine,
+    literalNeedleBuffer,
+    wholeFileMayMatch(
+      text: string,
+      remainingBudgetMs: number,
+      signal: AbortSignal,
+    ): { matched: boolean; lowerText?: string; remainingBudgetMs: number } {
+      throwIfAborted(signal);
+      if (literal) {
+        if (caseSensitive) {
+          if (literalNeedleBuffer === undefined && !text.includes(literalNeedle)) {
+            return { matched: false, remainingBudgetMs };
+          }
+          return { matched: true, remainingBudgetMs };
+        }
+        const lowerText = text.toLowerCase();
+        if (!lowerText.includes(literalNeedle)) {
+          return { matched: false, remainingBudgetMs };
+        }
+        return { matched: true, lowerText, remainingBudgetMs };
+      }
+      if (safeWholeFileRegex !== undefined) {
+        return { matched: safeWholeFileRegex.test(text), remainingBudgetMs };
+      }
+      if (
+        !wholeFilePrecheckDisabled &&
+        searchWholeFileScript !== undefined &&
+        searchContext !== undefined &&
+        remainingBudgetMs > 0
+      ) {
+        searchContext.wholeText = text;
+        const precheckTimeout = Math.max(
+          1,
+          Math.min(SEARCH_WHOLE_FILE_PRECHECK_TIMEOUT_MS, Math.ceil(remainingBudgetMs)),
+        );
+        const started = Date.now();
+        try {
+          const matched = Boolean(
+            searchWholeFileScript.runInContext(searchContext, { timeout: precheckTimeout }),
+          );
+          return { matched, remainingBudgetMs: Math.max(0, remainingBudgetMs - (Date.now() - started)) };
+        } catch (error) {
+          if ((error as { code?: unknown } | undefined)?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
+            // Disable the whole-file pre-check for the remainder of this search so
+            // cross-newline backtracking cannot repeatedly consume the search budget.
+            wholeFilePrecheckDisabled = true;
+            return { matched: true, remainingBudgetMs: Math.max(0, remainingBudgetMs - (Date.now() - started)) };
+          }
+          throw error;
+        } finally {
+          searchContext.wholeText = "";
+        }
+      }
+      return { matched: true, remainingBudgetMs };
+    },
+    async matchChunk(
+      lines: readonly string[],
+      lowerLines: readonly string[] | undefined,
+      start: number,
+      limitHits: number,
+      isProbing: boolean,
+      remainingBudgetMs: number,
+      relative: string,
+      outHits: number[],
+      signal: AbortSignal,
+    ): Promise<{ remainingBudgetMs: number; probeTimedOut: boolean }> {
+      throwIfAborted(signal);
+      if (start > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+      const end = Math.min(lines.length, start + SEARCH_CHUNK_LINES);
+      if (literal) {
+        let addedInChunk = 0;
+        for (let i = start; i < end; i++) {
+          const haystack = caseSensitive
+            ? lines[i]!
+            : lowerLines !== undefined
+              ? lowerLines[i]!
+              : lines[i]!.toLowerCase();
+          if (haystack.includes(literalNeedle)) {
+            outHits.push(i);
+            addedInChunk += 1;
+            if (addedInChunk >= limitHits) break;
+          }
+        }
+        return { remainingBudgetMs, probeTimedOut: false };
+      }
+      if (safeLineRegex !== undefined) {
+        let addedInChunk = 0;
+        for (let i = start; i < end; i++) {
+          if (safeLineRegex.test(lines[i]!)) {
+            outHits.push(i);
+            addedInChunk += 1;
+            if (addedInChunk >= limitHits) break;
+          }
+        }
+        return { remainingBudgetMs, probeTimedOut: false };
+      }
+
+      const unique: string[] = [];
+      const cached: Array<boolean | undefined> = [];
+      const idByLine = new Map<string, number>();
+      const lineIds: number[] = [];
+      let needsVm = false;
+      for (let i = start; i < end; i++) {
+        const line = lines[i]!;
+        let id = idByLine.get(line);
+        if (id === undefined) {
+          id = unique.length;
+          idByLine.set(line, id);
+          unique.push(line);
+          const known = lineMatchCache.get(line);
+          cached.push(known);
+          if (known === undefined) needsVm = true;
+        }
+        lineIds.push(id);
+      }
+
+      let resolved = cached;
+      let nextBudgetMs = remainingBudgetMs;
+      if (needsVm) {
+        if (nextBudgetMs <= 0) {
+          if (isProbing) return { remainingBudgetMs: nextBudgetMs, probeTimedOut: true };
+          throw new Error(
+            `Search pattern /${pattern}/ timed out while scanning ${relative}. Simplify the regular expression and try again.`,
+          );
+        }
+        searchContext!.unique = unique;
+        searchContext!.lineIds = lineIds;
+        searchContext!.cached = cached;
+        searchContext!.remaining = limitHits;
+        const started = Date.now();
+        try {
+          resolved = searchOrderedScript!.runInContext(searchContext!, {
+            timeout: Math.max(1, Math.ceil(nextBudgetMs)),
+          }) as Array<boolean | undefined>;
+        } catch (error) {
+          if ((error as { code?: unknown } | undefined)?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
+            if (isProbing) return { remainingBudgetMs: 0, probeTimedOut: true };
+            throw new Error(
+              `Search pattern /${pattern}/ timed out while scanning ${relative}. Simplify the regular expression and try again.`,
+            );
+          }
+          throw error;
+        } finally {
+          searchContext!.unique = [];
+          searchContext!.lineIds = [];
+          searchContext!.cached = [];
+        }
+        nextBudgetMs -= Date.now() - started;
+        for (let id = 0; id < unique.length; id++) {
+          const matched = resolved[id];
+          if (matched !== undefined) rememberLineMatch(unique[id]!, matched);
+        }
+      }
+
+      let addedInChunk = 0;
+      for (let offset = 0; offset < lineIds.length; offset++) {
+        const matched = resolved[lineIds[offset]!];
+        if (matched === undefined) break;
+        if (matched) {
+          outHits.push(start + offset);
+          addedInChunk += 1;
+          if (addedInChunk >= limitHits) break;
+        }
+      }
+      return { remainingBudgetMs: nextBudgetMs, probeTimedOut: false };
+    },
+  };
 }
 
 type PrefetchedSearchFile = (
@@ -3378,43 +3839,8 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     }
   }
 
-  const literalNeedle = literal ? (caseSensitive ? pattern : pattern.toLowerCase()) : "";
-  const literalSingleLine = literal && !pattern.includes("\n") && !pattern.includes("\r");
-  const literalNeedleBuffer =
-    literal && caseSensitive && !pattern.includes("\uFFFD") ? Buffer.from(pattern, "utf8") : undefined;
-  const flags = caseSensitive ? "" : "i";
-  let safeLineRegex: RegExp | undefined;
-  let safeWholeFileRegex: RegExp | undefined;
-  let searchContext: vm.Context | undefined;
-  let searchOrderedScript: vm.Script | undefined;
-  if (!literal) {
-    if (isGuaranteedLinearRegex(pattern)) {
-      try {
-        safeLineRegex = new RegExp(pattern, flags);
-        safeWholeFileRegex = new RegExp(pattern, `${flags}m`);
-      } catch (error) {
-        throw new Error(`Invalid regular expression: ${errorMessage(error)}`);
-      }
-    } else {
-      searchContext = vm.createContext({
-        pattern,
-        flags,
-        unique: [] as string[],
-        lineIds: [] as number[],
-        cached: [] as Array<boolean | undefined>,
-        remaining: maxResults,
-      });
-      const searchInit = new vm.Script("var __re = new RegExp(pattern, flags);");
-      try {
-        searchInit.runInContext(searchContext, { timeout: SEARCH_FILE_TIMEOUT_MS });
-      } catch (error) {
-        throw new Error(`Invalid regular expression: ${errorMessage(error)}`);
-      }
-      searchOrderedScript = new vm.Script(
-        "var __res = cached.slice(); var __hits = 0; for (var __i = 0; __i < lineIds.length; __i++) { var __id = lineIds[__i]; var __m = __res[__id]; if (__m === undefined) { __m = __re.test(unique[__id]); __res[__id] = __m; } if (__m) { __hits++; if (__hits >= remaining) break; } } __res;",
-      );
-    }
-  }
+  const matcher = createSearchLineMatcher(pattern, literal, caseSensitive, maxResults);
+  const { literalSingleLine, literalNeedleBuffer } = matcher;
 
   const searchPath = context.workspace.resolve(inputPath, "read");
   const displayRoot = context.workspace.display(searchPath);
@@ -3477,19 +3903,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     unreadableDirs: 0,
   };
 
-  const lineMatchCache = new Map<string, boolean>();
-  let lineMatchCacheChars = 0;
-  const MAX_CACHE_CHARS = 2 * 1024 * 1024;
-  const MAX_CACHED_LINE_CHARS = 4_096;
-  const CHUNK_LINES = 500;
-
-  const rememberLineMatch = (line: string, matched: boolean): void => {
-    if (line.length > MAX_CACHED_LINE_CHARS) return;
-    if (lineMatchCacheChars + line.length > MAX_CACHE_CHARS) return;
-    if (lineMatchCache.has(line)) return;
-    lineMatchCache.set(line, matched);
-    lineMatchCacheChars += line.length;
-  };
+  const CHUNK_LINES = SEARCH_CHUNK_LINES;
 
   const readCandidateFile = async (
     filePath: string,
@@ -3578,24 +3992,14 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       markWalkProcessed();
       return;
     }
-    let lowerText: string | undefined;
-    if (literal) {
-      if (caseSensitive) {
-        if (literalNeedleBuffer === undefined && !text.includes(literalNeedle)) {
-          markWalkProcessed();
-          return;
-        }
-      } else {
-        lowerText = text.toLowerCase();
-        if (!lowerText.includes(literalNeedle)) {
-          markWalkProcessed();
-          return;
-        }
-      }
-    } else if (safeWholeFileRegex !== undefined && !safeWholeFileRegex.test(text)) {
+    let remainingBudgetMs = SEARCH_FILE_TIMEOUT_MS;
+    const precheck = matcher.wholeFileMayMatch(text, remainingBudgetMs, context.signal);
+    remainingBudgetMs = precheck.remainingBudgetMs;
+    if (!precheck.matched) {
       markWalkProcessed();
       return;
     }
+    const lowerText = precheck.lowerText;
 
     const relative = context.workspace.display(filePath);
     if (literalSingleLine) {
@@ -3619,7 +4023,6 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       lowerText !== undefined && lowerText.length === text.length
         ? splitSearchLines(lowerText)
         : undefined;
-    let remainingBudgetMs = SEARCH_FILE_TIMEOUT_MS;
     let probeTimedOut = false;
 
     const runChunk = async (
@@ -3628,109 +4031,19 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       isProbing: boolean,
       outHits: number[],
     ): Promise<void> => {
-      throwIfAborted(context.signal);
-      if (start > 0) await new Promise<void>((resolve) => setImmediate(resolve));
-      const end = Math.min(lines.length, start + CHUNK_LINES);
-      if (literal) {
-        let addedInChunk = 0;
-        for (let i = start; i < end; i++) {
-          const haystack = caseSensitive
-            ? lines[i]!
-            : lowerLines !== undefined
-              ? lowerLines[i]!
-              : lines[i]!.toLowerCase();
-          if (haystack.includes(literalNeedle)) {
-            outHits.push(i);
-            addedInChunk += 1;
-            if (addedInChunk >= limitHits) break;
-          }
-        }
-        return;
-      }
-      if (safeLineRegex !== undefined) {
-        let addedInChunk = 0;
-        for (let i = start; i < end; i++) {
-          if (safeLineRegex.test(lines[i]!)) {
-            outHits.push(i);
-            addedInChunk += 1;
-            if (addedInChunk >= limitHits) break;
-          }
-        }
-        return;
-      }
-
-      const unique: string[] = [];
-      const cached: Array<boolean | undefined> = [];
-      const idByLine = new Map<string, number>();
-      const lineIds: number[] = [];
-      let needsVm = false;
-      for (let i = start; i < end; i++) {
-        const line = lines[i]!;
-        let id = idByLine.get(line);
-        if (id === undefined) {
-          id = unique.length;
-          idByLine.set(line, id);
-          unique.push(line);
-          const known = lineMatchCache.get(line);
-          cached.push(known);
-          if (known === undefined) needsVm = true;
-        }
-        lineIds.push(id);
-      }
-
-      let resolved = cached;
-      if (needsVm) {
-        if (remainingBudgetMs <= 0) {
-          if (isProbing) {
-            probeTimedOut = true;
-            return;
-          }
-          throw new Error(
-            `Search pattern /${pattern}/ timed out while scanning ${relative}. Simplify the regular expression and try again.`,
-          );
-        }
-        searchContext!.unique = unique;
-        searchContext!.lineIds = lineIds;
-        searchContext!.cached = cached;
-        searchContext!.remaining = limitHits;
-        const started = Date.now();
-        try {
-          resolved = searchOrderedScript!.runInContext(searchContext!, {
-            timeout: Math.max(1, Math.ceil(remainingBudgetMs)),
-          }) as Array<boolean | undefined>;
-        } catch (error) {
-          if ((error as { code?: unknown } | undefined)?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
-            if (isProbing) {
-              probeTimedOut = true;
-              return;
-            }
-            throw new Error(
-              `Search pattern /${pattern}/ timed out while scanning ${relative}. Simplify the regular expression and try again.`,
-            );
-          }
-          throw error;
-        } finally {
-          searchContext!.unique = [];
-          searchContext!.lineIds = [];
-          searchContext!.cached = [];
-        }
-        remainingBudgetMs -= Date.now() - started;
-        for (let id = 0; id < unique.length; id++) {
-          const matched = resolved[id];
-          if (matched !== undefined) rememberLineMatch(unique[id]!, matched);
-        }
-      }
-
-      let addedInChunk = 0;
-      for (let offset = 0; offset < lineIds.length; offset++) {
-        const matched = resolved[lineIds[offset]!];
-        if (matched === undefined) break;
-        if (matched) {
-          outHits.push(start + offset);
-          addedInChunk += 1;
-          if (addedInChunk >= limitHits) break;
-        }
-      }
+      const outcome = await matcher.matchChunk(
+        lines,
+        lowerLines,
+        start,
+        limitHits,
+        isProbing,
+        remainingBudgetMs,
+        relative,
+        outHits,
+        context.signal,
+      );
+      remainingBudgetMs = outcome.remainingBudgetMs;
+      if (outcome.probeTimedOut) probeTimedOut = true;
     };
 
     const probeFrom = async (startLine: number): Promise<void> => {
@@ -3948,7 +4261,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   const narrowedSearch =
     shouldRunMainWalk && stat.isDirectory()
       ? await narrowWalkStartPath(searchPath, include)
-      : { walkPath: searchPath, missing: !shouldRunMainWalk };
+      : { walkPath: searchPath, missing: !shouldRunMainWalk, attemptedPath: searchPath };
   const walkFileFilter =
     includeMatcher === undefined
       ? undefined
@@ -4041,6 +4354,31 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   const timedOut = searchTimedOut || (!resultLimitHit && !probeInconclusive && walkState.timedOut === true);
   const walkFileLimitHit = !stoppedEarly && walkState.truncated && !timedOut;
   const walkTruncated = timedOut || walkFileLimitHit;
+  let ignoredTargetPath: string | undefined =
+    walkState.startIgnored === true &&
+    walkState.ignoredRootPath !== undefined &&
+    isPathAtOrAbove(walkState.ignoredRootPath, narrowedSearch.walkPath)
+      ? walkState.ignoredRootPath
+      : undefined;
+  if (ignoredTargetPath === undefined && shouldRunMainWalk && narrowedSearch.missing && stat.isDirectory()) {
+    ignoredTargetPath = await findIgnoredAncestorPath(narrowedSearch.attemptedPath, workspaceRoot);
+  }
+  if (
+    ignoredTargetPath === undefined &&
+    shouldRunMainWalk &&
+    searchedFiles === 0 &&
+    include !== undefined &&
+    stat.isDirectory()
+  ) {
+    const exactInclude = extractExactGlobPath(include);
+    if (exactInclude !== undefined) {
+      ignoredTargetPath = await findIgnoredAncestorPath(
+        path.join(searchPath, ...exactInclude.split("/")),
+        workspaceRoot,
+      );
+    }
+  }
+  const startPathIgnored = ignoredTargetPath !== undefined;
 
   const buildSearchIncompleteInfo = (
     outputBudgetTruncated: boolean,
@@ -4055,6 +4393,9 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     const anyProbeInconclusive = probeInconclusive || perFileProbeInconclusive;
     const incompleteReasons: string[] = [];
     const notes: string[] = [];
+    if (startPathIgnored) {
+      incompleteReasons.push("ignored_path");
+    }
     if (resultLimitHit) {
       incompleteReasons.push("result_limit");
       notes.push(
@@ -4175,7 +4516,14 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     const suffixLabel = info.complete ? "note" : "incomplete";
     const suffix = info.notes.length > 0 ? ` (${suffixLabel}: ${info.notes.join("; ")})` : "";
     let rawPrefix: string;
-    if (include !== undefined && includedFiles === 0) {
+    if (startPathIgnored) {
+      const ignoredDisplay = context.workspace.display(ignoredTargetPath!);
+      const ignoredTargetLabel =
+        ignoredDisplay === displayRoot
+          ? "path is"
+          : `path ${JSON.stringify(ignoredDisplay)} is`;
+      rawPrefix = `No matches for ${patternLabel} in ${boundedDisplayRoot}: ${ignoredTargetLabel} git-ignored and was not searched.`;
+    } else if (include !== undefined && includedFiles === 0) {
       const boundedInclude = include.length > 200 ? `${include.slice(0, 197)}...` : include;
       const traversalIncomplete = walkTruncated || skippedUnreadable > 0;
       const zeroFilesPhrase = traversalIncomplete ? "matched 0 checked files" : "matched 0 files";
@@ -4273,7 +4621,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     const renderedEntryIndices: number[] = [];
     for (let entryIndex = 0; entryIndex < contentEntries.length; entryIndex++) {
       const entry = contentEntries[entryIndex]!;
-      const fileBlocks = buildContextBlocksFromMatches(entry, ctx);
+      const fileBlocks = buildContextBlocksFromMatches(entry, ctx, entryIndex === 0);
       renderedBlocks.push(...fileBlocks);
       for (let i = 0; i < fileBlocks.length; i++) {
         renderedWalkPaths.push(entry.walkRelativePath);
@@ -4741,6 +5089,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
   let resultLimitHit = false;
   let skippedNoisy = 0;
   let skippedMissingRoots = 0;
+  const ignoredRoots: string[] = [];
   let totalVisitedFiles = 0;
   let totalSkippedUnreadableDirs = 0;
   let totalSkippedUnreadableEntries = 0;
@@ -4826,7 +5175,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     const narrowedGlob =
       stat.isDirectory() && entryType === "files"
         ? await narrowWalkStartPath(startPath, pattern)
-        : { walkPath: startPath, missing: false };
+        : { walkPath: startPath, missing: false, attemptedPath: startPath };
     const globFileFilter = (entry: import("./gitignore.js").WorkspaceFileEntry) => {
       const relative = stat.isFile()
         ? path.basename(startPath)
@@ -4839,6 +5188,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
       return true;
     };
 
+    const matchedBeforeRoot = matchedItems.length;
     const rootStartAfter = rootIndex === startRootIndex ? startAfter : undefined;
     if (!narrowedGlob.missing) {
       const statBatch: Array<{
@@ -4937,6 +5287,35 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
 
     totalVisitedFiles += walkState.visitedFiles ?? 0;
     totalSkippedUnreadableDirs += walkState.unreadableDirs ?? 0;
+    let ignoredForRoot: string | undefined =
+      walkState.startIgnored === true &&
+      walkState.ignoredRootPath !== undefined &&
+      isPathAtOrAbove(walkState.ignoredRootPath, narrowedGlob.walkPath)
+        ? walkState.ignoredRootPath
+        : undefined;
+    if (ignoredForRoot === undefined && narrowedGlob.missing && stat.isDirectory()) {
+      ignoredForRoot = await findIgnoredAncestorPath(narrowedGlob.attemptedPath, workspaceRoot);
+    }
+    const matchedInRoot = matchedItems.length - matchedBeforeRoot;
+    if (ignoredForRoot === undefined && stat.isDirectory() && matchedInRoot === 0) {
+      if (entryType !== "files") {
+        const prefix = extractGlobDirectoryPrefix(pattern);
+        if (prefix !== undefined) {
+          const prefixTarget = path.join(startPath, ...prefix.split("/"));
+          ignoredForRoot = await findIgnoredAncestorPath(prefixTarget, workspaceRoot);
+        }
+      }
+      if (ignoredForRoot === undefined) {
+        const exactPath = extractExactGlobPath(pattern);
+        if (exactPath !== undefined) {
+          const exactTarget = path.join(startPath, ...exactPath.split("/"));
+          ignoredForRoot = await findIgnoredAncestorPath(exactTarget, workspaceRoot);
+        }
+      }
+    }
+    if (ignoredForRoot !== undefined) {
+      ignoredRoots.push(context.workspace.display(ignoredForRoot));
+    }
     if (!hasUnflushedStatBatch && walkState.lastRelativePath !== undefined) {
       lastWalkRootIndex = rootIndex;
       lastWalkRelativePath = walkState.lastRelativePath;
@@ -5013,6 +5392,14 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     if (skippedMissingRoots > 0) {
       notes.push(`skipped ${skippedMissingRoots} missing ${skippedMissingRoots === 1 ? "path" : "paths"}`);
     }
+    if (ignoredRoots.length > 0) {
+      incompleteReasons.push("ignored_path");
+      if (matchedItems.length > 0 || ignoredRoots.length < resolvedPaths.length) {
+        notes.push(
+          `skipped ${ignoredRoots.length} git-ignored ${ignoredRoots.length === 1 ? "path" : "paths"} (${ignoredRoots.join(", ")})`,
+        );
+      }
+    }
     if (skippedNoisy > 0) {
       notes.push(
         `skipped ${skippedNoisy} noisy/generated ${skippedNoisy === 1 ? "file" : "files"} (pass include_noisy: true to include)`,
@@ -5032,6 +5419,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     unreadable: skippedUnreadable,
     noisy: skippedNoisy,
     ...(skippedMissingRoots > 0 ? { missingPaths: skippedMissingRoots } : {}),
+    ...(ignoredRoots.length > 0 ? { ignoredPaths: ignoredRoots.length } : {}),
   };
 
   if (matchedItems.length === 0) {
@@ -5078,7 +5466,20 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     const suffixLabel = info.complete ? "note" : "incomplete";
     const suffix = info.notes.length > 0 ? ` (${suffixLabel}: ${info.notes.join("; ")})` : "";
     const noun = entryType === "dirs" ? "directories" : entryType === "all" ? "entries" : "files";
-    const output = `No ${noun} matching ${pattern} in ${displayRoot}.${suffix}`;
+    let output: string;
+    if (ignoredRoots.length > 0 && ignoredRoots.length === resolvedPaths.length) {
+      const singleIgnored = ignoredRoots[0]!;
+      const ignoredLabel =
+        resolvedPaths.length === 1
+          ? (singleIgnored === displayRoot
+              ? "path is"
+              : `path ${JSON.stringify(singleIgnored)} is`)
+          : `paths (${ignoredRoots.join(", ")}) are`;
+      const verb = resolvedPaths.length === 1 ? "was" : "were";
+      output = `No ${noun} matching ${pattern} in ${displayRoot}: ${ignoredLabel} git-ignored and ${verb} not searched.${suffix}`;
+    } else {
+      output = `No ${noun} matching ${pattern} in ${displayRoot}.${suffix}`;
+    }
     return {
       output,
       isError: false,
@@ -5216,6 +5617,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
         unreadable: skippedUnreadable,
         noisy: skippedNoisy,
         ...(skippedMissingRoots > 0 ? { missingPaths: skippedMissingRoots } : {}),
+        ...(ignoredRoots.length > 0 ? { ignoredPaths: ignoredRoots.length } : {}),
       },
       output: boundRawOutputText(budgeted.text),
     },
@@ -5945,27 +6347,192 @@ function normalizePatchPath(header: string, side: "old" | "new"): string | null 
   return trimmed;
 }
 
+interface PendingPatchSection {
+  header?: string;
+  headerOldPath?: string;
+  headerNewPath?: string;
+  indexMode?: string;
+  renameFrom?: string;
+  renameTo?: string;
+  copyFrom?: string;
+  copyTo?: string;
+  newFileMode?: string;
+  deletedFileMode?: string;
+  modeChange?: boolean;
+  binary?: boolean;
+}
+
+function parseDiffGitPaths(header: string): { oldPath?: string; newPath?: string } {
+  const rest = header.slice("diff --git ".length);
+  if (rest.startsWith('"')) return {};
+  if (rest.startsWith("a/") && rest.length >= 7 && (rest.length - 5) % 2 === 0) {
+    const pathLen = (rest.length - 5) / 2;
+    const left = rest.slice(2, 2 + pathLen);
+    const sep = rest.slice(2 + pathLen, 2 + pathLen + 3);
+    const right = rest.slice(2 + pathLen + 3);
+    if (sep === " b/" && left === right) {
+      return { oldPath: left, newPath: right };
+    }
+  }
+  const match = /^a\/(.+?) b\/(.+)$/u.exec(rest);
+  if (match === null) return {};
+  return { oldPath: match[1]!, newPath: match[2]! };
+}
+
+function describeDiffGitTarget(header: string | undefined): string {
+  if (header === undefined) return "file";
+  const parsed = parseDiffGitPaths(header);
+  if (parsed.oldPath !== undefined && parsed.newPath !== undefined) {
+    return parsed.oldPath === parsed.newPath ? parsed.oldPath : `${parsed.oldPath} -> ${parsed.newPath}`;
+  }
+  return header.slice("diff --git ".length).trim() || "file";
+}
+
+function rejectUnsupportedPendingPatchSection(section: PendingPatchSection): never {
+  const target = describeDiffGitTarget(section.header);
+  if (section.binary) {
+    throw new ToolInputError(`Binary patches are not supported (${target}).`);
+  }
+  if (section.renameFrom !== undefined || section.renameTo !== undefined) {
+    const from = section.renameFrom ?? target;
+    const to = section.renameTo ?? target;
+    throw new ToolInputError(`Patch renames are not supported (${from} to ${to}).`);
+  }
+  if (section.copyFrom !== undefined || section.copyTo !== undefined) {
+    const from = section.copyFrom ?? target;
+    const to = section.copyTo ?? target;
+    throw new ToolInputError(`Patch copies are not supported (${from} to ${to}).`);
+  }
+  const specialMode = section.indexMode ?? section.newFileMode ?? section.deletedFileMode;
+  if (specialMode === "120000") {
+    throw new ToolInputError(`Patch symlinks are not supported (${target}).`);
+  }
+  if (specialMode === "160000") {
+    throw new ToolInputError(`Patch submodules are not supported (${target}).`);
+  }
+  if (section.newFileMode !== undefined) {
+    if (section.newFileMode !== "100644" && section.newFileMode !== "") {
+      throw new ToolInputError(
+        `Patch file mode ${section.newFileMode} is not supported when creating ${target}.`,
+      );
+    }
+    throw new ToolInputError(
+      `Patch cannot create empty file ${target} without hunks; use write_file instead.`,
+    );
+  }
+  if (section.deletedFileMode !== undefined) {
+    throw new ToolInputError(
+      `Patch cannot delete empty file ${target} without hunks (deleting empty files is not supported by apply_patch).`,
+    );
+  }
+  if (section.modeChange) {
+    throw new ToolInputError(`Patch file mode changes are not supported (${target}).`);
+  }
+  throw new ToolInputError(`Patch section for ${target} has no content hunks and is not supported.`);
+}
+
 function parseUnifiedPatch(patchText: string): PatchFile[] {
   const lines = patchText.replace(/\r\n/gu, "\n").split("\n");
   const files: PatchFile[] = [];
   let index = 0;
+  let pendingSection: PendingPatchSection | undefined;
+  const ensurePending = (): PendingPatchSection => {
+    if (pendingSection === undefined) pendingSection = {};
+    return pendingSection;
+  };
   while (index < lines.length) {
     const line = lines[index]!;
-    if (
-      line.trim().length === 0 ||
-      line.startsWith("diff --git ") ||
-      line.startsWith("index ") ||
-      line.startsWith("new file mode") ||
-      line.startsWith("deleted file mode") ||
-      line.startsWith("similarity index") ||
-      line.startsWith("rename ")
-    ) {
+    if (line.trim().length === 0) {
       index += 1;
       continue;
+    }
+    if (line.startsWith("diff --git ")) {
+      if (pendingSection !== undefined) rejectUnsupportedPendingPatchSection(pendingSection);
+      const parsedPaths = parseDiffGitPaths(line);
+      pendingSection = {
+        header: line,
+        ...(parsedPaths.oldPath === undefined ? {} : { headerOldPath: parsedPaths.oldPath }),
+        ...(parsedPaths.newPath === undefined ? {} : { headerNewPath: parsedPaths.newPath }),
+      };
+      index += 1;
+      continue;
+    }
+    if (line.startsWith("index ")) {
+      const section = ensurePending();
+      const modeMatch = /^index\s+\S+\.\.\S+\s+(\d+)\s*$/u.exec(line);
+      if (modeMatch !== null) section.indexMode = modeMatch[1]!;
+      index += 1;
+      continue;
+    }
+    if (line.startsWith("new file mode")) {
+      ensurePending().newFileMode = line.slice("new file mode".length).trim();
+      index += 1;
+      continue;
+    }
+    if (line.startsWith("deleted file mode")) {
+      ensurePending().deletedFileMode = line.slice("deleted file mode".length).trim();
+      index += 1;
+      continue;
+    }
+    if (line.startsWith("old mode ") || line.startsWith("new mode ")) {
+      ensurePending().modeChange = true;
+      index += 1;
+      continue;
+    }
+    if (line.startsWith("similarity index") || line.startsWith("dissimilarity index")) {
+      ensurePending();
+      index += 1;
+      continue;
+    }
+    if (line.startsWith("rename from ")) {
+      ensurePending().renameFrom = line.slice("rename from ".length).trim();
+      index += 1;
+      continue;
+    }
+    if (line.startsWith("rename to ")) {
+      ensurePending().renameTo = line.slice("rename to ".length).trim();
+      index += 1;
+      continue;
+    }
+    if (line.startsWith("copy from ")) {
+      ensurePending().copyFrom = line.slice("copy from ".length).trim();
+      index += 1;
+      continue;
+    }
+    if (line.startsWith("copy to ")) {
+      ensurePending().copyTo = line.slice("copy to ".length).trim();
+      index += 1;
+      continue;
+    }
+    if (line.startsWith("Binary files ") || line === "GIT binary patch") {
+      const section = ensurePending();
+      section.binary = true;
+      rejectUnsupportedPendingPatchSection(section);
     }
     if (!line.startsWith("--- ")) {
       if (line.startsWith("@@")) throw new ToolInputError("Patch hunk appears without a file header.");
       throw new ToolInputError(`Unexpected patch line: ${line.slice(0, 120)}`);
+    }
+    const sectionMeta = pendingSection;
+    pendingSection = undefined;
+    if (sectionMeta?.copyFrom !== undefined || sectionMeta?.copyTo !== undefined) {
+      rejectUnsupportedPendingPatchSection(sectionMeta);
+    }
+    if (sectionMeta?.modeChange) {
+      rejectUnsupportedPendingPatchSection(sectionMeta);
+    }
+    if (sectionMeta?.indexMode === "120000" || sectionMeta?.indexMode === "160000") {
+      rejectUnsupportedPendingPatchSection(sectionMeta);
+    }
+    if (
+      sectionMeta?.newFileMode !== undefined &&
+      sectionMeta.newFileMode !== "100644" &&
+      sectionMeta.newFileMode !== ""
+    ) {
+      rejectUnsupportedPendingPatchSection(sectionMeta);
+    }
+    if (sectionMeta?.deletedFileMode === "120000" || sectionMeta?.deletedFileMode === "160000") {
+      rejectUnsupportedPendingPatchSection(sectionMeta);
     }
     const oldPath = normalizePatchPath(line.slice(4), "old");
     index += 1;
@@ -5979,6 +6546,36 @@ function parseUnifiedPatch(patchText: string): PatchFile[] {
     }
     if (oldPath !== null && newPath !== null && oldPath !== newPath) {
       throw new ToolInputError(`Patch renames are not supported (${oldPath} to ${newPath}).`);
+    }
+    if (sectionMeta?.renameFrom !== undefined || sectionMeta?.renameTo !== undefined) {
+      rejectUnsupportedPendingPatchSection(sectionMeta);
+    }
+    if (
+      (sectionMeta?.headerNewPath !== undefined && newPath !== null && sectionMeta.headerNewPath !== newPath) ||
+      (sectionMeta?.headerOldPath !== undefined && oldPath !== null && sectionMeta.headerOldPath !== oldPath)
+    ) {
+      if (
+        sectionMeta.newFileMode !== undefined ||
+        sectionMeta.deletedFileMode !== undefined ||
+        sectionMeta.renameFrom !== undefined ||
+        sectionMeta.copyFrom !== undefined ||
+        sectionMeta.modeChange
+      ) {
+        rejectUnsupportedPendingPatchSection(sectionMeta);
+      }
+      throw new ToolInputError(
+        `Patch header mismatch: diff --git targets ${describeDiffGitTarget(sectionMeta.header)}, but ---/+++ targets ${newPath ?? oldPath}.`,
+      );
+    }
+    if (sectionMeta?.newFileMode !== undefined && oldPath !== null) {
+      throw new ToolInputError(
+        `Patch header mismatch for ${describeDiffGitTarget(sectionMeta.header)}: "new file mode" requires "--- /dev/null".`,
+      );
+    }
+    if (sectionMeta?.deletedFileMode !== undefined && newPath !== null) {
+      throw new ToolInputError(
+        `Patch header mismatch for ${describeDiffGitTarget(sectionMeta.header)}: "deleted file mode" requires "+++ /dev/null".`,
+      );
     }
     const hunks: PatchHunk[] = [];
     while (index < lines.length && lines[index]!.startsWith("@@")) {
@@ -6040,6 +6637,9 @@ function parseUnifiedPatch(patchText: string): PatchFile[] {
       throw new ToolInputError("Patch file section has no hunks.");
     }
     files.push({ oldPath, newPath, hunks });
+  }
+  if (pendingSection !== undefined) {
+    rejectUnsupportedPendingPatchSection(pendingSection);
   }
   if (files.length === 0) {
     throw new ToolInputError("Patch contains no file changes.");
@@ -8636,13 +9236,55 @@ function htmlAttribute(attrs: string, wanted: string): string | undefined {
   return undefined;
 }
 
+function formatMarkdownCodeFence(code: string, lang?: string): string {
+  let longestRun = 0;
+  for (const match of code.matchAll(/`+/gu)) {
+    if (match[0].length > longestRun) longestRun = match[0].length;
+  }
+  const fence = "`".repeat(Math.max(3, longestRun + 1));
+  return `${fence}${lang ?? ""}\n${code}\n${fence}`;
+}
+
+function extractCodeLanguage(attrs: string): string | undefined {
+  const className = htmlAttribute(attrs, "class");
+  if (className === undefined) return undefined;
+  const match = /(?:^|\s)(?:language-|lang-)([a-z0-9_+#.-]+)/iu.exec(className);
+  return match?.[1];
+}
+
 function renderHtml(html: string, markdown: boolean): string {
-  type Frame = { name: string; parts: string[]; href?: string };
+  type Segment = { kind: "text" | "pre"; value: string };
+  type Frame = { name: string; parts: string[]; href?: string; lang?: string };
+  const rootSegments: Segment[] = [];
   const frames: Frame[] = [{ name: "root", parts: [] }];
+  let preDepth = 0;
+  const flushRootText = (): void => {
+    const root = frames[0]!;
+    if (root.parts.length === 0) return;
+    rootSegments.push({ kind: "text", value: root.parts.join("") });
+    root.parts.length = 0;
+  };
   const append = (value: string): void => { frames[frames.length - 1]!.parts.push(value); };
   const finish = (): void => {
     const frame = frames.pop()!;
     const inner = frame.parts.join("");
+    if (frame.name === "pre") {
+      preDepth = Math.max(0, preDepth - 1);
+      // Strip at most one leading newline (HTML parser rule for <pre>\n) and one trailing newline.
+      const decoded = decodeHtmlEntities(inner)
+        .replace(/\r\n?/gu, "\n")
+        .replace(/^\n/u, "")
+        .replace(/\n$/u, "");
+      if (decoded.trim().length === 0) return;
+      const block = markdown ? formatMarkdownCodeFence(decoded, frame.lang) : decoded;
+      if (frames.length === 1) {
+        flushRootText();
+        rootSegments.push({ kind: "pre", value: block });
+      } else {
+        append(`\n\n${block}\n\n`);
+      }
+      return;
+    }
     const cleaned = inner.replace(/\s+/gu, " ").trim();
     let rendered = inner;
     if (frame.name === "a") rendered = frame.href ? `[${cleaned || frame.href}](${frame.href})` : cleaned;
@@ -8694,6 +9336,47 @@ function renderHtml(html: string, markdown: boolean): string {
       pos = close.lastIndex;
       continue;
     }
+    if (!closing && name === "pre") {
+      if (preDepth === 0) {
+        // Close open inline frames (such as <a>) so <pre> is never collapsed by inline text formatting,
+        // discarding empty wrappers so they do not emit stray links or formatting markers.
+        while (frames.length > 1) {
+          const top = frames[frames.length - 1]!;
+          if (top.parts.join("").trim().length === 0) {
+            frames.pop();
+          } else {
+            finish();
+          }
+        }
+        const lang = extractCodeLanguage(attrs);
+        frames.push({ name: "pre", parts: [], ...(lang === undefined ? {} : { lang }) });
+      }
+      preDepth += 1;
+      continue;
+    }
+    if (closing && name === "pre") {
+      if (preDepth > 1) {
+        preDepth -= 1;
+      } else if (preDepth === 1) {
+        const index = frames.findLastIndex((frame) => frame.name === "pre");
+        if (index > 0) while (frames.length > index) finish();
+        else preDepth = 0;
+      }
+      continue;
+    }
+    if (preDepth > 0) {
+      if (!closing && name === "br") { append("\n"); continue; }
+      if (!closing && name === "code") {
+        const preFrame = frames.findLast((frame) => frame.name === "pre");
+        if (preFrame !== undefined && preFrame.lang === undefined) {
+          const lang = extractCodeLanguage(attrs);
+          if (lang !== undefined) preFrame.lang = lang;
+        }
+        continue;
+      }
+      if (closing && ["div", "p", "li", "tr"].includes(name)) { append("\n"); continue; }
+      continue;
+    }
     if (!closing && name === "br") { append("\n"); continue; }
     if (!closing && name === "li") { append(markdown ? "\n- " : "- "); continue; }
     if (markdown && !closing && name === "img") {
@@ -8715,7 +9398,17 @@ function renderHtml(html: string, markdown: boolean): string {
     else append(" ");
   }
   while (frames.length > 1) finish();
-  return normalizeHtmlLines(decodeHtmlEntities(frames[0]!.parts.join("")));
+  flushRootText();
+  const outParts: string[] = [];
+  for (const segment of rootSegments) {
+    if (segment.kind === "pre") {
+      outParts.push(segment.value);
+    } else {
+      const normalized = normalizeHtmlLines(decodeHtmlEntities(segment.value));
+      if (normalized.length > 0) outParts.push(normalized);
+    }
+  }
+  return outParts.join("\n\n");
 }
 
 function htmlToPlainText(html: string): string { return renderHtml(html, false); }

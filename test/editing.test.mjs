@@ -980,3 +980,261 @@ test("edit_file and edit_batch preserve CRLF without doubling CR or blocking exp
     removeDir(root);
   }
 });
+
+test("apply_patch rejects unsupported operations instead of silently skipping them when mixed with valid edits", async () => {
+  const root = tempDir("apply-patch-unsupported");
+  try {
+    writeFile(root, "valid.txt", "before\n");
+    writeFile(root, "old-name.txt", "unchanged\n");
+    writeFile(root, "empty-del.txt", "");
+    const context = contextFor(root);
+
+    const validEdit = [
+      "diff --git a/valid.txt b/valid.txt",
+      "index 1111111..2222222 100644",
+      "--- a/valid.txt",
+      "+++ b/valid.txt",
+      "@@ -1 +1 @@",
+      "-before",
+      "+after",
+    ].join("\n");
+
+    const cases = [
+      {
+        name: "pure rename before valid edit",
+        patch: [
+          "diff --git a/old-name.txt b/new-name.txt",
+          "similarity index 100%",
+          "rename from old-name.txt",
+          "rename to new-name.txt",
+          validEdit,
+          "",
+        ].join("\n"),
+        expect: /renames are not supported/i,
+      },
+      {
+        name: "pure rename after valid edit",
+        patch: [
+          validEdit,
+          "diff --git a/old-name.txt b/new-name.txt",
+          "similarity index 100%",
+          "rename from old-name.txt",
+          "rename to new-name.txt",
+          "",
+        ].join("\n"),
+        expect: /renames are not supported/i,
+      },
+      {
+        name: "new empty file mixed with valid edit",
+        patch: [
+          validEdit,
+          "diff --git a/new-empty.txt b/new-empty.txt",
+          "new file mode 100644",
+          "index 0000000..e69de29",
+          "",
+        ].join("\n"),
+        expect: /empty file new-empty\.txt/i,
+      },
+      {
+        name: "deleted empty file mixed with valid edit",
+        patch: [
+          "diff --git a/empty-del.txt b/empty-del.txt",
+          "deleted file mode 100644",
+          "index e69de29..0000000",
+          validEdit,
+          "",
+        ].join("\n"),
+        expect: /delete empty file empty-del\.txt/i,
+      },
+      {
+        name: "binary patch mixed with valid edit",
+        patch: [
+          validEdit,
+          "diff --git a/img.bin b/img.bin",
+          "index 1111111..2222222 100644",
+          "Binary files a/img.bin and b/img.bin differ",
+          "",
+        ].join("\n"),
+        expect: /binary patches are not supported/i,
+      },
+      {
+        name: "mode-only change mixed with valid edit",
+        patch: [
+          validEdit,
+          "diff --git a/run.sh b/run.sh",
+          "old mode 100644",
+          "new mode 100755",
+          "",
+        ].join("\n"),
+        expect: /mode changes are not supported/i,
+      },
+      {
+        name: "mode change with content hunk",
+        patch: [
+          "diff --git a/valid.txt b/valid.txt",
+          "old mode 100644",
+          "new mode 100755",
+          "index 1111111..2222222",
+          "--- a/valid.txt",
+          "+++ b/valid.txt",
+          "@@ -1 +1 @@",
+          "-before",
+          "+after",
+          "",
+        ].join("\n"),
+        expect: /mode changes are not supported/i,
+      },
+      {
+        name: "new symlink with content hunk",
+        patch: [
+          "diff --git a/link.txt b/link.txt",
+          "new file mode 120000",
+          "index 0000000..1111111",
+          "--- /dev/null",
+          "+++ b/link.txt",
+          "@@ -0,0 +1 @@",
+          "+valid.txt",
+          "\\ No newline at end of file",
+          "",
+        ].join("\n"),
+        expect: /symlinks are not supported/i,
+      },
+      {
+        name: "copy section mixed with valid edit",
+        patch: [
+          validEdit,
+          "diff --git a/valid.txt b/copied.txt",
+          "similarity index 100%",
+          "copy from valid.txt",
+          "copy to copied.txt",
+          "",
+        ].join("\n"),
+        expect: /copies are not supported/i,
+      },
+      {
+        name: "GIT binary patch mixed with valid edit",
+        patch: [
+          validEdit,
+          "diff --git a/bin.dat b/bin.dat",
+          "index 1111111..2222222 100644",
+          "GIT binary patch",
+          "literal 0",
+          "HcmV?d00001",
+          "",
+        ].join("\n"),
+        expect: /binary patches are not supported/i,
+      },
+      {
+        name: "new empty file metadata followed by plain edit header",
+        patch: [
+          "diff --git a/empty.txt b/empty.txt",
+          "new file mode 100644",
+          "index 0000000..e69de29",
+          "--- a/valid.txt",
+          "+++ b/valid.txt",
+          "@@ -1 +1 @@",
+          "-before",
+          "+after",
+          "",
+        ].join("\n"),
+        expect: /empty file empty\.txt/i,
+      },
+      {
+        name: "new empty file metadata followed by /dev/null header for a different file",
+        patch: [
+          "diff --git a/empty.txt b/empty.txt",
+          "new file mode 100644",
+          "index 0000000..e69de29",
+          "--- /dev/null",
+          "+++ b/other.txt",
+          "@@ -0,0 +1 @@",
+          "+hello",
+          "",
+        ].join("\n"),
+        expect: /empty file empty\.txt/i,
+      },
+      {
+        name: "symlink modification via index 120000",
+        patch: [
+          "diff --git a/valid.txt b/valid.txt",
+          "index 1111111..2222222 120000",
+          "--- a/valid.txt",
+          "+++ b/valid.txt",
+          "@@ -1 +1 @@",
+          "-before",
+          "+after",
+          "",
+        ].join("\n"),
+        expect: /symlinks are not supported/i,
+      },
+      {
+        name: "new executable file mode 100755",
+        patch: [
+          "diff --git a/run.sh b/run.sh",
+          "new file mode 100755",
+          "index 0000000..1111111",
+          "--- /dev/null",
+          "+++ b/run.sh",
+          "@@ -0,0 +1 @@",
+          "+#!/bin/sh",
+          "",
+        ].join("\n"),
+        expect: /mode 100755 is not supported/i,
+      },
+      {
+        name: "mismatched diff --git vs ---/+++ headers",
+        patch: [
+          "diff --git a/other.txt b/other.txt",
+          "index 1111111..2222222 100644",
+          "--- a/valid.txt",
+          "+++ b/valid.txt",
+          "@@ -1 +1 @@",
+          "-before",
+          "+after",
+          "",
+        ].join("\n"),
+        expect: /header mismatch/i,
+      },
+      {
+        name: "new file mode on same path with non-/dev/null --- header",
+        patch: [
+          "diff --git a/valid.txt b/valid.txt",
+          "new file mode 100644",
+          "index 0000000..2222222",
+          "--- a/valid.txt",
+          "+++ b/valid.txt",
+          "@@ -1 +1 @@",
+          "-before",
+          "+after",
+          "",
+        ].join("\n"),
+        expect: /header mismatch/i,
+      },
+    ];
+
+    for (const tc of cases) {
+      const res = await executeTool("apply_patch", { patch: tc.patch }, context);
+      assert.equal(res.isError, true, `${tc.name} should be rejected`);
+      assert.match(res.output, tc.expect, `${tc.name} should name the reason`);
+      assert.equal(readFile(root, "valid.txt"), "before\n", `${tc.name} must not apply partial edits`);
+    }
+
+    // Valid diff for a file path containing " b/" is accepted.
+    writeFile(root, "foo b/bar.txt", "before\n");
+    const spacePatch = [
+      "diff --git a/foo b/bar.txt b/foo b/bar.txt",
+      "index 1111111..2222222 100644",
+      "--- a/foo b/bar.txt",
+      "+++ b/foo b/bar.txt",
+      "@@ -1 +1 @@",
+      "-before",
+      "+after",
+      "",
+    ].join("\n");
+    const spaceRes = await executeTool("apply_patch", { patch: spacePatch }, context);
+    assert.equal(spaceRes.isError, false, spaceRes.output);
+    assert.equal(readFile(root, "foo b/bar.txt"), "after\n");
+  } finally {
+    removeDir(root);
+  }
+});

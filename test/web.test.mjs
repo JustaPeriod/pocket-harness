@@ -543,3 +543,79 @@ test("web_fetch closes sockets promptly on decompression failure and redirects",
     removeDir(root);
   }
 });
+
+test("web_fetch preserves indentation inside pre/code blocks for markdown and plain text", async () => {
+  const root = tempDir("webfetch-pre");
+  const html = [
+    "<!doctype html><html><body>",
+    "<p>Python   example:</p>",
+    '<pre><code class="language-python"><span class="kw">def</span> greet(name):\n    if name:\n        print(f"Hi &lt;{name}&gt;")\n</code></pre>',
+    "<p>YAML config:</p>",
+    "<pre>services:\n  web:\n    ports:\n      - 8080:80\n</pre>",
+    "<pre><code>```nested```\n  indented\n</code></pre>",
+    "</body></html>",
+  ].join("");
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(html);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const workspace = new Workspace(root);
+    const ctx = makeContext(workspace, `${baseUrl}/search?q={query}`, { allowLocalWebRequests: true });
+
+    const md = await executeTool("web_fetch", { url: `${baseUrl}/code`, format: "markdown" }, ctx);
+    assert.equal(md.isError, false);
+    assert.match(md.output, /Python example:/);
+    assert.ok(
+      md.output.includes('```python\ndef greet(name):\n    if name:\n        print(f"Hi <{name}>")\n```'),
+      `expected fenced Python block with indentation preserved, got:\n${md.output}`,
+    );
+    assert.ok(
+      md.output.includes("```\nservices:\n  web:\n    ports:\n      - 8080:80\n```"),
+      `expected fenced YAML block with indentation preserved, got:\n${md.output}`,
+    );
+    assert.ok(
+      md.output.includes("````\n```nested```\n  indented\n````"),
+      `expected longer fence around nested backticks, got:\n${md.output}`,
+    );
+
+    const text = await executeTool("web_fetch", { url: `${baseUrl}/code`, format: "text" }, ctx);
+    assert.equal(text.isError, false);
+    assert.ok(
+      text.output.includes('def greet(name):\n    if name:\n        print(f"Hi <{name}>")'),
+      `expected plain text Python indentation preserved, got:\n${text.output}`,
+    );
+    assert.ok(
+      text.output.includes("services:\n  web:\n    ports:\n      - 8080:80"),
+      `expected plain text YAML indentation preserved, got:\n${text.output}`,
+    );
+
+    // Many <pre> blocks render in linear time, and entity-decoded tokens, linked <pre>, empty <pre>, or intentional blank lines work cleanly.
+    const manyHtml =
+      `<!doctype html><html><body><p>before-empty</p><pre></pre><p>after-empty</p><pre>&#80;HPREBLOCK_0_END</pre><pre>\n\n  keep blank above\n\n</pre><a href="/x"><pre>def f():\n    return 1\n</pre></a>${"<pre><code>  x</code></pre>".repeat(5000)}</body></html>`;
+    const manyServer = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(manyHtml);
+    });
+    await new Promise((resolve) => manyServer.listen(0, "127.0.0.1", resolve));
+    const manyUrl = `http://127.0.0.1:${manyServer.address().port}/many`;
+    try {
+      const started = Date.now();
+      const manyRes = await executeTool("web_fetch", { url: manyUrl, format: "markdown" }, ctx);
+      assert.equal(manyRes.isError, false);
+      assert.ok(Date.now() - started < 5000, "rendering 5000 pre blocks should be linear time");
+      assert.ok(manyRes.output.includes("before-empty\n\nafter-empty"), "empty <pre></pre> should not emit an empty code fence");
+      assert.ok(manyRes.output.includes("```\nPHPREBLOCK_0_END\n```"));
+      assert.ok(manyRes.output.includes("```\n\n  keep blank above\n\n```"));
+      assert.ok(manyRes.output.includes("```\ndef f():\n    return 1\n```"));
+      assert.ok(!manyRes.output.includes("[/x](/x)"), "empty <a> wrapper before <pre> should not emit a stray link");
+    } finally {
+      await new Promise((resolve) => manyServer.close(resolve));
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    removeDir(root);
+  }
+});

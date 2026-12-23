@@ -313,8 +313,8 @@ test("search_files adds enclosing-symbol labels per block when declaration is ou
     );
     assert.equal(deep.isError, false);
     assert.equal(deep.rawOutput.matches, 1);
-    assert.match(deep.output, /^# in export async function handleDeepSearch\(query: string\): Promise<void> \(L1\)\n/);
-    assert.match(deep.output, /src[\\/]search\.ts:15:   const deepHit = 'DEEP_TARGET';/);
+    assert.match(deep.output, /^src[\\/]search\.ts\n# in export async function handleDeepSearch\(query: string\): Promise<void> \(L1\)\n/);
+    assert.match(deep.output, /\n15:   const deepHit = 'DEEP_TARGET';/);
 
     // Match near L1 where the declaration is already visible inside context does NOT duplicate the label.
     const near = await executeTool(

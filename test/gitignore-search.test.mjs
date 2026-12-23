@@ -73,10 +73,10 @@ test("search_files and glob honor root, nested, and git exclude ignore rules", a
 
     const search = await executeTool("search_files", { pattern: "needle" }, context);
     assert.equal(search.isError, false);
-    assert.match(search.output, /keep\.ts:1: needle keep/);
-    assert.match(search.output, /important\.log:1: needle important/);
-    assert.match(search.output, /nested[\\/]keep\.tmp:1: needle keep tmp/);
-    assert.match(search.output, /nested[\\/]deep[\\/]file\.ts:1: needle deep/);
+    assert.match(search.output, /keep\.ts\n1: needle keep/);
+    assert.match(search.output, /important\.log\n1: needle important/);
+    assert.match(search.output, /nested[\\/]keep\.tmp\n1: needle keep tmp/);
+    assert.match(search.output, /nested[\\/]deep[\\/]file\.ts\n1: needle deep/);
     assert.doesNotMatch(search.output, /skip\.log/);
     assert.doesNotMatch(search.output, /excluded-by-info\.ts/);
     assert.doesNotMatch(search.output, /generated/);
@@ -89,8 +89,8 @@ test("search_files and glob honor root, nested, and git exclude ignore rules", a
       context,
     );
     assert.equal(nestedSearch.isError, false);
-    assert.match(nestedSearch.output, /keep\.tmp:1: needle keep tmp/);
-    assert.match(nestedSearch.output, /deep[\\/]file\.ts:1: needle deep/);
+    assert.match(nestedSearch.output, /keep\.tmp\n1: needle keep tmp/);
+    assert.match(nestedSearch.output, /deep[\\/]file\.ts\n1: needle deep/);
     assert.doesNotMatch(nestedSearch.output, /drop\.tmp/);
 
     const allTs = await executeTool("glob", { pattern: "**/*.ts" }, context);
@@ -249,6 +249,211 @@ test("glob and search_files narrow traversal to literal directory prefixes and p
     );
     assert.equal(caseMismatchSearch.isError, false);
     assert.deepEqual(caseMismatchSearch.rawOutput.files, []);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("search_files and glob explicitly report when a directly named path is ignored by .gitignore", async () => {
+  const root = tempDir("gitignore-named-path");
+  try {
+    writeFile(root, ".gitignore", "*.log\n!keep.log\nnode_modules/\n");
+    writeFile(root, "app.log", "secret needle\n");
+    writeFile(root, "keep.log", "visible needle\n");
+    writeFile(root, "node_modules/pkg/index.js", "dep needle\n");
+    writeFile(root, "src/ok.ts", "ok needle\n");
+
+    const workspace = new Workspace(root);
+    const context = {
+      workspace,
+      config: { shellTimeoutMs: 5000, webSearchUrl: "" },
+      signal: new AbortController().signal,
+    };
+
+    // Ignored file named directly in search_files.
+    const ignoredFileSearch = await executeTool(
+      "search_files",
+      { pattern: "needle", path: "app.log" },
+      context,
+    );
+    assert.equal(ignoredFileSearch.isError, false);
+    assert.equal(ignoredFileSearch.rawOutput.complete, false);
+    assert.ok(ignoredFileSearch.rawOutput.incompleteReasons.includes("ignored_path"));
+    assert.match(ignoredFileSearch.output, /git-ignored and was not searched/i);
+
+    // Ignored directory named directly in search_files.
+    const ignoredDirSearch = await executeTool(
+      "search_files",
+      { pattern: "needle", path: "node_modules" },
+      context,
+    );
+    assert.equal(ignoredDirSearch.isError, false);
+    assert.equal(ignoredDirSearch.rawOutput.complete, false);
+    assert.ok(ignoredDirSearch.rawOutput.incompleteReasons.includes("ignored_path"));
+    assert.match(ignoredDirSearch.output, /git-ignored and was not searched/i);
+
+    // File inside an ignored directory named directly in search_files.
+    const nestedIgnoredFile = await executeTool(
+      "search_files",
+      { pattern: "needle", path: "node_modules/pkg/index.js" },
+      context,
+    );
+    assert.equal(nestedIgnoredFile.isError, false);
+    assert.equal(nestedIgnoredFile.rawOutput.complete, false);
+    assert.ok(nestedIgnoredFile.rawOutput.incompleteReasons.includes("ignored_path"));
+    assert.match(nestedIgnoredFile.output, /git-ignored and was not searched/i);
+
+    // Negated file is NOT ignored and searches normally.
+    const negatedSearch = await executeTool(
+      "search_files",
+      { pattern: "needle", path: "keep.log" },
+      context,
+    );
+    assert.equal(negatedSearch.isError, false);
+    assert.equal(negatedSearch.rawOutput.complete, true);
+    assert.equal(negatedSearch.rawOutput.matches, 1);
+
+    // Ignored directory named directly in glob.
+    const ignoredDirGlob = await executeTool(
+      "glob",
+      { pattern: "**/*.js", path: "node_modules" },
+      context,
+    );
+    assert.equal(ignoredDirGlob.isError, false);
+    assert.equal(ignoredDirGlob.rawOutput.complete, false);
+    assert.ok(ignoredDirGlob.rawOutput.incompleteReasons.includes("ignored_path"));
+    assert.equal(ignoredDirGlob.rawOutput.skipped.ignoredPaths, 1);
+    assert.match(ignoredDirGlob.output, /git-ignored and was not searched/i);
+
+    // Multi-path glob with one ignored path and one searched path reports the skipped ignored path.
+    const multiGlob = await executeTool(
+      "glob",
+      { pattern: "**/*", paths: ["src", "node_modules"] },
+      context,
+    );
+    assert.equal(multiGlob.isError, false);
+    assert.equal(multiGlob.rawOutput.complete, false);
+    assert.ok(multiGlob.rawOutput.incompleteReasons.includes("ignored_path"));
+    assert.equal(multiGlob.rawOutput.skipped.ignoredPaths, 1);
+    assert.match(multiGlob.output, /src[\\/]ok\.ts/);
+    assert.match(multiGlob.output, /skipped 1 git-ignored path \(node_modules\)/);
+
+    // Narrowed ignored prefix via include/glob pattern still reports ignored_path and names the ignored path.
+    const narrowedSearch = await executeTool(
+      "search_files",
+      { pattern: "needle", include: "node_modules/**" },
+      context,
+    );
+    assert.equal(narrowedSearch.isError, false);
+    assert.equal(narrowedSearch.rawOutput.complete, false);
+    assert.ok(narrowedSearch.rawOutput.incompleteReasons.includes("ignored_path"));
+    assert.match(narrowedSearch.output, /path "node_modules" is git-ignored and was not searched/i);
+
+    const narrowedGlob = await executeTool(
+      "glob",
+      { pattern: "node_modules/**/*.js" },
+      context,
+    );
+    assert.equal(narrowedGlob.isError, false);
+    assert.equal(narrowedGlob.rawOutput.complete, false);
+    assert.ok(narrowedGlob.rawOutput.incompleteReasons.includes("ignored_path"));
+    assert.match(narrowedGlob.output, /path "node_modules" is git-ignored and was not searched/i);
+
+    // Missing prefix under an ignored ancestor from a non-ignored root still reports ignored_path.
+    const missingUnderIgnoredAncestorSearch = await executeTool(
+      "search_files",
+      { pattern: "needle", include: "node_modules/missing/**" },
+      context,
+    );
+    assert.equal(missingUnderIgnoredAncestorSearch.isError, false);
+    assert.equal(missingUnderIgnoredAncestorSearch.rawOutput.complete, false);
+    assert.ok(missingUnderIgnoredAncestorSearch.rawOutput.incompleteReasons.includes("ignored_path"));
+    assert.match(missingUnderIgnoredAncestorSearch.output, /path "node_modules" is git-ignored/i);
+
+    const missingUnderIgnoredAncestorGlob = await executeTool(
+      "glob",
+      { pattern: "node_modules/missing/**/*.js" },
+      context,
+    );
+    assert.equal(missingUnderIgnoredAncestorGlob.isError, false);
+    assert.equal(missingUnderIgnoredAncestorGlob.rawOutput.complete, false);
+    assert.ok(missingUnderIgnoredAncestorGlob.rawOutput.incompleteReasons.includes("ignored_path"));
+
+    // Directory/all glob modes targeting an ignored prefix also report ignored_path.
+    const dirsIgnoredGlob = await executeTool(
+      "glob",
+      { pattern: "node_modules/**", type: "all" },
+      context,
+    );
+    assert.equal(dirsIgnoredGlob.isError, false);
+    assert.equal(dirsIgnoredGlob.rawOutput.complete, false);
+    assert.ok(dirsIgnoredGlob.rawOutput.incompleteReasons.includes("ignored_path"));
+
+    // Exact ignored file name in glob pattern and search_files include reports ignored_path (including Windows-style separators).
+    const exactFileGlob = await executeTool("glob", { pattern: "app.log" }, context);
+    assert.equal(exactFileGlob.isError, false);
+    assert.equal(exactFileGlob.rawOutput.complete, false);
+    assert.ok(exactFileGlob.rawOutput.incompleteReasons.includes("ignored_path"));
+    assert.match(exactFileGlob.output, /path "app\.log" is git-ignored/i);
+
+    writeFile(root, "src/ignored.log", "needle\n");
+    const exactWinGlob = await executeTool("glob", { pattern: "src\\ignored.log" }, context);
+    assert.equal(exactWinGlob.isError, false);
+    assert.equal(exactWinGlob.rawOutput.complete, false);
+    assert.ok(exactWinGlob.rawOutput.incompleteReasons.includes("ignored_path"));
+
+    const exactFileSearch = await executeTool(
+      "search_files",
+      { pattern: "needle", include: "app.log" },
+      context,
+    );
+    assert.equal(exactFileSearch.isError, false);
+    assert.equal(exactFileSearch.rawOutput.complete, false);
+    assert.ok(exactFileSearch.rawOutput.incompleteReasons.includes("ignored_path"));
+    assert.match(exactFileSearch.output, /path "app\.log" is git-ignored/i);
+
+    // Multi-root glob in all mode still detects an ignored prefix in a later root after an earlier root matched.
+    writeFile(root, ".gitignore", "*.log\n!keep.log\n/node_modules/\n");
+    writeFile(root, "src/node_modules/local.js", "ok\n");
+    const multiDirsGlob = await executeTool(
+      "glob",
+      { pattern: "node_modules/**", paths: ["src", "."], type: "all" },
+      context,
+    );
+    assert.equal(multiDirsGlob.isError, false);
+    assert.equal(multiDirsGlob.rawOutput.complete, false);
+    assert.ok(multiDirsGlob.rawOutput.incompleteReasons.includes("ignored_path"));
+    assert.match(multiDirsGlob.output, /skipped 1 git-ignored path \(node_modules\)/);
+
+    // Missing include/glob prefix under an ignored root still reports ignored_path.
+    const missingUnderIgnoredSearch = await executeTool(
+      "search_files",
+      { pattern: "needle", path: "node_modules", include: "missing/*.js" },
+      context,
+    );
+    assert.equal(missingUnderIgnoredSearch.isError, false);
+    assert.equal(missingUnderIgnoredSearch.rawOutput.complete, false);
+    assert.ok(missingUnderIgnoredSearch.rawOutput.incompleteReasons.includes("ignored_path"));
+
+    const missingUnderIgnoredGlob = await executeTool(
+      "glob",
+      { pattern: "missing/*.js", path: "node_modules" },
+      context,
+    );
+    assert.equal(missingUnderIgnoredGlob.isError, false);
+    assert.equal(missingUnderIgnoredGlob.rawOutput.complete, false);
+    assert.ok(missingUnderIgnoredGlob.rawOutput.incompleteReasons.includes("ignored_path"));
+
+    // Ignored descendant with a leading ".." in its directory name (e.g. "..cache") is still classified as ignored.
+    writeFile(root, "node_modules/..cache/file.txt", "cached needle\n");
+    const dotDotDescendant = await executeTool(
+      "search_files",
+      { pattern: "needle", path: "node_modules/..cache/file.txt" },
+      context,
+    );
+    assert.equal(dotDotDescendant.isError, false);
+    assert.equal(dotDotDescendant.rawOutput.complete, false);
+    assert.ok(dotDotDescendant.rawOutput.incompleteReasons.includes("ignored_path"));
   } finally {
     removeDir(root);
   }

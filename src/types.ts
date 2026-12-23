@@ -96,6 +96,7 @@ export interface ToolResult {
   instructionTargets?: string[];
   rawOutput?: unknown;
   acpContent?: ToolContent[];
+  images?: WireImage[];
 }
 
 export interface ToolContext {
