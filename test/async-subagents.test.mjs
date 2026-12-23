@@ -1814,3 +1814,58 @@ test("reloading a parent session preserves failed and cancelled subagent states 
     removeDir(root);
   }
 });
+
+test("saved sessions are not scanned for a new thread and never block a reopened one", async () => {
+  const root = tempDir();
+  const server = http.createServer(async (request, response) => {
+    for await (const _chunk of request) { /* The request body does not matter here. */ }
+    sendSse(response, { content: "ok" }, "stop");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const store = new SessionStore(path.join(root, "data"));
+    const scans = { list: 0, listAsync: 0 };
+    for (const name of Object.keys(scans)) {
+      const original = store[name].bind(store);
+      store[name] = (...args) => {
+        scans[name] += 1;
+        return original(...args);
+      };
+    }
+    const core = new HarnessCore(makeConfig(server.address().port, path.join(root, "data")), store);
+    const { host } = makeHost();
+    const prompt = (session) => core.prompt(session, { text: "Hello" }, host, new AbortController().signal);
+
+    const parent = core.newSession(root);
+    await prompt(parent);
+    await prompt(core.forkSession(parent));
+    assert.deepEqual(scans, { list: 0, listAsync: 0 });
+
+    const child = core.newSession(root, [], undefined, { subagentParentSessionId: parent.id });
+    const reopened = await core.loadSessionAsync(parent.id);
+    assert.equal(
+      await core.prompt(reopened, { text: "/efficient-mode status" }, host, new AbortController().signal),
+      "end_turn",
+    );
+    assert.deepEqual(scans, { list: 0, listAsync: 0 });
+    await prompt(reopened);
+    await prompt(reopened);
+    assert.deepEqual(scans, { list: 0, listAsync: 1 });
+    assert.deepEqual([...reopened.storedSubagentSummaries.keys()], [child.id]);
+
+    const reopenedForCancel = await core.loadSessionAsync(parent.id);
+    const controller = new AbortController();
+    const realListAsync = store.listAsync.bind(store);
+    store.listAsync = async (...args) => {
+      controller.abort();
+      return await realListAsync(...args);
+    };
+    assert.equal(
+      await core.prompt(reopenedForCancel, { text: "Hello" }, host, controller.signal),
+      "cancelled",
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    removeDir(root);
+  }
+});

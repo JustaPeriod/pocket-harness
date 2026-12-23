@@ -827,6 +827,9 @@ export class HarnessCore {
       hooks: [],
       pluginTools: [],
       extensionsLoaded: false,
+      // A new session cannot have saved subagents yet, so there is nothing to look up.
+      storedSubagentsLoaded: true,
+      storedSubagentSummaries: new Map(),
     };
     if (options?.persist !== false) {
       const saveStarted = performance.now();
@@ -1066,6 +1069,8 @@ export class HarnessCore {
       extensionsLoaded: false,
       config: structuredClone(this.configForSession(source)),
       configGeneration: source.configGeneration ?? this.configReloadGeneration,
+      storedSubagentsLoaded: true,
+      storedSubagentSummaries: new Map(),
       deleted: false,
     };
     if (options?.persist !== false) {
@@ -1498,6 +1503,8 @@ export class HarnessCore {
         ? /^\/compact(?:\s+([\s\S]*))?$/u.exec(userText.trim())
         : null;
     if (compactCommand !== null) {
+      await this.loadStoredSubagents(session);
+      if (promptCancelled()) return "cancelled";
       return await this.handleManualCompact(
         session,
         host,
@@ -1507,6 +1514,9 @@ export class HarnessCore {
         compactCommand[1]?.trim(),
       );
     }
+
+    await this.loadStoredSubagents(session);
+    if (promptCancelled()) return "cancelled";
 
     try {
       await this.ensureExtensionsLoaded(session, host, signal);
@@ -4423,26 +4433,60 @@ export class HarnessCore {
     if (session.storedSubagentsLoaded === true && session.storedSubagentSummaries !== undefined) {
       return session.storedSubagentSummaries;
     }
-    const cache = new Map<string, SessionSummary>();
+    let summaries: SessionSummary[] = [];
     try {
-      for (const summary of this.store.list()) {
-        if (summary.subagentParentSessionId !== session.id) continue;
-        if (summary.subagentState?.undone === true && !session.undoneSubagentIds?.has(summary.id)) {
-          try {
-            this.store.delete(summary.id);
-          } catch {
-            // Best-effort cleanup of orphaned undone subagents from earlier processes.
-          }
-          continue;
-        }
-        cache.set(summary.id, summary);
-      }
+      summaries = this.store.list();
     } catch {
       // Ignore store listing failures; in-memory subagents remain authoritative.
+    }
+    const { cache, orphanedUndoneIds } = this.partitionStoredSubagents(session, summaries);
+    for (const id of orphanedUndoneIds) {
+      try {
+        this.store.delete(id);
+      } catch {
+        // Best-effort cleanup of orphaned undone subagents from earlier processes.
+      }
     }
     session.storedSubagentSummaries = cache;
     session.storedSubagentsLoaded = true;
     return cache;
+  }
+
+  /** Does the lookup for a reopened session without blocking other sessions in this process. */
+  private async loadStoredSubagents(session: AgentSession): Promise<void> {
+    if (session.storedSubagentsLoaded === true) return;
+    try {
+      const summaries = await this.store.listAsync();
+      const { cache, orphanedUndoneIds } = this.partitionStoredSubagents(session, summaries);
+      for (const id of orphanedUndoneIds) {
+        try {
+          await this.store.deleteAsync(id);
+        } catch {
+          // Best-effort cleanup of orphaned undone subagents from earlier processes.
+        }
+      }
+      session.storedSubagentSummaries = cache;
+      session.storedSubagentsLoaded = true;
+    } catch {
+      // ensureStoredSubagentCache tries again when the list is needed.
+    }
+  }
+
+  private partitionStoredSubagents(
+    session: AgentSession,
+    summaries: readonly SessionSummary[],
+  ): { cache: Map<string, SessionSummary>; orphanedUndoneIds: string[] } {
+    const cache = new Map<string, SessionSummary>();
+    const orphanedUndoneIds: string[] = [];
+    for (const summary of summaries) {
+      if (summary.subagentParentSessionId !== session.id) continue;
+      if (summary.subagentState?.undone === true && !session.undoneSubagentIds?.has(summary.id)) {
+        orphanedUndoneIds.push(summary.id);
+        continue;
+      }
+      cache.set(summary.id, summary);
+    }
+    return { cache, orphanedUndoneIds };
   }
 
   private syncChildFromParent(session: AgentSession, child: AgentSession): void {
