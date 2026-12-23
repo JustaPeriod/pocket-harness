@@ -155,6 +155,22 @@ function resolveProjectRoot(): string {
 const PROJECT_ROOT = resolveProjectRoot();
 const USER_HOME_DIR = path.join(os.homedir(), ".pocket-harness");
 
+function isDirectory(dirPath: string): boolean {
+  try {
+    return fs.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function resolveDefaultDataDir(homeDir: string = os.homedir()): string {
+  const newDir = path.join(homeDir, ".pocket-harness");
+  if (isDirectory(path.join(newDir, "sessions"))) return newDir;
+  const legacyDir = path.join(homeDir, APP_NAME);
+  if (isDirectory(path.join(legacyDir, "sessions"))) return legacyDir;
+  return newDir;
+}
+
 function parseBoolean(value: string): boolean | undefined {
   const normalized = value.trim().toLowerCase();
   if (["1", "true", "yes", "on"].includes(normalized)) return true;
@@ -662,7 +678,7 @@ export function loadConfig(options?: LoadConfigOptions): LoadedConfig {
         ...readJsonObject(path.join(PROJECT_ROOT, "config.json"), sources, issues),
       };
 
-  const dataDirInput = pickString("dataDir", raw, issues) ?? path.join(os.homedir(), APP_NAME);
+  const dataDirInput = pickString("dataDir", raw, issues) ?? resolveDefaultDataDir();
   const dataDir = path.isAbsolute(dataDirInput)
     ? dataDirInput
     : path.resolve(os.homedir(), dataDirInput);

@@ -537,6 +537,10 @@ test("unread background completion notice appears on next turn and clears after 
   let sawUnreadNotice = false;
   let sawNoticeAfterRead = false;
   let releaseCancelTool;
+  let stickyToolStartedResolve;
+  const stickyToolStarted = new Promise((resolve) => {
+    stickyToolStartedResolve = resolve;
+  });
 
   const server = http.createServer(async (request, response) => {
     let text = "";
@@ -706,6 +710,7 @@ test("unread background completion notice appears on next turn and clears after 
       return;
     }
     if (last.role === "tool" && last.tool_call_id === "call_start_sticky") {
+      await stickyToolStarted;
       const stickyId = /subagent_id: (\S+)/.exec(last.content)?.[1];
       sendSse(
         response,
@@ -772,6 +777,7 @@ test("unread background completion notice appears on next turn and clears after 
           function: { name: "sticky_tool", description: "Ignores abort until released", parameters: { type: "object" } },
         },
         call: async () => {
+          stickyToolStartedResolve();
           await new Promise((resolve) => {
             releaseCancelTool = resolve;
           });

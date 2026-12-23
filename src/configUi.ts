@@ -20,6 +20,7 @@ import {
   parseModelReasoningEffort,
   parseReasoningEffort,
   projectRoot,
+  resolveDefaultDataDir,
   userConfigDir,
   type ApiStyle,
   type CompactionEffortSetting,
@@ -1250,7 +1251,7 @@ async function buildState(
             return [];
           }
         })(),
-    defaultDataDir: path.join(os.homedir(), APP_NAME),
+    defaultDataDir: resolveDefaultDataDir(),
   };
 }
 
@@ -1331,7 +1332,7 @@ function buildTestConfig(draft: Record<string, unknown>): { config?: HarnessConf
       typeof sanitized.webSearchUrl === "string"
         ? sanitized.webSearchUrl
         : "https://html.duckduckgo.com/html/?q={query}",
-    dataDir: typeof sanitized.dataDir === "string" ? sanitized.dataDir : path.join(os.homedir(), APP_NAME),
+    dataDir: typeof sanitized.dataDir === "string" ? sanitized.dataDir : resolveDefaultDataDir(),
     fullAccess: typeof sanitized.fullAccess === "boolean" ? sanitized.fullAccess : false,
     efficientMode: typeof sanitized.efficientMode === "boolean" ? sanitized.efficientMode : false,
     debug: typeof sanitized.debug === "boolean" ? sanitized.debug : false,

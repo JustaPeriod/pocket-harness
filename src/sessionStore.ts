@@ -327,11 +327,13 @@ function isValidJournalRecord(value: unknown): value is JournalRecord {
       if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
       const patch = value as Record<string, unknown>;
       const isValidItem = field === "transcript" ? isValidTranscriptEntry : isValidWireMessage;
-      if (patch.append !== undefined && (!Array.isArray(patch.append) || !patch.append.every(isValidItem))) return false;
+      const dropFront = patch.dropFront;
+      if (dropFront !== undefined && (typeof dropFront !== "number" || !Number.isInteger(dropFront) || dropFront < 0)) return false;
+      // Malformed messages in a pure append can be repaired without losing prior history.
+      const allowMessageRepair = field === "messages" && (dropFront === undefined || dropFront === 0);
+      if (patch.append !== undefined && (!Array.isArray(patch.append) || (!allowMessageRepair && !patch.append.every(isValidItem)))) return false;
       if (patch.replace !== undefined && (!Array.isArray(patch.replace) || !patch.replace.every(isValidItem))) return false;
-      if (patch.replace !== undefined && (patch.append !== undefined || patch.dropFront !== undefined)) return false;
-      if (patch.dropFront !== undefined &&
-          (typeof patch.dropFront !== "number" || !Number.isInteger(patch.dropFront) || patch.dropFront < 0)) return false;
+      if (patch.replace !== undefined && (patch.append !== undefined || dropFront !== undefined)) return false;
     }
   }
   return true;
@@ -358,7 +360,7 @@ function isValidWireImage(value: unknown): value is WireImage {
 function isValidWireMessage(value: unknown): value is WireMessage {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const message = value as Record<string, unknown>;
-  if (!["system", "user", "assistant", "tool"].includes(String(message.role))) return false;
+  if (typeof message.role !== "string" || !["system", "user", "assistant", "tool"].includes(message.role)) return false;
   if (message.content !== null && typeof message.content !== "string") {
     if (!Array.isArray(message.content) || !message.content.every((part: unknown) => {
       if (part === null || typeof part !== "object" || Array.isArray(part)) return false;

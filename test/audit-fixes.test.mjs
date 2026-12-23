@@ -156,7 +156,10 @@ test("complete corrupt journal records are reported without rewriting any histor
   const dataDir = tempDir();
   try {
     const now = new Date().toISOString();
-    const session = { id: "journal", cwd: dataDir, createdAt: now, updatedAt: now, messages: [], transcript: [] };
+    const session = {
+      id: "journal", cwd: dataDir, createdAt: now, updatedAt: now,
+      messages: [{ role: "user", content: "original snapshot history" }], transcript: [],
+    };
     const store = new SessionStore(dataDir, { snapshotFsync: false });
     await store.saveAsync(session);
     for (const content of ["one", "two", "three"]) {
@@ -164,11 +167,15 @@ test("complete corrupt journal records are reported without rewriting any histor
       await store.saveAsync(session);
     }
     const journal = path.join(dataDir, "sessions", "journal.jsonl");
+    const snapshot = path.join(dataDir, "sessions", "journal.json");
+    const originalSnapshot = fs.readFileSync(snapshot, "utf8");
     const lines = fs.readFileSync(journal, "utf8").trimEnd().split("\n");
     for (const bad of [
       "{broken}", JSON.stringify({ v: 999 }), JSON.stringify({ v: 1, g: 999 }),
       JSON.stringify({ v: 1, g: "1" }), JSON.stringify({ v: 1, g: 1, arrays: { messages: { append: "invalid" } } }),
-      JSON.stringify({ v: 1, g: 1, arrays: { messages: { append: [null] } } }),
+      JSON.stringify({ v: 1, g: 1, arrays: { messages: { replace: [null] } } }),
+      JSON.stringify({ v: 1, g: 1, arrays: { messages: { replace: [{ role: ["user"], content: "wrong shape" }] } } }),
+      JSON.stringify({ v: 1, g: 1, arrays: { messages: { dropFront: 1, append: [null] } } }),
       JSON.stringify({ v: 1, g: 1, arrays: { archivedMessages: { replace: [{ role: "assistant", content: 42 }] } } }),
       JSON.stringify({ v: 1, g: 1, arrays: { transcript: { append: [{}] } } }),
       JSON.stringify({ v: 1, g: 1, meta: { messages: [null] } }),
@@ -177,9 +184,10 @@ test("complete corrupt journal records are reported without rewriting any histor
       fs.writeFileSync(journal, contents);
       await assert.rejects(async () => await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync("journal"), /journal is corrupt/);
       assert.equal(fs.readFileSync(journal, "utf8"), contents);
+      assert.equal(fs.readFileSync(snapshot, "utf8"), originalSnapshot);
     }
     fs.writeFileSync(journal, `${lines.join("\n")}\n{"partial"`);
-    assert.deepEqual((await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync("journal")).messages.map((message) => message.content), ["one", "two", "three"]);
+    assert.deepEqual((await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync("journal")).messages.map((message) => message.content), ["original snapshot history", "one", "two", "three"]);
   } finally { removeDir(dataDir); }
 });
 

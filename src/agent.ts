@@ -68,6 +68,7 @@ import {
   addTokenUsage,
   extractMaxOutputLimit,
   formatModelUsageLog,
+  hasVisibleWireContent,
   isContextOverflowError,
   isExplicitPreviousResponseIdError,
   isExplicitPromptCacheKeyRejectionError,
@@ -149,6 +150,7 @@ const LIVE_OUTPUT_CHARS = 8_000;
 /** Far above what a command normally prints between two updates; bounds one that floods its output. */
 const LIVE_OUTPUT_DELTA_CHARS = 64_000;
 const LIVE_OUTPUT_INTERVAL_MS = 100;
+const STREAM_CHECKPOINT_INTERVAL_MS = 750;
 const MIN_COMPACTION_OUTPUT_TOKENS = 64;
 
 function sliceTailChars(text: string, maxChars: number): string {
@@ -210,6 +212,16 @@ interface ToolCallOutcome {
   instructionTargets?: string[];
   loadedInstructionPaths?: string[];
   skillOutputLength?: number;
+}
+
+function toolOutcomeMessage(call: LlmToolCall, outcome: ToolCallOutcome): WireMessage {
+  return {
+    role: "tool",
+    tool_call_id: call.id,
+    content: outcome.output,
+    ...(outcome.loadedInstructionPaths === undefined ? {} : { loadedInstructionPaths: outcome.loadedInstructionPaths }),
+    ...(outcome.skillOutputLength === undefined ? {} : { skillOutputLength: outcome.skillOutputLength }),
+  };
 }
 
 function isPrunedToolOutput(content: string): boolean {
@@ -724,6 +736,153 @@ function samplingContentToWire(content: unknown): WireContent {
   return null;
 }
 
+function isValidJsonObjectString(value: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
+function hasWireMessageRole(value: unknown): value is Record<string, unknown> {
+  return isPlainRecord(value) && typeof value.role === "string" &&
+    ["system", "user", "assistant", "tool"].includes(value.role);
+}
+
+export function repairWireMessages(messages: readonly WireMessage[]): {
+  messages: WireMessage[];
+  repaired: boolean;
+} {
+  const out: WireMessage[] = [];
+  const pendingCalls = new Set<string>();
+  let repaired = false;
+  const finishToolResults = () => {
+    for (const id of pendingCalls) {
+      out.push({
+        role: "tool",
+        tool_call_id: id,
+        content: "Error: Tool execution did not complete before the session was interrupted.",
+      });
+      repaired = true;
+    }
+    pendingCalls.clear();
+  };
+
+  for (const raw of messages) {
+    if (!hasWireMessageRole(raw)) {
+      repaired = true;
+      continue;
+    }
+    let msg: WireMessage = raw;
+    const invalidKeys: Array<Exclude<keyof WireMessage, "role" | "content">> = [];
+    if (msg.origin !== undefined && msg.origin !== "tool") invalidKeys.push("origin");
+    if (msg.loadedInstructionPaths !== undefined &&
+        (!Array.isArray(msg.loadedInstructionPaths) || !msg.loadedInstructionPaths.every((entry) => typeof entry === "string"))) {
+      invalidKeys.push("loadedInstructionPaths");
+    }
+    if (msg.skillOutputLength !== undefined && (!Number.isSafeInteger(msg.skillOutputLength) || msg.skillOutputLength < 0)) {
+      invalidKeys.push("skillOutputLength");
+    }
+    if (msg.reasoning_items !== undefined && !Array.isArray(msg.reasoning_items)) invalidKeys.push("reasoning_items");
+    if (msg.role !== "assistant" && msg.tool_calls !== undefined) invalidKeys.push("tool_calls");
+    if (msg.role !== "tool" && msg.tool_call_id !== undefined) invalidKeys.push("tool_call_id");
+    if (invalidKeys.length > 0) {
+      msg = { ...msg };
+      for (const key of invalidKeys) delete msg[key];
+      repaired = true;
+    }
+
+    if (msg.role === "tool") {
+      const callId = typeof msg.tool_call_id === "string" ? msg.tool_call_id.trim() : "";
+      if (!pendingCalls.delete(callId)) {
+        repaired = true;
+        continue;
+      }
+      const content = msg.content;
+      if (typeof content !== "string" || callId !== msg.tool_call_id) {
+        msg = {
+          ...msg,
+          tool_call_id: callId,
+          content: typeof content === "string" ? content : content === null ? "" : JSON.stringify(content) ?? "",
+        };
+        repaired = true;
+      }
+      out.push(msg);
+      continue;
+    }
+
+    if (msg.content !== null && typeof msg.content !== "string" && !Array.isArray(msg.content)) {
+      msg = { ...msg, content: msg.role === "user" || msg.role === "system" ? "" : null };
+      repaired = true;
+    } else if (Array.isArray(msg.content)) {
+      const parts = msg.content.filter((part) => isPlainRecord(part) &&
+        (part.type === "text" ? typeof part.text === "string" :
+          (part.type === "image" || part.type === "audio" || part.type === "file") && typeof part.data === "string" &&
+          typeof part.mimeType === "string" && (part.type !== "audio" || part.uri === undefined || typeof part.uri === "string") &&
+          (part.type !== "file" || (typeof part.uri === "string" && typeof part.filename === "string"))));
+      if (parts.length !== msg.content.length) {
+        msg = { ...msg, content: parts };
+        repaired = true;
+      }
+    }
+
+    if (msg.role === "assistant") {
+      const rawCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+      const validCalls: NonNullable<WireMessage["tool_calls"]> = [];
+      const seenCallIds = new Set<string>();
+      let callsChanged = msg.tool_calls !== undefined && !Array.isArray(msg.tool_calls);
+
+      for (const tc of rawCalls) {
+        const id = typeof tc?.id === "string" ? tc.id.trim() : "";
+        const name = typeof tc?.function?.name === "string" ? tc.function.name.trim() : "";
+        if (id.length === 0 || name.length === 0 || seenCallIds.has(id)) {
+          callsChanged = true;
+          continue;
+        }
+        seenCallIds.add(id);
+        const rawArgs = typeof tc.function.arguments === "string" ? tc.function.arguments : "";
+        const argsValid = isValidJsonObjectString(rawArgs);
+        if (!argsValid || id !== tc.id || name !== tc.function.name || tc.type !== "function") {
+          callsChanged = true;
+          validCalls.push({
+            id,
+            type: "function",
+            function: {
+              name,
+              arguments: argsValid ? rawArgs : "{}",
+            },
+          });
+        } else {
+          validCalls.push(tc);
+        }
+      }
+
+      const hasReasoning = Array.isArray(msg.reasoning_items) && msg.reasoning_items.length > 0;
+      const hasContent = hasVisibleWireContent(msg.content);
+
+      if (validCalls.length === 0 && !hasContent && !hasReasoning) {
+        repaired = true;
+        continue;
+      }
+
+      if (callsChanged) {
+        repaired = true;
+        msg = { ...msg };
+        if (validCalls.length > 0) msg.tool_calls = validCalls;
+        else delete msg.tool_calls;
+      }
+    }
+
+    finishToolResults();
+    out.push(msg);
+    for (const call of msg.tool_calls ?? []) pendingCalls.add(call.id);
+  }
+  finishToolResults();
+
+  return { messages: out, repaired };
+}
+
 function attachTrailingLiveStateFallback(
   messages: readonly WireMessage[],
   liveState: string,
@@ -750,6 +909,7 @@ function attachTrailingLiveStateFallback(
 
 export class HarnessCore {
   private readonly runningSubagentIds = new Map<string, Promise<void>>();
+  private readonly turnSubagentsBySignal = new WeakMap<AbortSignal, Set<string>>();
   private readonly skillFileCache = new Map<string, CachedSkillFile>();
   private configUiServer: import("./configUi.js").ConfigUiServer | undefined;
   private configUiStarting: Promise<import("./configUi.js").ConfigUiServer | undefined> | undefined;
@@ -886,7 +1046,7 @@ export class HarnessCore {
     );
     let instructionPaths: string[] = [];
     let discoveredSkills: SkillInfo[] = [];
-    return {
+    const session: AgentSession = {
       ...stored,
       cwd: workspace.cwd,
       additionalDirectories: [...workspace.roots.slice(1)],
@@ -945,6 +1105,8 @@ export class HarnessCore {
       ...(stored.responsesChainingDisabled === true ? { responsesChainingDisabled: true } : {}),
       deleted: false,
     };
+    this.repairSessionHistory(session);
+    return session;
   }
 
   async loadSessionAsync(
@@ -962,7 +1124,11 @@ export class HarnessCore {
     await this.store.updateAsync(id, (stored) => {
       session = this.hydrateLoadedSession(stored, cwd, additionalDirectories, clientSystemPrompt, options);
       session.updatedAt = new Date().toISOString();
-      Object.assign(stored, toStoredSession(session));
+      const hydrated = toStoredSession(session);
+      Object.assign(stored, hydrated);
+      for (const key of ["providerResponseId", "providerResponseNextInputIndex", "providerPromptTokens", "providerPromptMessageCount"] as const) {
+        if (hydrated[key] === undefined) delete stored[key];
+      }
       session.pendingTokenUsagePersist = false;
       return true;
     });
@@ -1417,6 +1583,7 @@ export class HarnessCore {
     if (userText.trim().length === 0 && !hasAttachments) {
       throw new HarnessError("Prompt is empty.");
     }
+    this.repairSessionHistory(session);
     await this.store.assertAttachmentCapacityAsync(session.id, session, [
       ...(prompt.parts ?? []),
       ...promptImages.map((image) => ({ type: "image" as const, ...image })),
@@ -1597,8 +1764,60 @@ export class HarnessCore {
         catch (error) { host.debug?.(`Could not remove expired cursor ${old.id}: ${errorMessage(error)}`); }
       }
       await host.cursorCreated(cursor, invalidated.map((old) => old.id));
+    } else {
+      await this.persistSessionAsync(session, host);
+      if (promptCancelled()) return "cancelled";
     }
 
+    const turnSubagents = new Set<string>();
+    this.turnSubagentsBySignal.set(signal, turnSubagents);
+    const cancelledSubagents: ManagedSubagent[] = [];
+    const cancellationSaves: Promise<void>[] = [];
+    let cancellationNotice: Promise<void> | undefined;
+    const emitStopNotice = async () => {
+      const runningJobs = (session.shellJobs?.list() ?? []).filter((job) => job.status === "running");
+      const parts: string[] = [];
+      if (cancelledSubagents.length > 0) {
+        const names = cancelledSubagents.map((entry) => `${entry.session.id} (${entry.title})`);
+        parts.push(`Cancelled subagents started by this turn: ${names.join(", ")}.`);
+      }
+      if (runningJobs.length > 0) {
+        const jobList = runningJobs.map((job) => {
+          const command = job.command.length > 80 ? `${job.command.slice(0, 77)}...` : job.command;
+          const status = job.terminationUnconfirmed ? ", exit unconfirmed" : "";
+          return `${job.id} (${command}${status})`;
+        }).join(", ");
+        parts.push(`Background shell jobs still running: ${jobList}.`);
+      }
+      if (parts.length > 0) {
+        try {
+          await host.emit({ type: "message_delta", messageId: newId("msg"), text: parts.join("\n") });
+        } catch {
+          // The client may already have disconnected.
+        }
+      }
+    };
+    const stopTurnWork = () => {
+      if (session.deleted === true || session.backgroundWorkCancelled === true) return;
+      for (const subagentId of turnSubagents) {
+        const entry = session.subagents?.get(subagentId);
+        if (entry?.status !== "running") continue;
+        entry.cancelRequested = true;
+        entry.status = "cancelled";
+        entry.stopReason = "cancelled";
+        entry.finishedAt = new Date().toISOString();
+        entry.controller?.abort();
+        entry.controller = undefined;
+        session.activeSubagents?.delete(entry.session);
+        this.cancelBackgroundWork(entry.session);
+        cancelledSubagents.push(entry);
+        this.resolveSubagentWaiters(entry);
+        cancellationSaves.push(this.persistSubagentState(session, entry));
+      }
+      cancellationNotice ??= emitStopNotice();
+    };
+    signal.addEventListener("abort", stopTurnWork);
+    if (signal.aborted) stopTurnWork();
     let stopReason: StopReason = "end_turn";
     let stepNumber = 0;
 
@@ -1633,7 +1852,9 @@ export class HarnessCore {
         let promptCacheKeyFallbackWasGeneric = false;
         let trailingSystemFallbackUsed = false;
         let committedLiveState: string | undefined;
+        let partialReply: { messageIndex: number; transcriptIndex: number } | undefined;
         while (result === undefined) {
+          this.repairSessionHistory(session);
           const preparationStarted = performance.now();
           await this.autoCompactIfNeeded(session, host, signal, requestConfig, tools);
           if (requestConfig.sessionsLog) host.debug?.(`Performance: context preparation session=${session.id} duration_ms=${Math.round(performance.now() - preparationStarted)}`);
@@ -1715,6 +1936,25 @@ export class HarnessCore {
             ...(sendTrailingLiveState ? [{ role: "system" as const, content: liveState }] : []),
           ];
           let emittedOutput = false;
+          let streamedText = "";
+          let checkpointTimer: NodeJS.Timeout | undefined;
+          let checkpointSave: Promise<void> | undefined;
+          let checkpointDirty = false;
+          const scheduleCheckpoint = () => {
+            checkpointDirty = true;
+            if (checkpointTimer !== undefined || checkpointSave !== undefined) return;
+            checkpointTimer = setTimeout(() => {
+              checkpointTimer = undefined;
+              checkpointDirty = false;
+              checkpointSave = this.persistSessionAsync(session, host).catch(() => {
+                // The turn's final save still reports any persistent storage error.
+              }).finally(() => {
+                checkpointSave = undefined;
+                if (checkpointDirty) scheduleCheckpoint();
+              });
+            }, STREAM_CHECKPOINT_INTERVAL_MS);
+            checkpointTimer.unref();
+          };
           const modelStarted = performance.now();
           let firstDeltaMs: number | undefined;
           if (requestConfig.sessionsLog) host.debug?.(`Performance: model started session=${session.id} step=${stepNumber + 1} model=${requestConfig.model}`);
@@ -1729,8 +1969,22 @@ export class HarnessCore {
                 if (delta.text.length > 0) emittedOutput = true;
                 if (delta.type === "text") {
                   await host.emit({ type: "message_delta", messageId: stepId, text: delta.text });
+                  if (delta.text.length > 0) {
+                    streamedText += delta.text;
+                    const firstText = partialReply === undefined;
+                    const reply = partialReply ??= {
+                      messageIndex: session.messages.length,
+                      transcriptIndex: session.transcript.length,
+                    };
+                    if (firstText) session.providerResponseState = undefined;
+                    session.messages[reply.messageIndex] = { role: "assistant", content: streamedText };
+                    session.transcript[reply.transcriptIndex] = { id: stepId, role: "assistant", text: streamedText };
+                    if (firstText) await this.persistSessionAsync(session, host);
+                    else scheduleCheckpoint();
+                  }
                 } else {
                   await host.emit({ type: "thought_delta", messageId: thoughtId, text: delta.text });
+                  if (delta.text.length > 0) scheduleCheckpoint();
                 }
               },
             );
@@ -1891,7 +2145,7 @@ export class HarnessCore {
               );
               continue;
             }
-            if (overflowRecoveries >= 1 || !isContextOverflowError(error)) throw error;
+            if (partialReply !== undefined || overflowRecoveries >= 1 || !isContextOverflowError(error)) throw error;
             overflowRecoveries += 1;
             host.debug?.(
               `Model reported context overflow; forcing compaction and retrying once: ${errorMessage(error)}`,
@@ -1908,6 +2162,10 @@ export class HarnessCore {
               target,
             );
             if (!reduced) throw error;
+          } finally {
+            checkpointDirty = false;
+            clearTimeout(checkpointTimer);
+            await checkpointSave;
           }
         }
         stepNumber += 1;
@@ -1938,9 +2196,6 @@ export class HarnessCore {
             await host.emit({ type: "message_delta", messageId: stepId, text: suffix });
           }
         }
-        if (assistantText.trim().length > 0) {
-          session.transcript.push({ id: stepId, role: "assistant", text: assistantText });
-        }
         const incompleteToolCalls = result.toolCalls.length > 0 &&
           (result.finishReason === "length" || result.finishReason === "content_filter");
         const assistantMessage: WireMessage = {
@@ -1960,7 +2215,15 @@ export class HarnessCore {
           );
           if (reasoningItems.length > 0) assistantMessage.reasoning_items = reasoningItems;
         }
-        session.messages.push(assistantMessage);
+        if (partialReply === undefined) {
+          session.messages.push(assistantMessage);
+        } else {
+          session.messages[partialReply.messageIndex] = assistantMessage;
+          session.transcript.splice(partialReply.transcriptIndex, 1);
+        }
+        if (assistantText.trim().length > 0) {
+          session.transcript.push({ id: stepId, role: "assistant", text: assistantText });
+        }
         if ((requestConfig.apiStyle ?? "chat") === "responses") {
           if (
             !incompleteToolCalls &&
@@ -2030,6 +2293,7 @@ export class HarnessCore {
           break;
         }
 
+        await this.persistSessionAsync(session, host);
         const toolCalls = result.toolCalls;
         // Only suppress instructions that are still present in model-visible history.
         // A later access reloads them after compaction removes the original result.
@@ -2079,6 +2343,34 @@ export class HarnessCore {
         };
         let cancelledDuringTools = false;
         const returnedImages: Array<{ toolName: string; images: WireImage[] }> = [];
+        const imageMessage = (entries: Array<{ toolName: string; images: WireImage[] }>): WireMessage | undefined => {
+          const allImages = entries.flatMap((entry) => entry.images);
+          if (allImages.length === 0) return undefined;
+          const names = [...new Set(entries.map((entry) => entry.toolName))].join(", ");
+          return { role: "user", origin: "tool", content: [
+            { type: "text", text: `Images returned by tool ${names} (${allImages.length} image(s)):` },
+            ...allImages.map((image) => ({ type: "image" as const, data: image.data, mimeType: image.mimeType })),
+          ] };
+        };
+        const enrichedOutcomes = new WeakSet<ToolCallOutcome>();
+        const enrichOutcome = (call: LlmToolCall, outcome: ToolCallOutcome) => {
+          if (enrichedOutcomes.has(outcome)) return;
+          enrichedOutcomes.add(outcome);
+          if (!outcome.cancelled && outcome.instructionTargets !== undefined && ["read_file", "list_dir"].includes(call.name)) {
+            try {
+              const args = parseToolArguments(call.arguments);
+              const target = typeof args.path === "string" ? args.path : ".";
+              const guidance = collectInstructions([target, ...outcome.instructionTargets]);
+              if (guidance.paths.length > 0) {
+                const budget = Math.max(0, MAX_MODEL_OUTPUT_CHARS - guidance.text.length - 2);
+                outcome.output = `${truncateMiddle(outcome.output, budget)}\n\n${guidance.text}`;
+                outcome.loadedInstructionPaths = guidance.paths;
+              }
+            } catch (error) {
+              host.debug?.(`Could not discover nested instructions: ${errorMessage(error)}`);
+            }
+          }
+        };
         // Reserve images as parallel calls finish, before any of them can emit
         // or persist their results, so their combined size obeys the quota.
         const reservedToolImages: WireImage[] = [];
@@ -2188,10 +2480,12 @@ export class HarnessCore {
             break;
           }
 
+          const batchMessageStart = session.messages.length;
           let outcomes: ToolCallOutcome[];
           if (batch.kind !== "sequential" && batch.calls.length > 1) {
             outcomes = new Array(batch.calls.length);
             const batchController = new AbortController();
+            this.turnSubagentsBySignal.set(batchController.signal, turnSubagents);
             const onParentAbort = () => batchController.abort();
             if (signal.aborted) {
               batchController.abort();
@@ -2200,6 +2494,7 @@ export class HarnessCore {
             }
             try {
               let nextSlot = 0;
+              const savedSlots: number[] = [];
               const workerCount = Math.min(MAX_PARALLEL_TOOL_CALLS, batch.calls.length);
               const workers = Array.from({ length: workerCount }, async () => {
                 while (true) {
@@ -2213,20 +2508,41 @@ export class HarnessCore {
                     };
                     continue;
                   }
-                  const outcome = await executeOneToolCall(
-                    batch.calls[slot]!,
-                    batchController.signal,
-                  );
+                  const call = batch.calls[slot]!;
+                  const outcome = await executeOneToolCall(call, batchController.signal);
+                  enrichOutcome(call, outcome);
                   outcomes[slot] = outcome;
                   if (outcome.cancelled) {
                     batchController.abort();
                   }
+                  // Checkpoint completed calls even while an earlier call is waiting for approval.
+                  const nextSaved = savedSlots.findIndex((savedSlot) => savedSlot > slot);
+                  const offset = nextSaved === -1 ? savedSlots.length : nextSaved;
+                  savedSlots.splice(offset, 0, slot);
+                  session.messages.length = batchMessageStart;
+                  for (const savedSlot of savedSlots) session.messages.push(toolOutcomeMessage(batch.calls[savedSlot]!, outcomes[savedSlot]!));
+                  const checkpointImages = imageMessage([
+                    ...returnedImages,
+                    ...savedSlots.map((savedSlot) => ({ toolName: batch.calls[savedSlot]!.name, images: outcomes[savedSlot]!.images })),
+                  ]);
+                  if (checkpointImages !== undefined) session.messages.push(checkpointImages);
+                  try {
+                    await this.persistSessionAsync(session, host);
+                  } catch (error) {
+                    batchController.abort();
+                    throw error;
+                  }
                 }
               });
-              await Promise.all(workers);
+              const settled = await Promise.allSettled(workers);
+              const failure = settled.find((worker) => worker.status === "rejected");
+              if (failure !== undefined) throw failure.reason;
             } finally {
               signal.removeEventListener("abort", onParentAbort);
+              this.turnSubagentsBySignal.delete(batchController.signal);
             }
+            // Finalize the checkpointed results in call order, including any nested instructions.
+            session.messages.length = batchMessageStart;
           } else {
             outcomes = [await executeOneToolCall(batch.calls[0]!, signal)];
           }
@@ -2235,27 +2551,8 @@ export class HarnessCore {
           for (let index = 0; index < batch.calls.length; index++) {
             const call = batch.calls[index]!;
             const outcome = outcomes[index]!;
-            if (!outcome.cancelled && outcome.instructionTargets !== undefined && ["read_file", "list_dir"].includes(call.name)) {
-              try {
-                const args = parseToolArguments(call.arguments);
-                const target = typeof args.path === "string" ? args.path : ".";
-                const guidance = collectInstructions([target, ...outcome.instructionTargets]);
-                if (guidance.paths.length > 0) {
-                  const budget = Math.max(0, MAX_MODEL_OUTPUT_CHARS - guidance.text.length - 2);
-                  outcome.output = `${truncateMiddle(outcome.output, budget)}\n\n${guidance.text}`;
-                  outcome.loadedInstructionPaths = guidance.paths;
-                }
-              } catch (error) {
-                host.debug?.(`Could not discover nested instructions: ${errorMessage(error)}`);
-              }
-            }
-            session.messages.push({
-              role: "tool",
-              tool_call_id: call.id,
-              content: outcome.output,
-              ...(outcome.loadedInstructionPaths === undefined ? {} : { loadedInstructionPaths: outcome.loadedInstructionPaths }),
-              ...(outcome.skillOutputLength === undefined ? {} : { skillOutputLength: outcome.skillOutputLength }),
-            });
+            enrichOutcome(call, outcome);
+            session.messages.push(toolOutcomeMessage(call, outcome));
             if (outcome.images.length > 0) {
               returnedImages.push({ toolName: call.name, images: outcome.images });
             }
@@ -2275,23 +2572,15 @@ export class HarnessCore {
             cancelledDuringTools = true;
             break;
           }
+          if (batchIndex < batches.length - 1) {
+            const checkpointImages = imageMessage(returnedImages);
+            if (checkpointImages !== undefined) session.messages.push(checkpointImages);
+            await this.persistSessionAsync(session, host);
+            if (checkpointImages !== undefined) session.messages.pop();
+          }
         }
-        if (returnedImages.length > 0) {
-          const allImages = returnedImages.flatMap((entry) => entry.images);
-          const names = [...new Set(returnedImages.map((entry) => entry.toolName))].join(", ");
-          const parts: WireContentPart[] = [
-            {
-              type: "text",
-              text: `Images returned by tool ${names} (${allImages.length} image(s)):`,
-            },
-            ...allImages.map((image) => ({
-              type: "image" as const,
-              data: image.data,
-              mimeType: image.mimeType,
-            })),
-          ];
-          session.messages.push({ role: "user", content: parts, origin: "tool" });
-        }
+        const finalImages = imageMessage(returnedImages);
+        if (finalImages !== undefined) session.messages.push(finalImages);
         await this.persistSessionAsync(session, host);
         if (cancelledDuringTools || signal.aborted) {
           stopReason = "cancelled";
@@ -2313,6 +2602,13 @@ export class HarnessCore {
         throw error;
       }
     } finally {
+      signal.removeEventListener("abort", stopTurnWork);
+      this.turnSubagentsBySignal.delete(signal);
+      if (stopReason === "cancelled" || signal.aborted) {
+        stopTurnWork();
+        await Promise.all(cancellationSaves);
+        await cancellationNotice;
+      }
       await this.persistSessionAsync(session, host);
     }
     return stopReason;
@@ -2433,6 +2729,14 @@ export class HarnessCore {
     session.providerPromptTokens = undefined;
     session.providerPromptMessageCount = undefined;
     session.providerResponseState = undefined;
+  }
+
+  private repairSessionHistory(session: AgentSession): void {
+    const repaired = repairWireMessages(session.messages);
+    if (!repaired.repaired) return;
+    session.messages = repaired.messages;
+    this.clearProviderMeasurement(session);
+    this.resetPrecompute(session, true);
   }
 
   private summaryContext(session: AgentSession): ConversationSummaryContext {
@@ -3504,6 +3808,7 @@ export class HarnessCore {
     session.loadedSkills = (checkpoint.loadedSkills ?? []).map((skill) => ({ ...skill }));
     session.providerResponseState = undefined;
     this.resetPrecompute(session, true);
+    this.repairSessionHistory(session);
   }
 
   private pushUndoCheckpoint(session: AgentSession): void {
@@ -4993,6 +5298,7 @@ export class HarnessCore {
     entry.controller = runController;
     entry.runPromise = runDone;
     this.runningSubagentIds.set(child.id, runDone);
+    this.turnSubagentsBySignal.get(signal)?.add(child.id);
     child.isBackgroundSubagent = options.background === true;
     (session.activeSubagents ??= new Set()).add(child);
     await this.persistSubagentState(session, entry);

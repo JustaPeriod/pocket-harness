@@ -2335,7 +2335,6 @@ export function createAcpApp(
       debugLog(config, `session/cancel ${sessionId}`);
       startingPrompts.get(sessionId)?.abort();
       activePrompts.get(sessionId)?.controller.abort();
-    startingPrompts.get(sessionId)?.abort();
       const session = sessions.get(sessionId);
       if (session !== undefined) core.cancelPrecompute(session);
       await sendSuggestionsCleared(sessionId, context.client, cancelSuggestions(sessionId));

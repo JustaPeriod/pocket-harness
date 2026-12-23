@@ -1380,6 +1380,11 @@ async function readSse(
   }
 }
 
+export function hasVisibleWireContent(content: WireMessage["content"]): boolean {
+  if (typeof content === "string") return content.trim().length > 0;
+  return content?.some((part) => part.type === "text" ? part.text.trim().length > 0 : part.data.length > 0) ?? false;
+}
+
 function chatContentForModel(content: WireMessage["content"]): unknown {
   if (typeof content !== "string") {
     if (!Array.isArray(content)) return null;
@@ -1495,19 +1500,25 @@ function buildChatBody(
   messages: WireMessage[],
   tools: ToolDefinition[],
 ): Record<string, unknown> {
+  const chatMessages: Array<Record<string, unknown>> = [];
+  for (const message of messages) {
+    // Reasoning items are replayed only by the Responses API.
+    if (message.role === "assistant" && !message.tool_calls?.length && !hasVisibleWireContent(message.content)) {
+      continue;
+    }
+    const entry: Record<string, unknown> = {
+      role: message.role,
+      content: Array.isArray(message.content)
+        ? chatContentForModel(message.content)
+        : message.content,
+    };
+    if (message.tool_calls !== undefined) entry.tool_calls = message.tool_calls;
+    if (message.tool_call_id !== undefined) entry.tool_call_id = message.tool_call_id;
+    chatMessages.push(entry);
+  }
   const body: Record<string, unknown> = {
     model: config.model,
-    messages: messages.map((message) => {
-      const entry: Record<string, unknown> = {
-        role: message.role,
-        content: Array.isArray(message.content)
-          ? chatContentForModel(message.content)
-          : message.content,
-      };
-      if (message.tool_calls !== undefined) entry.tool_calls = message.tool_calls;
-      if (message.tool_call_id !== undefined) entry.tool_call_id = message.tool_call_id;
-      return entry;
-    }),
+    messages: chatMessages,
     stream: true,
   };
   if (tools.length > 0) {
