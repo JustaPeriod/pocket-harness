@@ -365,7 +365,7 @@ test("CLI lists and resumes sessions, attaches images, and declines questions wi
     assert.equal(listed.code, 0, listed.stderr);
     const line = listed.stdout.trim().split(/\r?\n/u).find((entry) => entry.includes(workspace));
     assert.ok(line, `expected session line for workspace; stdout: ${listed.stdout}`);
-    const [sessionId, updatedAt, title, cwd] = line.split("\t");
+    const [sessionId, updatedAt, , title, cwd] = line.split("\t");
     assert.match(sessionId, /^ph_[a-z0-9]+$/u);
     assert.ok(updatedAt.length > 0);
     assert.equal(title, "Remember cli");

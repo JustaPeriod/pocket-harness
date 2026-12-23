@@ -1713,7 +1713,11 @@ test("cancelling one subagent in a large parallel batch stops queued subagents",
   const workspace = tempDir("parallel-cancel");
   const dataDir = tempDir("parallel-cancel-data");
   const startedChildren = [];
-  const model = await startScriptedModel((body) => {
+  let releaseSiblings = () => {};
+  const siblingsGate = new Promise((resolve) => {
+    releaseSiblings = resolve;
+  });
+  const model = await startScriptedModel(async (body) => {
     const user = lastUserText(body);
     if (user === "Launch ten") {
       return {
@@ -1740,6 +1744,7 @@ test("cancelling one subagent in a large parallel batch stops queued subagents",
           ],
         };
       }
+      await siblingsGate;
       return { content: `done ${user}` };
     }
     return { content: "ok" };
@@ -1757,6 +1762,74 @@ test("cancelling one subagent in a large parallel batch stops queued subagents",
     const toolMessages = session.messages.filter((message) => message.role === "tool");
     assert.equal(toolMessages.length, 10);
     assert.ok(toolMessages.some((message) => message.content.includes("Cancelled by the user before this tool ran.")));
+  } finally {
+    releaseSiblings();
+    await model.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("cancelling an approval inside a foreground subagent_send stops the parent turn", async () => {
+  const workspace = tempDir("subagent-send-cancel");
+  const dataDir = tempDir("subagent-send-cancel-data");
+  let spawnedId;
+  const model = await startScriptedModel((body) => {
+    const user = lastUserText(body);
+    if (user === "Start child") {
+      const toolResult = lastToolResult(body);
+      if (toolResult === undefined) {
+        return {
+          toolCalls: [
+            {
+              id: "sub-start",
+              name: "subagent",
+              arguments: JSON.stringify({ description: "Worker", prompt: "First step" }),
+            },
+          ],
+        };
+      }
+      return { content: "Child ready" };
+    }
+    if (user === "First step") {
+      return { content: "First done" };
+    }
+    if (user === "Follow up") {
+      return {
+        toolCalls: [
+          {
+            id: "sub-follow",
+            name: "subagent_send",
+            arguments: JSON.stringify({ subagent_id: spawnedId, prompt: "Second step" }),
+          },
+        ],
+      };
+    }
+    if (user === "Second step") {
+      return {
+        toolCalls: [
+          {
+            id: "write-follow",
+            name: "write_file",
+            arguments: JSON.stringify({ path: "b.txt", content: "y" }),
+          },
+        ],
+      };
+    }
+    return { content: "ok" };
+  });
+  try {
+    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = core.newSession(workspace);
+    const host = {
+      emit: async () => {},
+      requestPermission: async () => "cancelled",
+    };
+    assert.equal(await core.prompt(session, { text: "Start child" }, host, new AbortController().signal), "end_turn");
+    spawnedId = [...session.subagents.keys()][0];
+    assert.ok(spawnedId);
+    const stop = await core.prompt(session, { text: "Follow up" }, host, new AbortController().signal);
+    assert.equal(stop, "cancelled");
   } finally {
     await model.close();
     removeDir(workspace);

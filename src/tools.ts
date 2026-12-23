@@ -2137,13 +2137,17 @@ async function readWholeDecodedFile(
   offset: number,
   limit: number,
   contentBudget: number,
-): Promise<ToolResult> {
+  options?: { returnUndefinedOnUnknownEncoding?: boolean },
+): Promise<ToolResult | undefined> {
   const fullBuffer = await fs.promises.readFile(filePath);
   let fullText: string;
   let encodingLabel: string | undefined;
   let encodingNote = "";
   try {
-    const decoded = decodeTextBuffer(fullBuffer, display);
+    const decoded = decodeTextBuffer(fullBuffer, display, "read");
+    if (options?.returnUndefinedOnUnknownEncoding && decoded.convertedFrom === undefined) {
+      return undefined;
+    }
     fullText = decoded.text;
     encodingLabel = decoded.convertedFrom;
     if (encodingLabel !== undefined) {
@@ -2152,6 +2156,9 @@ async function readWholeDecodedFile(
   } catch (error) {
     if (error instanceof Error && error.message.endsWith("looks like a binary file.")) {
       throw error;
+    }
+    if (options?.returnUndefinedOnUnknownEncoding) {
+      return undefined;
     }
     fullText = fullBuffer.toString("utf8");
     encodingLabel = "unknown";
@@ -2432,14 +2439,14 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
           `${display} is a ${utf16Encoding} file larger than the ${Math.round(MAX_EDIT_FILE_BYTES / (1024 * 1024))} MB limit.`,
         );
       }
-      return await readWholeDecodedFile(
+      return (await readWholeDecodedFile(
         filePath,
         display,
         headerPathForBom,
         requestedOffset ?? 1,
         requestedLimit ?? DEFAULT_READ_LINES,
         contentBudgetForBom,
-      );
+      ))!;
     }
   }
   const fileKey = NodeCrypto.createHash("sha256").update(JSON.stringify([filePath, stat.dev, stat.ino, stat.size, stat.mtimeMs])).digest("hex");
@@ -2449,6 +2456,8 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   let continuedLine = false;
   let cursorTarget: number | undefined;
   let cursorLimit: number | undefined;
+  let cursorInvalidUtf8 = false;
+  let cursorCheckedUnknownEncoding = false;
   if (cursorArg !== undefined) {
     const invalidCursor = (): ToolInputError => new ToolInputError(
       "Invalid read_file cursor. Copy the complete cursor from the previous result and try again, or restart without a cursor.",
@@ -2467,7 +2476,9 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
         !Number.isSafeInteger(cursor.lines) || (cursor.lines as number) < 0 || (cursor.lines as number) >= Number.MAX_SAFE_INTEGER ||
         typeof cursor.cr !== "boolean" || typeof cursor.open !== "boolean" ||
         !Number.isSafeInteger(cursor.target) || (cursor.target as number) < 1 ||
-        !Number.isSafeInteger(cursor.limit) || (cursor.limit as number) < 1 || (cursor.limit as number) > MAX_READ_LINES) {
+        !Number.isSafeInteger(cursor.limit) || (cursor.limit as number) < 1 || (cursor.limit as number) > MAX_READ_LINES ||
+        (cursor.invalidUtf8 !== undefined && typeof cursor.invalidUtf8 !== "boolean") ||
+        (cursor.unknownEncoding !== undefined && typeof cursor.unknownEncoding !== "boolean")) {
       throw invalidCursor();
     }
     if (cursor.file !== fileKey) {
@@ -2482,6 +2493,8 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     continuedLine = cursor.open;
     cursorTarget = cursor.target as number;
     cursorLimit = cursor.limit as number;
+    cursorCheckedUnknownEncoding = cursor.unknownEncoding === true;
+    cursorInvalidUtf8 = cursor.invalidUtf8 === true || cursorCheckedUnknownEncoding;
   }
   const target = requestedOffset ?? cursorTarget ?? 1;
   const limit = requestedLimit ?? cursorLimit ?? DEFAULT_READ_LINES;
@@ -2515,8 +2528,27 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   let stoppedEarly = false;
   let scanLimitReached = false;
   let outputLimitReached = false;
-  let sawInvalidUtf8 = false;
+  let sawInvalidUtf8 = cursorInvalidUtf8;
+  let checkedUnknownEncoding = cursorCheckedUnknownEncoding;
   let position = startPosition;
+  const maybeDecodeLegacyFile = async (): Promise<ToolResult | undefined> => {
+    if (checkedUnknownEncoding || cursorArg !== undefined || !stat.isFile() || stat.size > MAX_EDIT_FILE_BYTES) {
+      return undefined;
+    }
+    const decodedResult = await readWholeDecodedFile(
+      filePath,
+      display,
+      headerPath,
+      target,
+      limit,
+      contentBudget,
+      { returnUndefinedOnUnknownEncoding: true },
+    );
+    if (decodedResult === undefined) {
+      checkedUnknownEncoding = true;
+    }
+    return decodedResult;
+  };
   let bytesScanned = 0;
 
   const inWindow = (): boolean => totalLines + 1 >= offset && totalLines + 1 <= windowEnd;
@@ -2603,8 +2635,9 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
         if (inWindow()) {
           if (!ensureSelectedLine()) break;
           if (!sawInvalidUtf8 && !isChunkValidUtf8(bytes)) {
+            const legacyResult = await maybeDecodeLegacyFile();
+            if (legacyResult !== undefined) return legacyResult;
             sawInvalidUtf8 = true;
-            if (cursorArg === undefined && stat.isFile() && stat.size <= MAX_EDIT_FILE_BYTES) break;
           }
           const decoded = bytes.toString("utf8");
           const remaining = contentBudget - selectedChars;
@@ -2625,8 +2658,9 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
         } else {
           if (nextNul >= index && nextNul < safeEnd) throw new Error(`${display} looks like a binary file.`);
           if (!sawInvalidUtf8 && bytesScanned <= MAX_EDIT_FILE_BYTES && !isChunkValidUtf8(bytes)) {
+            const legacyResult = await maybeDecodeLegacyFile();
+            if (legacyResult !== undefined) return legacyResult;
             sawInvalidUtf8 = true;
-            if (cursorArg === undefined && stat.isFile() && stat.size <= MAX_EDIT_FILE_BYTES) break;
           }
           lineHasChars = true;
           position += safeEnd - index;
@@ -2634,22 +2668,16 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
         }
         if (safeEnd < lineEnd) break;
       }
-      if (sawInvalidUtf8 && cursorArg === undefined && stat.isFile() && stat.size <= MAX_EDIT_FILE_BYTES) {
-        break;
-      }
     }
   } finally {
     await handle.close();
-  }
-
-  if (sawInvalidUtf8 && cursorArg === undefined && stat.isFile() && stat.size <= MAX_EDIT_FILE_BYTES) {
-    return await readWholeDecodedFile(filePath, display, headerPath, target, limit, contentBudget);
   }
 
   const hasMore = outputLimitReached || scanLimitReached;
   const nextCursor = hasMore ? Buffer.from(JSON.stringify({
     v: 1, file: fileKey, position, lines: totalLines, cr: pendingCR, open: lineHasChars,
     target, limit,
+    ...(checkedUnknownEncoding ? { unknownEncoding: true } : sawInvalidUtf8 ? { invalidUtf8: true } : {}),
   })).toString("base64url") : undefined;
   if (hasMore && current !== undefined) {
     selected.push({ lineNumber: current.lineNumber, text: current.parts.join(""), clipped: true });
@@ -2662,6 +2690,11 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     : `stopped after scanning ${bytesScanned} bytes`;
   const continuation = nextCursor === undefined ? "" :
     ` To continue, call read_file with ${JSON.stringify({ path: continuationPath, cursor: nextCursor })}.`;
+  const encodingNote = checkedUnknownEncoding
+    ? "; contains non-UTF-8 bytes (encoding could not be identified; editing will be refused)"
+    : sawInvalidUtf8
+      ? "; contains non-UTF-8 bytes"
+      : "";
   const extra = hasMore ? {
     linesTruncated: true,
     bytesScanned,
@@ -2678,11 +2711,19 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
       stat.size <= MAX_LINE_COUNT_FILE_BYTES &&
       languageForFile(filePath) !== null;
     const outlineHint = canOutline ? "; use outline: true to list declarations" : "";
-    const output = `${headerPath}: ${reason}${location}${outlineHint}.${continuation}`;
+    const output = `${headerPath}: ${reason}${location}${encodingNote}${outlineHint}.${continuation}`;
     return {
       output,
       isError: false,
-      rawOutput: { path: filePath, lines: null, offset, ...extra, type: "text", text: output },
+      rawOutput: {
+        path: filePath,
+        lines: null,
+        offset,
+        ...extra,
+        ...(sawInvalidUtf8 ? { encoding: "unknown" } : {}),
+        type: "text",
+        text: output,
+      },
     };
   }
   if (totalLines === 0 && selected.length === 0) {
@@ -2698,11 +2739,17 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     };
   }
   if (offset > totalLines && selected.length === 0) {
-    const output = `${display} has ${totalLines} lines; offset ${target} is past the end.`;
+    const output = `${display} has ${totalLines} lines${encodingNote}; offset ${target} is past the end.`;
     return {
       output,
       isError: false,
-      rawOutput: { path: filePath, lines: totalLines, type: "text", text: output },
+      rawOutput: {
+        path: filePath,
+        lines: totalLines,
+        ...(sawInvalidUtf8 ? { encoding: "unknown" } : {}),
+        type: "text",
+        text: output,
+      },
     };
   }
   const lastShown = selected.at(-1)?.lineNumber ?? offset - 1;
@@ -2713,7 +2760,6 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   const chunks = selected.map((line) =>
     `${String(line.lineNumber).padStart(width, " ")} | ${line.text}${line.clipped ? ` … (${continuationLabel})` : ""}`);
   const resume = continuedLine && offset === completeLines + 1 ? `; resumed line ${offset}` : "";
-  const encodingNote = sawInvalidUtf8 ? "; contains non-UTF-8 bytes" : "";
   const showOutlineHint =
     !stoppedEarly &&
     !sawInvalidUtf8 &&

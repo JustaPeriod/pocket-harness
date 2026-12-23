@@ -422,14 +422,14 @@ test("failed media compaction commits restore state before the prompt's final sa
       session.archivedMessages = [{ role: "assistant", content: "Older archive" }];
       session.historySummary = "Previously saved summary.";
       core.persistSession(session);
-      const realSave = store.save.bind(store);
+      const realSave = store.saveAsync.bind(store);
       let failed = false;
-      store.save = (stored) => {
+      store.saveAsync = async (stored, ...rest) => {
         if (!failed && stored.historySummary === "A complete summary.") {
           failed = true;
           throw new Error("simulated transient commit failure");
         }
-        return realSave(stored);
+        return realSave(stored, ...rest);
       };
       const events = [];
       const host = { emit: async (event) => { events.push(event); }, requestPermission: async () => "allow" };
@@ -973,9 +973,9 @@ test("manual /compact restores text-only live state on commit save failure", asy
     session.archivedMessages = [{ role: "assistant", content: "Old archive" }];
     session.historySummary = "Old summary.";
     core.persistSession(session);
-    const originalPersist = core.persistSession.bind(core);
     let persistCalls = 0;
-    core.persistSession = () => {
+    const originalPersistAsync = core.persistSessionAsync.bind(core);
+    core.persistSessionAsync = async () => {
       persistCalls += 1;
       throw new Error("disk full during compact");
     };
@@ -998,7 +998,7 @@ test("manual /compact restores text-only live state on commit save failure", asy
     assert.deepEqual(session.messages, originalMessages);
     assert.deepEqual(session.archivedMessages, [{ role: "assistant", content: "Old archive" }]);
 
-    core.persistSession = originalPersist;
+    core.persistSessionAsync = originalPersistAsync;
     core.persistSession(session);
     const saved = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
     assert.equal(saved.historySummary, "Old summary.");
@@ -1046,11 +1046,12 @@ test("media /compact recovers or avoids orphan compaction_started when the secon
       core.persistSession(session);
       const originalPersist = core.persistSession.bind(core);
       let saveCount = 0;
-      core.persistSession = (...args) => {
+      const originalPersistAsync = core.persistSessionAsync.bind(core);
+      core.persistSessionAsync = async (...args) => {
         saveCount += 1;
         if (mode === "transient" && saveCount === 2) throw new Error("transient event save error");
         if (mode === "persistent" && saveCount >= 2) throw new Error("persistent event save error");
-        return originalPersist(...args);
+        return originalPersistAsync(...args);
       };
       let injectedTitleSave = false;
       const host = {
@@ -1086,7 +1087,7 @@ test("media /compact recovers or avoids orphan compaction_started when the secon
         assert.equal(saved.transcript.some((e) => e.event?.type === "compaction_completed"), false);
         assert.equal(saveCount, 3);
       }
-      core.persistSession = originalPersist;
+      core.persistSessionAsync = originalPersistAsync;
     }
   } finally {
     await new Promise((resolve) => server.close(resolve));

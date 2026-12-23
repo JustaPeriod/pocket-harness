@@ -1517,7 +1517,7 @@ export class HarnessCore {
     try {
       await this.ensureExtensionsLoaded(session, host, signal);
     } catch (error) {
-      if (promptCancelled()) return "cancelled";
+      if (promptCancelled() || error instanceof CancelledWithOutputError) return "cancelled";
       throw error;
     }
     if (promptCancelled()) return "cancelled";
@@ -3361,7 +3361,7 @@ export class HarnessCore {
           return;
         }
         if (outcome === "cancelled" || signal.aborted) {
-          throw abortError();
+          throw new CancelledWithOutputError("Cancelled by the user.");
         }
         if (outcome !== "allow") {
           host.debug?.("Skipped workspace plugins and hooks because permission was denied.");
@@ -4228,7 +4228,7 @@ export class HarnessCore {
         status: "failed",
         content: textUpdate("Permission request cancelled."),
       });
-      throw abortError();
+      throw new CancelledWithOutputError("Error: Cancelled by the user before this tool ran.");
     }
     if (outcome !== "allow") {
       await host.emit({
@@ -5222,6 +5222,15 @@ export class HarnessCore {
     }
     const finalStatus = entry.status as SubagentRunStatus;
     if (finalStatus === "cancelled") {
+      if (!entry.cancelRequested) {
+        await host.emit({
+          type: "tool_call_update",
+          toolCallId: call.id,
+          status: "failed",
+          content: textUpdate("Cancelled."),
+        });
+        throw new CancelledWithOutputError("Error: Subagent was cancelled.");
+      }
       return { output: "Error: Subagent was cancelled.", status: "failed" };
     }
     if (finalStatus === "failed") {
@@ -5313,6 +5322,9 @@ export class HarnessCore {
         isFollowUp: false,
       });
     } catch (error) {
+      if (error instanceof CancelledWithOutputError) {
+        throw error;
+      }
       if (signal.aborted) {
         const detailedAbort =
           isAbortError(error) && error.message.length > 0 && error.message !== "Aborted";
@@ -5437,6 +5449,9 @@ export class HarnessCore {
         isFollowUp: true,
       });
     } catch (error) {
+      if (error instanceof CancelledWithOutputError) {
+        throw error;
+      }
       if (signal.aborted) {
         const detailedAbort =
           isAbortError(error) && error.message.length > 0 && error.message !== "Aborted";

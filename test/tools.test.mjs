@@ -774,14 +774,14 @@ test("run_snippet runs multi-line scripts outside the workspace, enforces permis
 
     // System prompt mentions run_snippet, available languages, and reuse guidance unless disabled (both default and override)
     const promptWithTool = buildSystemPrompt(workspace);
-    assert.match(promptWithTool, /run_snippet runs one-off multi-line code snippets/);
+    assert.match(promptWithTool, /use run_snippet for multi-line snippets/);
     assert.match(promptWithTool, /available languages:.*node/);
     assert.match(promptWithTool, /write a normal file and run it via path/);
     const overridePrompt = buildSystemPrompt(workspace, { mode: "override", text: "Custom base." });
     assert.match(overridePrompt, /One-off snippet or reusable script runner \(run_snippet\):.*node/);
     assert.match(overridePrompt, /pass path for reusable scripts/);
     const promptWithoutTool = buildSystemPrompt(workspace, undefined, { disabledTools: ["run_snippet"] });
-    assert.doesNotMatch(promptWithoutTool, /run_snippet runs one-off multi-line code snippets/);
+    assert.doesNotMatch(promptWithoutTool, /run_snippet/);
   } finally {
     removeDir(root);
     removeDir(dataDir);

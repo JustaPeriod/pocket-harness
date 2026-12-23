@@ -350,7 +350,7 @@ test("post-compaction system prompt re-injects live todos and background shell j
     assert.match(trailingLiveState.content, /Current todo list:/);
     assert.match(trailingLiveState.content, /- \[in_progress\] \(high\) Finish merge/);
     assert.match(trailingLiveState.content, /Background shell jobs:/);
-    assert.match(trailingLiveState.content, new RegExp(`- ${startedJob.id} \\[completed, exit 0\\]:`));
+    assert.match(trailingLiveState.content, new RegExp(`- ${startedJob.id} \\[completed, exit 0, unread\\]:`));
 
     session.todos = [{ content: "Finish merge", status: "completed", priority: "high" }];
     await core.prompt(session, { text: "Third question" }, host, signal);
@@ -649,9 +649,11 @@ test("loaded skills are tracked, re-injected after compaction, persisted, and sh
     assert.equal(await core.prompt(session, { text: "After compact" }, host, signal), "end_turn");
     const afterCompactTrailing = calls.at(-1).messages.at(-1);
     assert.equal(afterCompactTrailing.role, "system");
-    assert.match(
-      afterCompactTrailing.content,
-      /Repository instructions reminder: continue following the AGENTS\.md instructions from the opening system prompt \(AGENTS\.md\)\./,
+    const agentsPath = fs.realpathSync.native(path.join(workspace, "AGENTS.md"));
+    assert.ok(
+      afterCompactTrailing.content.includes(
+        `Repository instructions reminder: continue following the AGENTS.md instructions from the opening system prompt (${agentsPath}).`,
+      ),
     );
     assert.match(
       afterCompactTrailing.content,
