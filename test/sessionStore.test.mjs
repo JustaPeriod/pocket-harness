@@ -1356,3 +1356,31 @@ test("PH-11: snapshots flush by default, journal writes retry transient EBUSY lo
     removeDir(dataDir);
   }
 });
+
+test("saving does not serialize earlier tool output again", async () => {
+  const dataDir = tempDir("store-tool-output");
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false, journalMaxRecords: 100 });
+    let serialized = 0;
+    const rawOutput = { toJSON: () => { serialized += 1; return { output: "tool output" }; } };
+    const session = makeSession("ph_tool_output", {
+      messages: [{ role: "user", content: "hello" }],
+      transcript: [{ id: "t1", role: "event", text: "", event: { type: "tool_call_update", toolCallId: "c1", status: "completed", rawOutput } }],
+    });
+    await store.saveAsync(session);
+    const afterFirstSave = serialized;
+    for (let turn = 0; turn < 3; turn++) {
+      session.transcript.push({ id: `a${turn}`, role: "assistant", text: `answer ${turn}` });
+      await store.saveAsync(session);
+    }
+    assert.equal(serialized, afterFirstSave);
+    // Entries are replaced, never edited, and a replacement must still be saved.
+    session.transcript[0] = { ...session.transcript[0], event: { ...session.transcript[0].event, rawOutput: { output: "replaced" } } };
+    await store.saveAsync(session);
+    const reloaded = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    assert.deepEqual(reloaded.transcript[0].event.rawOutput, { output: "replaced" });
+    assert.equal(reloaded.transcript.length, 4);
+  } finally {
+    removeDir(dataDir);
+  }
+});
