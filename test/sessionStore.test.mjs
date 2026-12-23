@@ -1356,3 +1356,49 @@ test("PH-11: snapshots flush by default, journal writes retry transient EBUSY lo
     removeDir(dataDir);
   }
 });
+
+test("saving does not serialize earlier tool output again", async () => {
+  const dataDir = tempDir("store-tool-output");
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false, journalMaxRecords: 100 });
+    let serialized = 0;
+    const rawOutput = { toJSON: () => { serialized += 1; return { output: "tool output" }; } };
+    let subagentSerialized = 0;
+    const subagentRawOutput = { toJSON: () => { subagentSerialized += 1; return { output: "subagent output" }; } };
+    const session = makeSession("ph_tool_output", {
+      messages: [{ role: "user", content: "hello" }],
+      transcript: [
+        { id: "t1", role: "event", text: "", event: { type: "tool_call_update", toolCallId: "c1", status: "completed", rawOutput } },
+        {
+          id: "t2",
+          role: "event",
+          text: "",
+          event: {
+            type: "subagent_event",
+            sessionId: "s1",
+            event: { type: "tool_call_update", toolCallId: "c2", status: "completed", rawOutput: subagentRawOutput },
+          },
+        },
+      ],
+    });
+    await store.saveAsync(session);
+    const snapshotText = fs.readFileSync(path.join(dataDir, "sessions", "ph_tool_output.json"), "utf8");
+    assert.equal(snapshotText.includes("\n"), false, "snapshot should be written as compact single-line JSON");
+    const afterFirstSave = serialized;
+    const afterFirstSubagentSave = subagentSerialized;
+    for (let turn = 0; turn < 3; turn++) {
+      session.transcript.push({ id: `a${turn}`, role: "assistant", text: `answer ${turn}` });
+      await store.saveAsync(session);
+    }
+    assert.equal(serialized, afterFirstSave);
+    assert.equal(subagentSerialized, afterFirstSubagentSave);
+    // Entries are replaced, never edited, and a replacement must still be saved.
+    session.transcript[0] = { ...session.transcript[0], event: { ...session.transcript[0].event, rawOutput: { output: "replaced" } } };
+    await store.saveAsync(session);
+    const reloaded = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    assert.deepEqual(reloaded.transcript[0].event.rawOutput, { output: "replaced" });
+    assert.equal(reloaded.transcript.length, 5);
+  } finally {
+    removeDir(dataDir);
+  }
+});

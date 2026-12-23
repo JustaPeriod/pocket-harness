@@ -963,6 +963,17 @@ function matchesPrimitiveSnapshot(value: unknown, snapshot: PrimitiveItemSnapsho
   );
 }
 
+// Tool events (including forwarded subagent events) hold most of a long transcript's bytes. They
+// are cloned when recorded and replaced, never edited, so a fingerprint stays valid for as long as
+// the entry object exists.
+const toolEventFingerprints = new WeakMap<object, string>();
+
+function isToolEvent(item: unknown): item is object {
+  if (item === null || typeof item !== "object") return false;
+  const type = (item as { event?: { type?: unknown } }).event?.type;
+  return type === "tool_call" || type === "tool_call_update" || type === "subagent_event";
+}
+
 function fingerprintsFor(
   items: readonly unknown[],
   largeStrings: LargeStringFingerprintCache,
@@ -976,6 +987,13 @@ function fingerprintsFor(
     if (matchesPrimitiveSnapshot(item, previous)) {
       fingerprints[index] = previous!.fingerprint;
       snapshots[index] = previous;
+    } else if (isToolEvent(item)) {
+      let fingerprint = toolEventFingerprints.get(item);
+      if (fingerprint === undefined) {
+        fingerprint = itemFingerprint(item, largeStrings);
+        toolEventFingerprints.set(item, fingerprint);
+      }
+      fingerprints[index] = fingerprint;
     } else {
       const fingerprint = itemFingerprint(item, largeStrings);
       fingerprints[index] = fingerprint;
@@ -1418,7 +1436,7 @@ function writeSnapshotAtomic(
 ): void {
   if (ensureDir) fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tempPath = `${filePath}.${process.pid}.${Date.now().toString(36)}.tmp`;
-  const text = JSON.stringify({ ...session, [SNAPSHOT_GENERATION_KEY]: generation }, null, 2);
+  const text = JSON.stringify({ ...session, [SNAPSHOT_GENERATION_KEY]: generation });
   let renamed = false;
   try {
     if (fsync) {
@@ -3335,7 +3353,7 @@ export class SessionStore {
         if (hasMedia) attachmentsStaged = true;
         const stored = hasMedia ? await this.prepareAttachmentsAsync(id, snapshotSession, true) : snapshotSession;
         const fingerprints = computeFingerprints(snapshotSession, this.largeStrings);
-        const snapshotText = JSON.stringify({ ...stored, [SNAPSHOT_GENERATION_KEY]: generation }, null, 2);
+        const snapshotText = JSON.stringify({ ...stored, [SNAPSHOT_GENERATION_KEY]: generation });
         try {
           await fs.promises.unlink(journalPath);
         } catch (error) {
@@ -3437,7 +3455,7 @@ export class SessionStore {
               stored = snapshotSession;
             }
           }
-          const snapshotText = JSON.stringify({ ...stored, [SNAPSHOT_GENERATION_KEY]: nextGeneration }, null, 2);
+          const snapshotText = JSON.stringify({ ...stored, [SNAPSHOT_GENERATION_KEY]: nextGeneration });
           await writeSnapshotAtomicAsync(snapshotPath, snapshotText, this.snapshotFsync, false);
           generation = nextGeneration;
           committedRecords = 0;
