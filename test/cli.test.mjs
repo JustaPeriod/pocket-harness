@@ -428,9 +428,9 @@ test("CLI lists and resumes sessions, attaches images, and declines questions wi
 
     const { SessionStore } = await import("../dist/sessionStore.js");
     const store = new SessionStore(dataDir);
-    const archivedSession = store.load(sessionId);
+    const archivedSession = await store.loadAsync(sessionId);
     archivedSession.archived = true;
-    store.save(archivedSession);
+    await store.saveAsync(archivedSession);
 
     const defaultList = await runCli(["sessions"], env);
     assert.equal(defaultList.code, 0, defaultList.stderr);

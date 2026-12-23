@@ -110,7 +110,7 @@ test("provider context overflow compacts harder and retries once", async () => {
       debug: false,
     };
     const core = new HarnessCore(config, new SessionStore(dataDir));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const events = [];
     const host = {
       async emit(event) {

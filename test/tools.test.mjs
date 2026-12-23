@@ -47,7 +47,7 @@ function contextFor(workspace, config, signal = new AbortController().signal) {
   return { workspace, config, signal };
 }
 
-test("workspace confines paths and follows extra roots and symlinks", () => {
+test("workspace confines paths and follows extra roots and symlinks", async () => {
   const root = tempDir("ws");
   const outside = tempDir("outside");
   try {
@@ -94,7 +94,7 @@ test("workspace confines paths and follows extra roots and symlinks", () => {
   }
 });
 
-test("workspace resolution rejects a nested additional root replaced with an outside link", () => {
+test("workspace resolution rejects a nested additional root replaced with an outside link", async () => {
   const root = tempDir("ws-base");
   const outside = tempDir("ws-outside");
   try {
@@ -127,7 +127,7 @@ test("workspace resolution rejects a nested additional root replaced with an out
   }
 });
 
-test("ask_user describes as a permission-free form tool and validates input", () => {
+test("ask_user describes as a permission-free form tool and validates input", async () => {
   const root = tempDir("ask");
   try {
     const workspace = new Workspace(root);

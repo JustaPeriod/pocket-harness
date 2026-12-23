@@ -132,7 +132,7 @@ test("ask_user returns an unavailable error for a CLI host without form support 
       debug: false,
     };
     const core = new HarnessCore(config, new SessionStore(dataDir));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const events = [];
     let permissionCalls = 0;
     const host = {
@@ -203,7 +203,7 @@ async function runAskUserScenario(toolArgs, elicitResponse) {
       debug: false,
     };
     const core = new HarnessCore(config, new SessionStore(dataDir));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const elicitRequests = [];
     const host = {
       async emit() {},

@@ -72,7 +72,7 @@ test("incomplete and refused model outputs never run tools or poison the next re
             responsesPreviousResponseId: true, reasoningEffort: "off", autoCompact: false,
             requestTimeoutMs: 5000, shellTimeoutMs: 5000, dataDir, debug: false };
           const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-          const session = core.newSession(workspace);
+          const session = await core.newSession(workspace);
           const events = [];
           const host = { emit: async (event) => events.push(event), requestPermission: async () => "allow" };
           const signal = new AbortController().signal;
@@ -139,7 +139,7 @@ test("streamed truncation before a tool name returns a stop reason without execu
             return;
           }
           const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-          const session = core.newSession(workspace);
+          const session = await core.newSession(workspace);
           const events = [];
           const host = { emit: async (event) => events.push(event), requestPermission: async () => "allow" };
           assert.equal(await core.prompt(session, { text: "Do work" }, host, signal), finish === "length" ? "max_tokens" : "refusal");
@@ -152,16 +152,16 @@ test("streamed truncation before a tool name returns a stop reason without execu
   }
 });
 
-test("complete corrupt journal records are reported without rewriting any history", () => {
+test("complete corrupt journal records are reported without rewriting any history", async () => {
   const dataDir = tempDir();
   try {
     const now = new Date().toISOString();
     const session = { id: "journal", cwd: dataDir, createdAt: now, updatedAt: now, messages: [], transcript: [] };
     const store = new SessionStore(dataDir, { snapshotFsync: false });
-    store.save(session);
+    await store.saveAsync(session);
     for (const content of ["one", "two", "three"]) {
       session.messages.push({ role: "user", content });
-      store.save(session);
+      await store.saveAsync(session);
     }
     const journal = path.join(dataDir, "sessions", "journal.jsonl");
     const lines = fs.readFileSync(journal, "utf8").trimEnd().split("\n");
@@ -175,15 +175,15 @@ test("complete corrupt journal records are reported without rewriting any histor
     ]) {
       const contents = [lines[0], bad, lines[2], ""].join("\n");
       fs.writeFileSync(journal, contents);
-      assert.throws(() => new SessionStore(dataDir, { snapshotFsync: false }).load("journal"), /journal is corrupt/);
+      await assert.rejects(async () => await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync("journal"), /journal is corrupt/);
       assert.equal(fs.readFileSync(journal, "utf8"), contents);
     }
     fs.writeFileSync(journal, `${lines.join("\n")}\n{"partial"`);
-    assert.deepEqual(new SessionStore(dataDir, { snapshotFsync: false }).load("journal").messages.map((message) => message.content), ["one", "two", "three"]);
+    assert.deepEqual((await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync("journal")).messages.map((message) => message.content), ["one", "two", "three"]);
   } finally { removeDir(dataDir); }
 });
 
-test("large values remain distinguishable across metadata and content saves", () => {
+test("large values remain distinguishable across metadata and content saves", async () => {
   const dataDir = tempDir();
   try {
     const now = new Date().toISOString();
@@ -192,16 +192,16 @@ test("large values remain distinguishable across metadata and content saves", ()
     const part = { type: "file", mimeType: "application/pdf", filename: "x.pdf", uri: "file:///x.pdf", data: first };
     const session = { id: "media", cwd: dataDir, createdAt: now, updatedAt: now, messages: [{ role: "user", content: [part] }], transcript: [] };
     const store = new SessionStore(dataDir, { snapshotFsync: false });
-    store.save(session);
+    await store.saveAsync(session);
     session.title = "new title";
-    store.save(session);
+    await store.saveAsync(session);
     part.data = second;
-    store.save(session);
-    assert.equal(new SessionStore(dataDir, { snapshotFsync: false }).load("media").messages[0].content[0].data, second);
+    await store.saveAsync(session);
+    assert.equal((await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync("media")).messages[0].content[0].data, second);
   } finally { removeDir(dataDir); }
 });
 
-test("context estimates include replayed reasoning and multipart tool calls", () => {
+test("context estimates include replayed reasoning and multipart tool calls", async () => {
   const base = { role: "assistant", content: [{ type: "text", text: "hello" }] };
   const reasoning = { ...base, reasoning_items: [{ type: "reasoning", summary: [{ type: "summary_text", text: "x".repeat(40_000) }] }] };
   assert.ok(estimateMessageTokens(reasoning) >= estimateMessageTokens(base) + 10_000);

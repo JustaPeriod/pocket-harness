@@ -42,7 +42,7 @@ function makeConfig(overrides = {}) {
   };
 }
 
-test("compaction effort resolves explicit, inherited, high default, and per-model clamping", () => {
+test("compaction effort resolves explicit, inherited, high default, and per-model clamping", async () => {
   assert.equal(
     resolveCompactionEffort({
       setting: "off",
@@ -132,7 +132,7 @@ test("compaction effort resolves explicit, inherited, high default, and per-mode
   );
 });
 
-test("compaction model candidates use override, roles, @aliases, availability, and largest window", () => {
+test("compaction model candidates use override, roles, @aliases, availability, and largest window", async () => {
   const catalog = [
     { id: "active/model", name: "Active", contextLength: 128_000 },
     { id: "cheap/model", name: "Cheap", contextLength: 64_000 },
@@ -368,8 +368,8 @@ function makeHost(events) {
   };
 }
 
-function prepareSession(core, overrides = {}) {
-  const session = core.newSession(overrides.workspace);
+async function prepareSession(core, overrides = {}) {
+  const session = await core.newSession(overrides.workspace);
   session.contextWindow = 100_000;
   session.maxOutputTokens = 8192;
   session.reasoningEffort = overrides.reasoningEffort ?? "high";
@@ -393,7 +393,7 @@ test("compaction uses per-model compactionModel and session effort without chang
     });
     const catalog = new ModelCatalog(config, () => {});
     const core = new HarnessCore(config, new SessionStore(dataDir), catalog);
-    const session = prepareSession(core, { workspace });
+    const session = await prepareSession(core, { workspace });
     const events = [];
     const stop = await core.prompt(
       session,
@@ -417,7 +417,7 @@ test("compaction uses per-model compactionModel and session effort without chang
       compactionEffort: "off",
     });
     const offCore = new HarnessCore(offConfig, new SessionStore(dataDir), new ModelCatalog(offConfig, () => {}));
-    const offSession = prepareSession(offCore, { workspace });
+    const offSession = await prepareSession(offCore, { workspace });
     const offEvents = [];
     await offCore.prompt(
       offSession,
@@ -440,7 +440,7 @@ test("compaction uses per-model compactionModel and session effort without chang
       new SessionStore(dataDir),
       new ModelCatalog(limitedConfig, () => {}),
     );
-    const limitedSession = prepareSession(limitedCore, { workspace });
+    const limitedSession = await prepareSession(limitedCore, { workspace });
     const limitedEvents = [];
     await limitedCore.prompt(
       limitedSession,
@@ -471,7 +471,7 @@ test("compaction falls back to the next candidate when a configured model is una
       compactionEffort: "inherit",
     });
     const core = new HarnessCore(config, new SessionStore(dataDir), new ModelCatalog(config, () => {}));
-    const session = prepareSession(core, { workspace });
+    const session = await prepareSession(core, { workspace });
     const events = [];
     const stop = await core.prompt(
       session,
@@ -507,7 +507,7 @@ test("compaction output cap is remembered per compaction model and cleared on ac
       compactionEffort: "inherit",
     });
     const core = new HarnessCore(config, new SessionStore(dataDir), new ModelCatalog(config, () => {}));
-    const session = prepareSession(core, { workspace });
+    const session = await prepareSession(core, { workspace });
     const events = [];
     const signal = new AbortController().signal;
     await core.prompt(session, { text: "/compact" }, makeHost(events), signal);
@@ -539,7 +539,7 @@ test("compaction output cap is remembered per compaction model and cleared on ac
 
     const lastUsage = [...events].reverse().find((event) => event.type === "usage_update");
     assert.ok(lastUsage);
-    const reloaded = core.loadSession(session.id);
+    const reloaded = await core.loadSessionAsync(session.id);
     assert.equal(reloaded.contextUsedTokens, lastUsage.used);
   } finally {
     await model.close();
@@ -555,19 +555,19 @@ test("manual compaction persists updated post-compaction contextUsedTokens", asy
   try {
     const config = makeConfig({ baseUrl: model.baseUrl, dataDir });
     const core = new HarnessCore(config, new SessionStore(dataDir));
-    const session = prepareSession(core, { workspace });
+    const session = await prepareSession(core, { workspace });
     session.messages = Array.from({ length: 12 }, (_, index) => ({
       role: index % 2 === 0 ? "user" : "assistant",
       content: `Turn ${index} ${"detail ".repeat(120)}`,
     }));
     session.contextUsedTokens = 99_999;
-    core.persistSession(session);
+    await core.persistSessionAsync(session);
     const events = [];
     await core.prompt(session, { text: "/compact" }, makeHost(events), new AbortController().signal);
     const usageEvent = [...events].reverse().find((event) => event.type === "usage_update");
     assert.ok(usageEvent);
     assert.ok(usageEvent.used < 99_999);
-    const reloaded = core.loadSession(session.id);
+    const reloaded = await core.loadSessionAsync(session.id);
     assert.equal(reloaded.contextUsedTokens, usageEvent.used);
   } finally {
     await model.close();

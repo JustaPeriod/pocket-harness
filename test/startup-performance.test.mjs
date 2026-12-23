@@ -9,7 +9,7 @@ import { loadConfig } from "../dist/config.js";
 import { buildSystemPrompt } from "../dist/prompt.js";
 import { Workspace } from "../dist/workspace.js";
 
-test("instruction diagnostics count scanned directories without changing the prompt", () => {
+test("instruction diagnostics count scanned directories without changing the prompt", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-discovery-"));
   try {
     fs.mkdirSync(path.join(root, "a", "nested"), { recursive: true });
@@ -32,7 +32,7 @@ test("instruction diagnostics count scanned directories without changing the pro
   }
 });
 
-test("instruction discovery does not scan nested directories at startup", () => {
+test("instruction discovery does not scan nested directories at startup", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-discovery-cap-"));
   try {
     for (let index = 0; index < 105; index++) {
@@ -51,15 +51,15 @@ test("instruction discovery does not scan nested directories at startup", () => 
   }
 });
 
-test("session setup reports a failed initial save and keeps the error", () => {
+test("session setup reports a failed initial save and keeps the error", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-setup-failure-"));
   try {
     const dataDir = path.join(root, "data");
     const workspace = path.join(root, "workspace");
     fs.mkdirSync(workspace);
     const config = { ...loadConfig({ noConfig: true }).config, debug: false, sessionsLog: true, dataDir };
-    const core = new HarnessCore(config, { save() { throw new Error("save failure"); } });
-    assert.throws(() => core.newSession(workspace), /save failure/u);
+    const core = new HarnessCore(config, { async saveAsync() { throw new Error("save failure"); } });
+    await assert.rejects(async () => await core.newSession(workspace), /save failure/u);
     const log = fs.readFileSync(path.join(dataDir, "sessions.log"), "utf8");
     assert.match(log, /session setup started roots=1/u);
     assert.match(log, /workspace setup duration_ms=\d+/u);
@@ -70,7 +70,7 @@ test("session setup reports a failed initial save and keeps the error", () => {
   }
 });
 
-test("newSession skips saving when persist is false and reuses discovered skills", () => {
+test("newSession skips saving when persist is false and reuses discovered skills", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-setup-skills-"));
   try {
     const dataDir = path.join(root, "data");
@@ -85,11 +85,11 @@ test("newSession skips saving when persist is false and reuses discovered skills
     const config = { ...loadConfig({ noConfig: true }).config, debug: false, dataDir };
     const core = new HarnessCore(config, { save() { saves += 1; } });
 
-    const deferred = core.newSession(workspace, [], undefined, { persist: false });
+    const deferred = await core.newSession(workspace, [], undefined, { persist: false });
     assert.equal(saves, 0);
     assert.ok(deferred.discoveredSkills?.some((skill) => skill.id === "fast-check"));
 
-    const disabled = core.newSession(workspace, [], undefined, {
+    const disabled = await core.newSession(workspace, [], undefined, {
       persist: false,
       disabledTools: ["skill"],
     });
@@ -284,7 +284,7 @@ test("ACP session/list caches realpath lookups per call and session/load coalesc
   const now = new Date().toISOString();
   for (let i = 0; i < 6; i++) {
     const id = `ph_list_${i}`;
-    store.save({
+    await store.saveAsync({
       id,
       cwd: i < 4 ? workspaceA : workspaceB,
       additionalDirectories: [],
@@ -298,7 +298,7 @@ test("ACP session/list caches realpath lookups per call and session/load coalesc
 
   // Save a session with unmerged adjacent delta events (as produced across save boundaries or older versions).
   const replayId = "ph_replay_coalesce";
-  store.save({
+  await store.saveAsync({
     id: replayId,
     cwd: workspaceA,
     additionalDirectories: [],

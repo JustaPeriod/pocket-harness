@@ -250,6 +250,8 @@ export interface AgentSession {
   cursors?: StoredCursor[];
   activeSubagents?: Set<AgentSession>;
   subagents?: Map<string, ManagedSubagent>;
+  loadingSubagents?: Map<string, Promise<ManagedSubagent | undefined>>;
+  imageReserveChain?: Promise<void>;
   storedSubagentsLoaded?: boolean;
   storedSubagentSummaries?: Map<string, SessionSummary>;
   undoneSubagentIds?: Set<string>;
@@ -757,12 +759,12 @@ export class HarnessCore {
     return cfg.sessionsLog ? (message) => writeSessionsLog(cfg.dataDir, message) : undefined;
   }
 
-  newSession(
+  async newSession(
     cwd: string,
     additionalDirectories: readonly string[] = [],
     clientSystemPrompt?: ClientSystemPrompt,
     options?: { disabledTools?: readonly string[]; fullAccess?: boolean; efficientMode?: boolean; subagentParentSessionId?: string; persist?: boolean; config?: HarnessConfig; configGeneration?: number },
-  ): AgentSession {
+  ): Promise<AgentSession> {
     const effectiveConfig = options?.config ?? this.config;
     const debug = this.performanceLogger(effectiveConfig);
     const started = performance.now();
@@ -835,7 +837,7 @@ export class HarnessCore {
       const saveStarted = performance.now();
       let saveStatus = "failed";
       try {
-        this.store.save(toStoredSession(session));
+        await this.store.saveAsync(toStoredSession(session));
         saveStatus = "completed";
       } finally {
         debug?.(`Performance: initial session save session=${session.id} status=${saveStatus} duration_ms=${Math.round(performance.now() - saveStarted)}`);
@@ -933,39 +935,20 @@ export class HarnessCore {
     };
   }
 
-  loadSession(
-    id: string,
-    cwd?: string,
-    additionalDirectories?: readonly string[],
-    clientSystemPrompt?: ClientSystemPrompt,
-    options?: { persist?: boolean; config?: HarnessConfig; configGeneration?: number },
-  ): AgentSession {
-    const stored = this.store.load(id);
-    const session = this.hydrateLoadedSession(
-      stored,
-      cwd,
-      additionalDirectories,
-      clientSystemPrompt,
-      options,
-    );
-    if (options?.persist !== false) this.persistSession(session);
-    return session;
-  }
-
   async loadSessionAsync(
     id: string,
     cwd?: string,
     additionalDirectories?: readonly string[],
     clientSystemPrompt?: ClientSystemPrompt,
-    options?: { persist?: boolean },
+    options?: { persist?: boolean; config?: HarnessConfig; configGeneration?: number },
   ): Promise<AgentSession> {
     if (options?.persist === false) {
       const stored = await this.store.loadAsync(id);
-      return this.hydrateLoadedSession(stored, cwd, additionalDirectories, clientSystemPrompt);
+      return this.hydrateLoadedSession(stored, cwd, additionalDirectories, clientSystemPrompt, options);
     }
     let session!: AgentSession;
     await this.store.updateAsync(id, (stored) => {
-      session = this.hydrateLoadedSession(stored, cwd, additionalDirectories, clientSystemPrompt);
+      session = this.hydrateLoadedSession(stored, cwd, additionalDirectories, clientSystemPrompt, options);
       session.updatedAt = new Date().toISOString();
       Object.assign(stored, toStoredSession(session));
       session.pendingTokenUsagePersist = false;
@@ -974,13 +957,13 @@ export class HarnessCore {
     return session;
   }
 
-  forkSession(
+  async forkSession(
     source: AgentSession,
     cwd?: string,
     additionalDirectories?: readonly string[],
     clientSystemPrompt?: ClientSystemPrompt,
     options?: { linkParent?: boolean; persist?: boolean },
-  ): AgentSession {
+  ): Promise<AgentSession> {
     const now = new Date().toISOString();
     const sourceCfg = this.configForSession(source);
     const fullAccess = source.fullAccess === true;
@@ -1074,21 +1057,10 @@ export class HarnessCore {
       deleted: false,
     };
     if (options?.persist !== false) {
-      this.store.save(toStoredSession(session));
+      await this.store.saveAsync(toStoredSession(session));
     }
-    if (options?.linkParent !== false) this.linkFork(source, session);
+    if (options?.linkParent !== false) await this.linkForkAsync(source, session);
     return session;
-  }
-
-  linkFork(source: AgentSession, forked: AgentSession): void {
-    const previous = source.childSessionIds;
-    source.childSessionIds = [...(previous ?? []), forked.id];
-    try {
-      this.persistSession(source);
-    } catch (error) {
-      source.childSessionIds = previous;
-      throw error;
-    }
   }
 
   async linkForkAsync(source: AgentSession, forked: AgentSession): Promise<void> {
@@ -1105,18 +1077,8 @@ export class HarnessCore {
     }
   }
 
-  branchSession(source: AgentSession, title?: string): AgentSession {
-    const branch = this.forkSession(source);
-    const requested = title?.trim();
-    if (requested !== undefined && requested.length > 0) {
-      branch.title = requested.length <= 100 ? requested : `${requested.slice(0, 97)}...`;
-      this.persistSession(branch);
-    }
-    return branch;
-  }
-
   async branchSessionAsync(source: AgentSession, title?: string): Promise<AgentSession> {
-    const branch = this.forkSession(source, undefined, undefined, undefined, {
+    const branch = await this.forkSession(source, undefined, undefined, undefined, {
       linkParent: false,
       persist: false,
     });
@@ -1134,28 +1096,19 @@ export class HarnessCore {
     return branch;
   }
 
-  persistSession(session: AgentSession, host?: AgentHost): void {
-    if (session.deleted === true) return;
-    try {
-      session.updatedAt = new Date().toISOString();
-      this.store.save(toStoredSession(session));
-      session.pendingTokenUsagePersist = false;
-    } catch (error) {
-      host?.debug?.(`Could not save session ${session.id}: ${errorMessage(error)}`);
-      throw error;
-    }
-  }
-
   async persistSessionAsync(
     session: AgentSession,
     host?: AgentHost,
     options?: { requireExisting?: boolean },
   ): Promise<void> {
     if (session.deleted === true) return;
+    const tokenUsageAtStart = session.tokenUsage;
     try {
       session.updatedAt = new Date().toISOString();
       await this.store.saveAsync(toStoredSession(session), options);
-      session.pendingTokenUsagePersist = false;
+      if (session.tokenUsage === tokenUsageAtStart) {
+        session.pendingTokenUsagePersist = false;
+      }
     } catch (error) {
       host?.debug?.(`Could not save session ${session.id}: ${errorMessage(error)}`);
       throw error;
@@ -1460,7 +1413,7 @@ export class HarnessCore {
       const commandText = userText.trim();
       if (commandText === "/undo") {
         const previousCursors = (session.cursors ?? []).map((cursor) => cursor.id);
-        const notice = this.undoSession(session, { persist: false });
+        const notice = await this.undoSession(session, { persist: false });
         const removedCursors = previousCursors.filter((id) => !session.cursors?.some((cursor) => cursor.id === id));
         await host.cursorsInvalidated?.(removedCursors);
         await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
@@ -1472,7 +1425,7 @@ export class HarnessCore {
       }
       if (commandText === "/redo") {
         const previousCursors = (session.cursors ?? []).map((cursor) => cursor.id);
-        const notice = this.redoSession(session, { persist: false });
+        const notice = await this.redoSession(session, { persist: false });
         const removedCursors = previousCursors.filter((id) => !session.cursors?.some((cursor) => cursor.id === id));
         await host.cursorsInvalidated?.(removedCursors);
         await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
@@ -1577,7 +1530,8 @@ export class HarnessCore {
         if (entry.event !== undefined && ["tool_call", "tool_call_update", "thought_delta", "compaction_started", "compaction_completed", "compaction_failed", "subagent_update", "subagent_event", "subagent_message"].includes(entry.event.type)) break;
       }
     }
-    this.pushUndoCheckpoint(session);
+    await this.pushUndoCheckpoint(session);
+    if (promptCancelled()) return "cancelled";
     if (session.title === undefined) {
       session.title = titleFromPrompt(originalUserText);
     }
@@ -2336,7 +2290,7 @@ export class HarnessCore {
         );
       }
     } catch (error) {
-      if (signal.aborted || session.deleted === true) {
+      if (signal.aborted || Boolean(session.deleted)) {
         stopReason = "cancelled";
       } else {
         throw error;
@@ -2392,17 +2346,10 @@ export class HarnessCore {
     session.tokenUsage = next;
     if (options?.persist === true && session.deleted !== true) {
       if ((session.activePrompts ?? 0) === 0) {
-        if (this.store.hasActiveAsyncOp(session.id)) {
-          void this.persistSessionAsync(session, options.host).catch(() => {
-            // Best-effort persistence for background usage updates.
-          });
-        } else {
-          try {
-            this.persistSession(session, options.host);
-          } catch {
-            // Best-effort persistence for background usage updates.
-          }
-        }
+        session.pendingTokenUsagePersist = true;
+        void this.persistSessionAsync(session, options.host).catch(() => {
+          // Best-effort persistence for background usage updates.
+        });
       } else {
         session.pendingTokenUsagePersist = true;
       }
@@ -3136,12 +3083,12 @@ export class HarnessCore {
         entry.controller?.abort();
         entry.controller = undefined;
         session.activeSubagents?.delete(entry.session);
-        this.persistSubagentState(session, entry);
+        void this.persistSubagentState(session, entry);
         this.resolveSubagentWaiters(entry);
       }
       this.cancelBackgroundWork(entry.session);
     }
-    this.deleteUndoneSubagents(session);
+    void this.deleteUndoneSubagents(session).catch(() => {});
   }
 
   private resolveMcpSamplingSession(
@@ -3542,11 +3489,11 @@ export class HarnessCore {
     this.resetPrecompute(session, true);
   }
 
-  private pushUndoCheckpoint(session: AgentSession): void {
+  private async pushUndoCheckpoint(session: AgentSession): Promise<void> {
     const stack = session.undoStack ?? (session.undoStack = []);
     stack.push(this.makeCheckpoint(session));
     if (stack.length > MAX_CHECKPOINTS) stack.shift();
-    this.deleteUndoneSubagents(session);
+    await this.deleteUndoneSubagents(session);
     session.redoStack = [];
   }
 
@@ -3576,14 +3523,14 @@ export class HarnessCore {
     await host.cursorCreated(cursor, invalidated.map((old) => old.id));
   }
 
-  cursorCheckpoint(session: AgentSession, cursorId: string): SessionCheckpoint {
+  async cursorCheckpoint(session: AgentSession, cursorId: string): Promise<SessionCheckpoint> {
     const cursor = session.cursors?.find((entry) => entry.id === cursorId);
     if (cursor === undefined || !session.transcript.some((entry) => entry.role === "user" && entry.id === cursor.messageId) ||
         (cursor.endAnchorMessageId !== undefined && !session.transcript.some((entry) => entry.role === "assistant" && entry.id === cursor.endAnchorMessageId))) {
       throw new HarnessError("Unknown or invalid session cursor.");
     }
     let checkpoint: unknown;
-    try { checkpoint = this.store.loadCursor(session.id, cursorId); }
+    try { checkpoint = await this.store.loadCursorAsync(session.id, cursorId); }
     catch { throw new HarnessError("Session cursor checkpoint is unavailable."); }
     if (!isPlainRecord(checkpoint) || !Array.isArray(checkpoint.messages) ||
         !Array.isArray(checkpoint.archivedMessages) || !Array.isArray(checkpoint.transcript)) {
@@ -3602,16 +3549,16 @@ export class HarnessCore {
     session.redoStack = [];
   }
 
-  rewindToCursor(
+  async rewindToCursor(
     session: AgentSession,
     cursorId: string,
     options?: { allowEndCursor?: boolean },
-  ): void {
+  ): Promise<void> {
     const targetCursor = session.cursors?.find((cursor) => cursor.id === cursorId);
     if (options?.allowEndCursor !== true && targetCursor?.endAnchorMessageId !== undefined) {
       throw new HarnessError("This cursor does not support rewind.");
     }
-    const checkpoint = this.cursorCheckpoint(session, cursorId);
+    const checkpoint = await this.cursorCheckpoint(session, cursorId);
     const oldCheckpoint = this.makeCheckpoint(session);
     const oldCursors = session.cursors ?? [];
     const oldProviderResponseState = session.providerResponseState;
@@ -3620,7 +3567,7 @@ export class HarnessCore {
     const index = oldCursors.findIndex((cursor) => cursor.id === cursorId);
     this.applyCursorCheckpoint(session, checkpoint, true);
     session.cursors = oldCursors.slice(0, index);
-    try { this.persistSession(session); }
+    try { await this.persistSessionAsync(session); }
     catch (error) {
       this.restoreCheckpoint(session, oldCheckpoint);
       session.cursors = oldCursors;
@@ -3630,13 +3577,13 @@ export class HarnessCore {
       throw error;
     }
     for (const removed of oldCursors.slice(index)) {
-      try { this.store.deleteCursor(session.id, removed.id); } catch { /* The persisted cursor list is authoritative. */ }
+      try { await this.store.deleteCursorAsync(session.id, removed.id); } catch { /* The persisted cursor list is authoritative. */ }
     }
     session.undoneSubagentIds = undefined;
-    this.pruneUnreferencedSubagents(session);
+    await this.pruneUnreferencedSubagents(session);
   }
 
-  private referencedSubagentIds(session: AgentSession): Set<string> {
+  private async referencedSubagentIds(session: AgentSession): Promise<Set<string>> {
     const retainedChildren = new Set<string>();
     for (const entry of session.transcript) {
       const event = entry.event;
@@ -3649,7 +3596,7 @@ export class HarnessCore {
     }
     const candidateIds = new Set<string>(session.subagents?.keys() ?? []);
     try {
-      for (const child of this.store.list()) {
+      for (const child of await this.store.listAsync()) {
         if (child.subagentParentSessionId === session.id) candidateIds.add(child.id);
       }
     } catch {
@@ -3679,10 +3626,10 @@ export class HarnessCore {
     return retainedChildren;
   }
 
-  private pruneUnreferencedSubagents(session: AgentSession): void {
-    const retainedChildren = this.referencedSubagentIds(session);
+  private async pruneUnreferencedSubagents(session: AgentSession): Promise<void> {
+    const retainedChildren = await this.referencedSubagentIds(session);
     try {
-      this.store.deleteSubagentSessions(session.id, retainedChildren);
+      await this.store.deleteSubagentSessionsAsync(session.id, retainedChildren);
       if (session.subagents !== undefined) {
         for (const id of [...session.subagents.keys()]) {
           if (!retainedChildren.has(id)) session.subagents.delete(id);
@@ -3706,7 +3653,7 @@ export class HarnessCore {
     return removed;
   }
 
-  private deleteUndoneSubagents(session: AgentSession): void {
+  private async deleteUndoneSubagents(session: AgentSession): Promise<void> {
     const ids = session.undoneSubagentIds;
     if (ids === undefined || ids.size === 0) return;
     session.undoneSubagentIds = undefined;
@@ -3714,9 +3661,9 @@ export class HarnessCore {
       session.subagents?.delete(id);
       session.storedSubagentSummaries?.delete(id);
       try {
-        const summary = this.store.getSummary(id);
+        const summary = await this.store.getSummaryAsync(id);
         if (summary.subagentParentSessionId === session.id) {
-          this.store.delete(id);
+          await this.store.deleteAsync(id);
         }
       } catch {
         // Ignore if already deleted.
@@ -3724,63 +3671,64 @@ export class HarnessCore {
     }
   }
 
-  private setSubagentUndoneFlag(session: AgentSession, subagentId: string, undone: boolean): void {
+  private async setSubagentUndoneFlag(session: AgentSession, subagentId: string, undone: boolean): Promise<void> {
     const entry = session.subagents?.get(subagentId);
     if (entry !== undefined) {
-      this.persistSubagentState(session, entry, undone);
+      await this.persistSubagentState(session, entry, undone, { requireExisting: undone });
       return;
     }
     try {
-      const stored = this.store.load(subagentId);
-      if (stored.subagentParentSessionId !== session.id) return;
-      const base = stored.subagentState ?? {
-        status: "completed" as const,
-        turns: Math.max(1, stored.transcript.filter((item) => item.role === "user").length),
-        startedAt: stored.createdAt,
-        finishedAt: stored.updatedAt,
-        stopReason: "end_turn",
-      };
-      stored.subagentState = undone
-        ? { ...base, undone: true }
-        : (() => {
-            const { undone: _removed, ...rest } = base;
-            return rest;
-          })();
-      this.store.save(stored);
+      await this.store.updateAsync(subagentId, (stored) => {
+        if (stored.subagentParentSessionId !== session.id) return false;
+        const base = stored.subagentState ?? {
+          status: "completed" as const,
+          turns: Math.max(1, stored.transcript.filter((item) => item.role === "user").length),
+          startedAt: stored.createdAt,
+          finishedAt: stored.updatedAt,
+          stopReason: "end_turn",
+        };
+        stored.subagentState = undone
+          ? { ...base, undone: true }
+          : (() => {
+              const { undone: _removed, ...rest } = base;
+              return rest;
+            })();
+        return true;
+      });
     } catch {
       // Best-effort metadata update.
     }
   }
 
-  public undoSession(session: AgentSession, options?: { persist?: boolean }): string {
+  public async undoSession(session: AgentSession, options?: { persist?: boolean }): Promise<string> {
     if (session.shellJobs.hasRunningJobs() || (session.activeSubagents?.size ?? 0) > 0) {
       return "Cannot undo while background jobs or subagents are running.";
     }
     const undoStack = session.undoStack ?? [];
     if (undoStack.length === 0) return "Nothing to undo.";
-    const beforeIds = this.referencedSubagentIds(session);
+    const beforeIds = await this.referencedSubagentIds(session);
     const redoStack = session.redoStack ?? (session.redoStack = []);
     redoStack.push(this.makeCheckpoint(session));
     const checkpoint = undoStack.pop()!;
     this.restoreCheckpoint(session, checkpoint);
-    const afterIds = this.referencedSubagentIds(session);
+    const afterIds = await this.referencedSubagentIds(session);
     for (const id of beforeIds) {
       if (!afterIds.has(id)) {
         (session.undoneSubagentIds ??= new Set()).add(id);
-        this.setSubagentUndoneFlag(session, id, true);
+        await this.setSubagentUndoneFlag(session, id, true);
       }
     }
     const removed = this.pruneCursors(session);
     if (options?.persist !== false) {
-      this.persistSession(session);
+      await this.persistSessionAsync(session);
       for (const cursor of removed) {
-        try { this.store.deleteCursor(session.id, cursor.id); } catch { /* The persisted cursor list is authoritative. */ }
+        try { await this.store.deleteCursorAsync(session.id, cursor.id); } catch { /* The persisted cursor list is authoritative. */ }
       }
     }
     return "Undid the previous turn.";
   }
 
-  public redoSession(session: AgentSession, options?: { persist?: boolean }): string {
+  public async redoSession(session: AgentSession, options?: { persist?: boolean }): Promise<string> {
     if (session.shellJobs.hasRunningJobs() || (session.activeSubagents?.size ?? 0) > 0) {
       return "Cannot redo while background jobs or subagents are running.";
     }
@@ -3791,19 +3739,19 @@ export class HarnessCore {
     const checkpoint = redoStack.pop()!;
     this.restoreCheckpoint(session, checkpoint);
     if (session.undoneSubagentIds !== undefined && session.undoneSubagentIds.size > 0) {
-      const restoredIds = this.referencedSubagentIds(session);
+      const restoredIds = await this.referencedSubagentIds(session);
       for (const id of restoredIds) {
-        if (session.undoneSubagentIds.delete(id)) {
-          this.setSubagentUndoneFlag(session, id, false);
+        if (session.undoneSubagentIds?.delete(id)) {
+          await this.setSubagentUndoneFlag(session, id, false);
         }
       }
-      if (session.undoneSubagentIds.size === 0) session.undoneSubagentIds = undefined;
+      if (session.undoneSubagentIds?.size === 0) session.undoneSubagentIds = undefined;
     }
     const removed = this.pruneCursors(session);
     if (options?.persist !== false) {
-      this.persistSession(session);
+      await this.persistSessionAsync(session);
       for (const cursor of removed) {
-        try { this.store.deleteCursor(session.id, cursor.id); } catch { /* The persisted cursor list is authoritative. */ }
+        try { await this.store.deleteCursorAsync(session.id, cursor.id); } catch { /* The persisted cursor list is authoritative. */ }
       }
     }
     return "Redid the undone turn.";
@@ -4241,32 +4189,41 @@ export class HarnessCore {
     return undefined;
   }
 
-  private reserveSessionImages(
+  private async reserveSessionImages(
     session: AgentSession,
     reservedImages: WireImage[],
     candidates: readonly WireImage[],
-  ): { acceptedData: Set<string>; omitted: boolean } {
-    const unique = [...new Map(candidates.map((image) => [image.data, image])).values()];
-    const toParts = (images: readonly WireImage[]): WireContentPart[] => images.map((image) => ({ type: "image", ...image }));
-    const accepted: WireImage[] = [];
-    if (unique.length > 0) {
-      try {
-        this.store.assertAttachmentCapacity(session.id, session, toParts([...reservedImages, ...unique]));
-        accepted.push(...unique);
-      } catch (error) {
-        if (!(error instanceof SessionAttachmentLimitError)) throw error;
-        for (const image of unique) {
-          try {
-            this.store.assertAttachmentCapacity(session.id, session, toParts([...reservedImages, ...accepted, image]));
-            accepted.push(image);
-          } catch (candidateError) {
-            if (!(candidateError instanceof SessionAttachmentLimitError)) throw candidateError;
+  ): Promise<{ acceptedData: Set<string>; omitted: boolean }> {
+    const previous = session.imageReserveChain ?? Promise.resolve();
+    const run = previous.then(async () => {
+      const unique = [...new Map(candidates.map((image) => [image.data, image])).values()];
+      const toParts = (images: readonly WireImage[]): WireContentPart[] => images.map((image) => ({ type: "image", ...image }));
+      const accepted: WireImage[] = [];
+      if (unique.length > 0) {
+        try {
+          await this.store.assertAttachmentCapacityAsync(session.id, session, toParts([...reservedImages, ...unique]));
+          accepted.push(...unique);
+        } catch (error) {
+          if (!(error instanceof SessionAttachmentLimitError)) throw error;
+          for (const image of unique) {
+            try {
+              await this.store.assertAttachmentCapacityAsync(session.id, session, toParts([...reservedImages, ...accepted, image]));
+              accepted.push(image);
+            } catch (candidateError) {
+              if (!(candidateError instanceof SessionAttachmentLimitError)) throw candidateError;
+            }
           }
         }
       }
-    }
-    reservedImages.push(...accepted);
-    return { acceptedData: new Set(accepted.map((image) => image.data)), omitted: accepted.length < unique.length };
+      reservedImages.push(...accepted);
+      return { acceptedData: new Set(accepted.map((image) => image.data)), omitted: accepted.length < unique.length };
+    });
+    const settled = run.then(() => undefined, () => undefined);
+    session.imageReserveChain = settled;
+    void settled.finally(() => {
+      if (session.imageReserveChain === settled) session.imageReserveChain = undefined;
+    });
+    return await run;
   }
 
   private async runMcpToolCall(
@@ -4332,7 +4289,7 @@ export class HarnessCore {
       for (const block of outcome.acpContent ?? []) {
         if (block.type === "content" && block.content.type === "image") candidates.push(block.content);
       }
-      const { acceptedData, omitted } = this.reserveSessionImages(session, reservedImages, candidates);
+      const { acceptedData, omitted } = await this.reserveSessionImages(session, reservedImages, candidates);
       if (outcome.images !== undefined) pendingImages.push(...outcome.images.filter((image) => acceptedData.has(image.data)));
       const output = omitted ? truncateMiddle(`${outcome.text}\n${TOOL_IMAGE_QUOTA_OMISSION}`, MAX_MODEL_OUTPUT_CHARS) : outcome.text;
       const content = outcome.acpContent?.filter((block) =>
@@ -4429,29 +4386,6 @@ export class HarnessCore {
     return this.lastSubagentAssistantText(child, lastUserIndex + 1);
   }
 
-  private ensureStoredSubagentCache(session: AgentSession): Map<string, SessionSummary> {
-    if (session.storedSubagentsLoaded === true && session.storedSubagentSummaries !== undefined) {
-      return session.storedSubagentSummaries;
-    }
-    let summaries: SessionSummary[] = [];
-    try {
-      summaries = this.store.list();
-    } catch {
-      // Ignore store listing failures; in-memory subagents remain authoritative.
-    }
-    const { cache, orphanedUndoneIds } = this.partitionStoredSubagents(session, summaries);
-    for (const id of orphanedUndoneIds) {
-      try {
-        this.store.delete(id);
-      } catch {
-        // Best-effort cleanup of orphaned undone subagents from earlier processes.
-      }
-    }
-    session.storedSubagentSummaries = cache;
-    session.storedSubagentsLoaded = true;
-    return cache;
-  }
-
   /** Does the lookup for a reopened session without blocking other sessions in this process. */
   private async loadStoredSubagents(session: AgentSession): Promise<void> {
     if (session.storedSubagentsLoaded === true) return;
@@ -4468,7 +4402,7 @@ export class HarnessCore {
       session.storedSubagentSummaries = cache;
       session.storedSubagentsLoaded = true;
     } catch {
-      // ensureStoredSubagentCache tries again when the list is needed.
+      // Ignore store listing failures; in-memory subagents remain authoritative.
     }
   }
 
@@ -4534,7 +4468,12 @@ export class HarnessCore {
     return normalized.length === 0 ? undefined : truncateMiddle(normalized, 180);
   }
 
-  private persistSubagentState(parentSession: AgentSession, entry: ManagedSubagent, undone?: boolean): void {
+  private async persistSubagentState(
+    parentSession: AgentSession,
+    entry: ManagedSubagent,
+    undone?: boolean,
+    options?: { requireExisting?: boolean },
+  ): Promise<void> {
     if (parentSession.deleted === true || entry.session.deleted === true) return;
     const preview = this.subagentResultPreview(entry);
     const isUndone = undone ?? parentSession.undoneSubagentIds?.has(entry.id) ?? false;
@@ -4549,17 +4488,13 @@ export class HarnessCore {
       ...(isUndone ? { undone: true } : {}),
       ...(preview === undefined ? {} : { resultPreview: preview }),
     };
-    if (this.store.hasActiveAsyncOp(entry.session.id)) {
-      void this.persistSessionAsync(entry.session).catch(() => {
-        // Best-effort metadata persistence; active run continues.
-      });
-    } else {
-      try {
-        this.persistSession(entry.session);
-      } catch {
-        // Best-effort metadata persistence; active run continues.
-      }
-    }
+    await this.persistSessionAsync(
+      entry.session,
+      undefined,
+      options?.requireExisting === false ? undefined : { requireExisting: true },
+    ).catch(() => {
+      // Best-effort metadata persistence; active run continues.
+    });
   }
 
   private persistedStatusFromSaved(
@@ -4608,71 +4543,85 @@ export class HarnessCore {
     };
   }
 
-  private resolveManagedSubagent(session: AgentSession, subagentId: string): ManagedSubagent | undefined {
+  private async resolveManagedSubagent(session: AgentSession, subagentId: string): Promise<ManagedSubagent | undefined> {
     if (session.undoneSubagentIds?.has(subagentId)) return undefined;
     const existing = session.subagents?.get(subagentId);
     if (existing !== undefined) return existing;
-    try {
-      const summary = this.store.getSummary(subagentId);
-      if (summary.subagentParentSessionId !== session.id) return undefined;
-      if (summary.subagentState?.undone === true) return undefined;
-      const loaded = this.loadSession(
-        subagentId,
-        session.cwd,
-        session.additionalDirectories,
-        session.clientSystemPrompt,
-        {
-          config: this.configForSession(session),
-          ...(session.configGeneration === undefined ? {} : { configGeneration: session.configGeneration }),
-        },
-      );
-      if (loaded.subagentParentSessionId !== session.id) return undefined;
-      this.syncChildFromParent(session, loaded);
-      const effectiveEfficientMode = this.effectiveEfficientMode(loaded);
-      loaded.systemPrompt = buildSystemPrompt(loaded.workspace, session.clientSystemPrompt, {
-        disabledTools: loaded.disabledTools,
-        fullAccess: loaded.fullAccess === true,
-        efficientMode: effectiveEfficientMode,
-        debug: this.performanceLogger(this.configForSession(loaded)),
-        onSkills: (skills) => {
-          loaded.discoveredSkills = skills;
-        },
-      });
-      loaded.efficientModeInjected = effectiveEfficientMode;
-      const fallbackTurns = loaded.transcript.filter((entry) => entry.role === "user").length;
-      const restored = this.persistedStatusFromSaved(
-        loaded.subagentState,
-        loaded.createdAt,
-        loaded.updatedAt,
-        fallbackTurns,
-      );
-      const result = restored.status === "completed" ? this.lastSubagentTurnAssistantText(loaded) : undefined;
-      const entry: ManagedSubagent = {
-        id: loaded.id,
-        title: loaded.title ?? "Subagent",
-        session: loaded,
-        status: restored.status,
-        startedAt: restored.startedAt,
-        ...(restored.finishedAt === undefined ? {} : { finishedAt: restored.finishedAt }),
-        ...(restored.stopReason === undefined ? {} : { stopReason: restored.stopReason }),
-        ...(restored.error === undefined ? {} : { error: restored.error }),
-        ...(result === undefined ? {} : { result }),
-        turnCount: restored.turns,
-        background: false,
-        cancelRequested: restored.status === "cancelled",
-        unread: restored.unread,
-        stepCount: 0,
-        runTranscriptStart: loaded.transcript.length,
-        ...(restored.reloadedFromRunning ? { reloadedFromRunning: true } : {}),
-        runId: 0,
-        waiters: new Set(),
-      };
-      if (!this.runningSubagentIds.has(entry.id)) {
-        (session.subagents ??= new Map()).set(entry.id, entry);
+    const pending = session.loadingSubagents?.get(subagentId);
+    if (pending !== undefined) return await pending;
+    const loadPromise = (async (): Promise<ManagedSubagent | undefined> => {
+      try {
+        const summary = await this.store.getSummaryAsync(subagentId);
+        if (summary.subagentParentSessionId !== session.id) return undefined;
+        if (summary.subagentState?.undone === true) return undefined;
+        const loaded = await this.loadSessionAsync(
+          subagentId,
+          session.cwd,
+          session.additionalDirectories,
+          session.clientSystemPrompt,
+          {
+            config: this.configForSession(session),
+            ...(session.configGeneration === undefined ? {} : { configGeneration: session.configGeneration }),
+          },
+        );
+        if (loaded.subagentParentSessionId !== session.id) return undefined;
+        const alreadyLoaded = session.subagents?.get(subagentId);
+        if (alreadyLoaded !== undefined) return alreadyLoaded;
+        this.syncChildFromParent(session, loaded);
+        const effectiveEfficientMode = this.effectiveEfficientMode(loaded);
+        loaded.systemPrompt = buildSystemPrompt(loaded.workspace, session.clientSystemPrompt, {
+          disabledTools: loaded.disabledTools,
+          fullAccess: loaded.fullAccess === true,
+          efficientMode: effectiveEfficientMode,
+          debug: this.performanceLogger(this.configForSession(loaded)),
+          onSkills: (skills) => {
+            loaded.discoveredSkills = skills;
+          },
+        });
+        loaded.efficientModeInjected = effectiveEfficientMode;
+        const fallbackTurns = loaded.transcript.filter((entry) => entry.role === "user").length;
+        const restored = this.persistedStatusFromSaved(
+          loaded.subagentState,
+          loaded.createdAt,
+          loaded.updatedAt,
+          fallbackTurns,
+        );
+        const result = restored.status === "completed" ? this.lastSubagentTurnAssistantText(loaded) : undefined;
+        const entry: ManagedSubagent = {
+          id: loaded.id,
+          title: loaded.title ?? "Subagent",
+          session: loaded,
+          status: restored.status,
+          startedAt: restored.startedAt,
+          ...(restored.finishedAt === undefined ? {} : { finishedAt: restored.finishedAt }),
+          ...(restored.stopReason === undefined ? {} : { stopReason: restored.stopReason }),
+          ...(restored.error === undefined ? {} : { error: restored.error }),
+          ...(result === undefined ? {} : { result }),
+          turnCount: restored.turns,
+          background: false,
+          cancelRequested: restored.status === "cancelled",
+          unread: restored.unread,
+          stepCount: 0,
+          runTranscriptStart: loaded.transcript.length,
+          ...(restored.reloadedFromRunning ? { reloadedFromRunning: true } : {}),
+          runId: 0,
+          waiters: new Set(),
+        };
+        if (!this.runningSubagentIds.has(entry.id)) {
+          (session.subagents ??= new Map()).set(entry.id, entry);
+        }
+        return entry;
+      } catch {
+        return undefined;
       }
-      return entry;
-    } catch {
-      return undefined;
+    })();
+    (session.loadingSubagents ??= new Map()).set(subagentId, loadPromise);
+    try {
+      return await loadPromise;
+    } finally {
+      if (session.loadingSubagents?.get(subagentId) === loadPromise) {
+        session.loadingSubagents.delete(subagentId);
+      }
     }
   }
 
@@ -4709,7 +4658,7 @@ export class HarnessCore {
         reloadedFromRunning?: boolean;
       }
     >();
-    const storedSummaries = this.ensureStoredSubagentCache(session);
+    const storedSummaries = session.storedSubagentSummaries ?? new Map<string, SessionSummary>();
     for (const summary of storedSummaries.values()) {
       if (summary.subagentState?.undone === true) continue;
       const restored = this.persistedStatusFromSaved(
@@ -5001,7 +4950,31 @@ export class HarnessCore {
     this.runningSubagentIds.set(child.id, runDone);
     child.isBackgroundSubagent = options.background === true;
     (session.activeSubagents ??= new Set()).add(child);
-    this.persistSubagentState(session, entry);
+    await this.persistSubagentState(session, entry);
+    if (
+      Boolean(session.deleted) ||
+      Boolean(session.backgroundWorkCancelled) ||
+      Boolean(child.deleted) ||
+      runController.signal.aborted
+    ) {
+      if (!options.background) signal.removeEventListener("abort", onParentAbort);
+      if (entry.runId === runId) {
+        entry.controller = undefined;
+        if (entry.runPromise === runDone) entry.runPromise = undefined;
+        if (this.runningSubagentIds.get(child.id) === runDone) {
+          this.runningSubagentIds.delete(child.id);
+        }
+        entry.status = "cancelled";
+        entry.stopReason = "cancelled";
+        entry.finishedAt = new Date().toISOString();
+        session.activeSubagents?.delete(child);
+        await this.persistSubagentState(session, entry);
+        this.resolveSubagentWaiters(entry);
+      }
+      resolveRunDone();
+      if (signal.aborted) throw abortError();
+      return { output: "Error: Subagent was cancelled.", status: "failed" };
+    }
 
     let exposedChild: Awaited<ReturnType<NonNullable<AgentHost["startSubagent"]>>> | undefined;
     let childFinished = false;
@@ -5033,7 +5006,7 @@ export class HarnessCore {
         entry.error = errorMessage(error);
         entry.finishedAt = new Date().toISOString();
         session.activeSubagents?.delete(child);
-        this.persistSubagentState(session, entry);
+        await this.persistSubagentState(session, entry);
         this.resolveSubagentWaiters(entry);
       }
       resolveRunDone();
@@ -5106,7 +5079,7 @@ export class HarnessCore {
         const candidates = event.content.flatMap((block) =>
           block.type === "content" && block.content.type === "image" ? [block.content] : [],
         );
-        const { acceptedData, omitted } = this.reserveSessionImages(session, imageBudget, candidates);
+        const { acceptedData, omitted } = await this.reserveSessionImages(session, imageBudget, candidates);
         if (!omitted) {
           await forwardingHost.emit(event);
           return;
@@ -5154,7 +5127,7 @@ export class HarnessCore {
         entry.activeTool = undefined;
         entry.unread = options.background && !entry.cancelRequested;
         entry.finishedAt = new Date().toISOString();
-        this.persistSubagentState(session, entry);
+        await this.persistSubagentState(session, entry);
         if (
           options.background &&
           session.deleted !== true &&
@@ -5195,7 +5168,7 @@ export class HarnessCore {
         entry.activeTool = undefined;
         entry.unread = options.background && !entry.cancelRequested;
         entry.finishedAt = new Date().toISOString();
-        this.persistSubagentState(session, entry);
+        await this.persistSubagentState(session, entry);
         if (
           options.background &&
           session.deleted !== true &&
@@ -5305,7 +5278,7 @@ export class HarnessCore {
       const childDisabledTools = [
         ...new Set([...(session.disabledTools ?? []), ...SUBAGENT_TOOL_NAMES]),
       ];
-      const child = this.newSession(
+      const child = await this.newSession(
         session.cwd,
         session.additionalDirectories,
         session.clientSystemPrompt,
@@ -5318,6 +5291,11 @@ export class HarnessCore {
           ...(session.configGeneration === undefined ? {} : { configGeneration: session.configGeneration }),
         },
       );
+      if (signal.aborted || Boolean(session.deleted)) {
+        child.deleted = true;
+        await this.store.deleteAsync(child.id).catch(() => {});
+        throw abortError();
+      }
       this.syncChildFromParent(session, child);
       child.title =
         description.length > 100 ? `${description.slice(0, 97)}...` : description || "Subagent";
@@ -5385,13 +5363,13 @@ export class HarnessCore {
       toolCallId: call.id,
       status: "in_progress",
     });
-    const entry = this.resolveManagedSubagent(session, subagentId);
+    const entry = await this.resolveManagedSubagent(session, subagentId);
     if (entry === undefined) {
       return { output: `Error: Unknown subagent: ${subagentId}.`, status: "failed" };
     }
     if (entry.status !== "running" && entry.unread) {
       entry.unread = false;
-      this.persistSubagentState(session, entry);
+      await this.persistSubagentState(session, entry);
     }
     const snapshot = this.formatSubagentSnapshot(entry);
     return { output: snapshot.output, status: "completed", rawOutput: snapshot.rawOutput };
@@ -5414,7 +5392,7 @@ export class HarnessCore {
       toolCallId: call.id,
       status: "in_progress",
     });
-    const entry = this.resolveManagedSubagent(session, subagentId);
+    const entry = await this.resolveManagedSubagent(session, subagentId);
     if (entry === undefined) {
       return { output: `Error: Unknown subagent: ${subagentId}.`, status: "failed" };
     }
@@ -5438,7 +5416,7 @@ export class HarnessCore {
     }
     if (entry.status !== "running" && entry.unread) {
       entry.unread = false;
-      this.persistSubagentState(session, entry);
+      await this.persistSubagentState(session, entry);
     }
     const snapshot = this.formatSubagentSnapshot(
       entry,
@@ -5466,7 +5444,9 @@ export class HarnessCore {
     try {
       throwIfAborted(signal);
       if (session.deleted === true) throw abortError();
-      const entry = this.resolveManagedSubagent(session, subagentId);
+      const entry = await this.resolveManagedSubagent(session, subagentId);
+      throwIfAborted(signal);
+      if (Boolean(session.deleted)) throw abortError();
       if (entry === undefined) {
         return { output: `Error: Unknown subagent: ${subagentId}.`, status: "failed" };
       }
@@ -5517,7 +5497,7 @@ export class HarnessCore {
       toolCallId: call.id,
       status: "in_progress",
     });
-    const entry = this.resolveManagedSubagent(session, subagentId);
+    const entry = await this.resolveManagedSubagent(session, subagentId);
     if (entry === undefined) {
       return { output: `Error: Unknown subagent: ${subagentId}.`, status: "failed" };
     }
@@ -5592,7 +5572,7 @@ export class HarnessCore {
     if (entry.unread) {
       entry.unread = false;
     }
-    this.persistSubagentState(session, entry);
+    await this.persistSubagentState(session, entry);
     return {
       output: `subagent_id: ${entry.id}\nCancelled subagent ${subagentId}.`,
       status: "completed",
@@ -6052,7 +6032,7 @@ export class HarnessCore {
         }
       }
       if (imageCandidates.length > 0) {
-        const { acceptedData, omitted } = this.reserveSessionImages(session, reservedImages, imageCandidates);
+        const { acceptedData, omitted } = await this.reserveSessionImages(session, reservedImages, imageCandidates);
         const acceptedImages = result.images?.filter((image) => acceptedData.has(image.data));
         if (acceptedImages !== undefined) {
           pendingImages.push(...acceptedImages);

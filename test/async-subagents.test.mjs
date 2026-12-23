@@ -259,7 +259,7 @@ test("background subagent continues across turns, supports status/wait/list, and
   try {
     const store = new SessionStore(root, { snapshotFsync: false });
     const core = new HarnessCore(makeConfig(server.address().port, root), store);
-    const session = core.newSession(root);
+    const session = await core.newSession(root);
     const { host } = makeHost();
 
     // Turn 1 finishes while background subagent is still running
@@ -285,7 +285,7 @@ test("background subagent continues across turns, supports status/wait/list, and
     assert.equal(session.activeSubagents?.size ?? 0, 0);
 
     // Reload parent session fresh from disk and send a follow-up to the saved subagent
-    const reloaded = core.loadSession(session.id);
+    const reloaded = await core.loadSessionAsync(session.id);
     assert.equal(
       await core.prompt(reloaded, { text: "Send follow-up after reload" }, host, new AbortController().signal),
       "end_turn",
@@ -457,8 +457,8 @@ test("subagent_cancel stops only the target subagent, wait abort does not kill i
   try {
     const store = new SessionStore(root, { snapshotFsync: false });
     const core = new HarnessCore(makeConfig(server.address().port, root), store);
-    const parent1 = core.newSession(root);
-    const parent2 = core.newSession(root);
+    const parent1 = await core.newSession(root);
+    const parent2 = await core.newSession(root);
     const { host } = makeHost();
 
     assert.equal(await core.prompt(parent1, { text: "Launch two" }, host, new AbortController().signal), "end_turn");
@@ -495,7 +495,7 @@ test("subagent_cancel stops only the target subagent, wait abort does not kill i
   }
 });
 
-test("post-compaction live state includes running, unread with preview, and caps older read subagents", () => {
+test("post-compaction live state includes running, unread with preview, and caps older read subagents", async () => {
   const block = formatPostCompactionLiveState("Previous summary.", {
     subagents: [
       { id: "ph_sub1", title: "Audit auth", status: "running", turns: 1 },
@@ -739,7 +739,7 @@ test("unread background completion notice appears on next turn and clears after 
   try {
     const store = new SessionStore(root, { snapshotFsync: false });
     const core = new HarnessCore(makeConfig(server.address().port, root), store);
-    const session = core.newSession(root);
+    const session = await core.newSession(root);
     session.mcpTools = [
       {
         modelName: "progress_probe",
@@ -814,7 +814,7 @@ test("unread background completion notice appears on next turn and clears after 
   }
 });
 
-test("post-compaction live state prioritizes unread completions even with 20 running subagents", () => {
+test("post-compaction live state prioritizes unread completions even with 20 running subagents", async () => {
   const running20 = Array.from({ length: 20 }, (_, i) => ({
     id: `ph_run_${i}`,
     title: `Running worker ${i}`,
@@ -1002,7 +1002,7 @@ test("subagent follow-up loses outside-root access when parent disables fullAcce
   try {
     const store = new SessionStore(root, { snapshotFsync: false });
     const core = new HarnessCore(makeConfig(server.address().port, root), store);
-    const session = core.newSession(root, [], undefined, { fullAccess: true });
+    const session = await core.newSession(root, [], undefined, { fullAccess: true });
     const { host } = makeHost();
 
     assert.equal(await core.prompt(session, { text: "Run privileged child" }, host, new AbortController().signal), "end_turn");
@@ -1021,37 +1021,37 @@ test("subagent follow-up loses outside-root access when parent disables fullAcce
     assert.equal(await core.prompt(session, { text: "Start undoable bg" }, host, new AbortController().signal), "end_turn");
     await bgStarted;
     assert.ok(bgId);
-    assert.match(core.undoSession(session), /Cannot undo while background jobs or subagents are running/);
+    assert.match(await core.undoSession(session), /Cannot undo while background jobs or subagents are running/);
 
     // Once background subagent finishes, undo hides it both in memory and across reload without breaking redo
     releaseBg?.();
     await session.subagents?.get(bgId)?.runPromise;
-    assert.equal(core.undoSession(session), "Undid the previous turn.");
+    assert.equal(await core.undoSession(session), "Undid the previous turn.");
     assert.equal(session.undoneSubagentIds?.has(bgId), true);
-    const reloadedWhileUndone = core.loadSession(session.id);
-    assert.equal(store.getSummary(bgId).subagentState?.undone, true);
+    const reloadedWhileUndone = await core.loadSessionAsync(session.id);
+    assert.equal((await store.getSummaryAsync(bgId)).subagentState?.undone, true);
     assert.equal(
       await core.prompt(reloadedWhileUndone, { text: "Check reloaded after undo" }, host, new AbortController().signal),
       "end_turn",
     );
 
     // Redo restores the undone subagent and its unread result cleanly
-    assert.equal(core.redoSession(session), "Redid the undone turn.");
+    assert.equal(await core.redoSession(session), "Redid the undone turn.");
     assert.equal(session.undoneSubagentIds?.has(bgId) ?? false, false);
-    assert.equal(store.getSummary(bgId).subagentState?.undone, undefined);
+    assert.equal((await store.getSummaryAsync(bgId)).subagentState?.undone, undefined);
     assert.equal(session.subagents?.get(bgId)?.unread, true);
-    assert.equal(store.list().some((entry) => entry.id === bgId), true);
+    assert.equal((await store.listAsync()).some((entry) => entry.id === bgId), true);
 
     // Simulate archive eviction removing ALL references to the older subagent (subId) from messages & archivedMessages,
     // then undo bgId and send a new prompt: ONLY bgId is deleted, and subId survives!
     session.messages = session.messages.filter((m) => !(m.role === "tool" && typeof m.content === "string" && m.content.includes(subId)));
     session.archivedMessages = [];
-    assert.equal(core.undoSession(session), "Undid the previous turn.");
+    assert.equal(await core.undoSession(session), "Undid the previous turn.");
     assert.equal(await core.prompt(session, { text: "Fresh turn discarding redo" }, host, new AbortController().signal), "end_turn");
     assert.equal(session.subagents?.has(bgId), false, "discarded undone subagent should be deleted on new turn");
-    assert.equal(store.list().some((entry) => entry.id === bgId), false);
+    assert.equal((await store.listAsync()).some((entry) => entry.id === bgId), false);
     assert.equal(session.subagents?.has(subId), true, "older subagent with evicted archive reference must survive");
-    assert.equal(store.list().some((entry) => entry.id === subId), true);
+    assert.equal((await store.listAsync()).some((entry) => entry.id === subId), true);
   } finally {
     releaseBg?.();
     server.closeAllConnections();
@@ -1259,7 +1259,7 @@ test("follow-up does not leak prior turn output, parent abort during cancel is n
   try {
     const store = new SessionStore(root, { snapshotFsync: false });
     const core = new HarnessCore(makeConfig(server.address().port, root), store);
-    const session = core.newSession(root);
+    const session = await core.newSession(root);
     session.mcpTools = [
       {
         modelName: "sticky_pa",
@@ -1401,7 +1401,7 @@ test("reopening a parent while an old cancelled child is unwinding blocks concur
   try {
     const store = new SessionStore(root, { snapshotFsync: false });
     const core = new HarnessCore(makeConfig(server.address().port, root), store);
-    const parent = core.newSession(root);
+    const parent = await core.newSession(root);
     parent.mcpTools = [
       {
         modelName: "slow_close_tool",
@@ -1435,7 +1435,7 @@ test("reopening a parent while an old cancelled child is unwinding blocks concur
     core.cancelBackgroundWork(parent);
 
     // Immediately reopen parent and try follow-up while old child is still unwinding
-    const reopened = core.loadSession(parent.id);
+    const reopened = await core.loadSessionAsync(parent.id);
     assert.equal(
       await core.prompt(reopened, { text: "Try follow-up on reopened parent" }, host, new AbortController().signal),
       "end_turn",
@@ -1446,7 +1446,7 @@ test("reopening a parent while an old cancelled child is unwinding blocks concur
     assert.equal(reopened.subagents?.has(bgId) ?? false, false, "rejected follow-up while unwinding must not cache stale child");
     releaseOldChild?.();
     await oldRunPromise;
-    const finalSaved = store.load(parent.id);
+    const finalSaved = await store.loadAsync(parent.id);
     assert.ok(
       finalSaved.messages.some((m) => m.role === "assistant" && typeof m.content === "string" && m.content.includes("NEW_REOPENED_PARENT_REPLY")),
       "old cancelled run must not overwrite reopened parent session",
@@ -1581,7 +1581,7 @@ test("subagent_cancel waits for slow tool unwind so follow-up cannot race with t
   try {
     const store = new SessionStore(root, { snapshotFsync: false });
     const core = new HarnessCore(makeConfig(server.address().port, root), store);
-    const session = core.newSession(root);
+    const session = await core.newSession(root);
     session.mcpTools = [
       {
         modelName: "slow_unwind",
@@ -1796,7 +1796,7 @@ test("reloading a parent session preserves failed and cancelled subagent states 
   try {
     const store = new SessionStore(root, { snapshotFsync: false });
     const core = new HarnessCore(makeConfig(server.address().port, root), store);
-    const session = core.newSession(root);
+    const session = await core.newSession(root);
     const { host } = makeHost();
 
     assert.equal(
@@ -1806,7 +1806,7 @@ test("reloading a parent session preserves failed and cancelled subagent states 
     await cancelStarted;
     assert.equal(await core.prompt(session, { text: "Cancel turn 2" }, host, new AbortController().signal), "end_turn");
 
-    const reloaded = core.loadSession(session.id);
+    const reloaded = await core.loadSessionAsync(session.id);
     assert.equal(await core.prompt(reloaded, { text: "Inspect after reload" }, host, new AbortController().signal), "end_turn");
   } finally {
     server.closeAllConnections();
@@ -1824,33 +1824,31 @@ test("saved sessions are not scanned for a new thread and never block a reopened
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
     const store = new SessionStore(path.join(root, "data"));
-    const scans = { list: 0, listAsync: 0 };
-    for (const name of Object.keys(scans)) {
-      const original = store[name].bind(store);
-      store[name] = (...args) => {
-        scans[name] += 1;
-        return original(...args);
-      };
-    }
+    const scans = { listAsync: 0 };
+    const originalListAsync = store.listAsync.bind(store);
+    store.listAsync = (...args) => {
+      scans.listAsync += 1;
+      return originalListAsync(...args);
+    };
     const core = new HarnessCore(makeConfig(server.address().port, path.join(root, "data")), store);
     const { host } = makeHost();
     const prompt = (session) => core.prompt(session, { text: "Hello" }, host, new AbortController().signal);
 
-    const parent = core.newSession(root);
+    const parent = await core.newSession(root);
     await prompt(parent);
-    await prompt(core.forkSession(parent));
-    assert.deepEqual(scans, { list: 0, listAsync: 0 });
+    await prompt(await core.forkSession(parent));
+    assert.deepEqual(scans, { listAsync: 0 });
 
-    const child = core.newSession(root, [], undefined, { subagentParentSessionId: parent.id });
+    const child = await core.newSession(root, [], undefined, { subagentParentSessionId: parent.id });
     const reopened = await core.loadSessionAsync(parent.id);
     assert.equal(
       await core.prompt(reopened, { text: "/efficient-mode status" }, host, new AbortController().signal),
       "end_turn",
     );
-    assert.deepEqual(scans, { list: 0, listAsync: 0 });
+    assert.deepEqual(scans, { listAsync: 0 });
     await prompt(reopened);
     await prompt(reopened);
-    assert.deepEqual(scans, { list: 0, listAsync: 1 });
+    assert.deepEqual(scans, { listAsync: 1 });
     assert.deepEqual([...reopened.storedSubagentSummaries.keys()], [child.id]);
 
     const reopenedForCancel = await core.loadSessionAsync(parent.id);

@@ -29,7 +29,7 @@ function runAcp(dataDir, debug) {
   });
 }
 
-test("ACP debug logging appends to the configured directory without corrupting protocol output", () => {
+test("ACP debug logging appends to the configured directory without corrupting protocol output", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-debug-"));
   try {
     const dataDir = path.join(root, "nested", "data");
@@ -53,7 +53,7 @@ test("ACP debug logging appends to the configured directory without corrupting p
   }
 });
 
-test("CLI debug output is saved and a file error does not interrupt the host", () => {
+test("CLI debug output is saved and a file error does not interrupt the host", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-debug-"));
   const originalWrite = process.stderr.write;
   let stderr = "";

@@ -58,7 +58,7 @@ test("skill output with hook notes is recognized until the skill changes or leav
       requestTimeoutMs: 5_000, shellTimeoutMs: 5_000, dataDir, debug: false,
     };
     const core = new HarnessCore(config, new SessionStore(dataDir));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     session.historySummary = "Previous summary.";
     session.extensionsLoaded = true;
     session.hooks = [
@@ -74,7 +74,7 @@ test("skill output with hook notes is recognized until the skill changes or leav
     assert.equal(request.messages.find((message) => message.tool_call_id === "skill-call").skillOutputLength, undefined);
     assert.match(request.messages.at(-1).content, /Already loaded in the recent messages above\./);
 
-    const reloaded = core.loadSession(session.id);
+    const reloaded = await core.loadSessionAsync(session.id);
     assert.equal(reloaded.messages.find((message) => message.tool_call_id === "skill-call").skillOutputLength, toolMessage.skillOutputLength);
     const retainedMessages = reloaded.messages;
     reloaded.messages = [];
@@ -177,7 +177,7 @@ test("core tracks usage and compacts old turns automatically and on /compact", a
       debug: false,
     };
     const core = new HarnessCore(config, new SessionStore(dataDir));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const events = [];
     const host = {
       async emit(event) {
@@ -263,7 +263,7 @@ test("core tracks usage and compacts old turns automatically and on /compact", a
     assert.equal(session.messages.length, 0);
     assert.equal(session.historySummary, "SUMMARY preserve tests.");
     assert.equal(session.archivedMessages.length, 4);
-    const reloaded = core.loadSession(session.id);
+    const reloaded = await core.loadSessionAsync(session.id);
     assert.equal(reloaded.historySummary, "SUMMARY preserve tests.");
     assert.equal(reloaded.lastCompaction?.trigger, "manual");
     assert.equal(reloaded.lastCompaction?.compactionCount, 2);
@@ -319,7 +319,7 @@ test("post-compaction system prompt re-injects live todos and background shell j
       debug: false,
     };
     const core = new HarnessCore(config, new SessionStore(dataDir));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     session.todos = [
       { content: "Finish merge", status: "in_progress", priority: "high" },
       { content: "Verify tests", status: "pending", priority: "medium" },
@@ -358,13 +358,13 @@ test("post-compaction system prompt re-injects live todos and background shell j
     assert.equal(thirdCall.messages[0].content, openingSystem, "opening system prompt prefix should stay identical across todo updates");
     assert.match(thirdCall.messages.at(-1).content, /- \[completed\] \(high\) Finish merge/);
 
-    const forked = core.forkSession(session);
+    const forked = await core.forkSession(session);
     assert.deepEqual(forked.lastCompaction, session.lastCompaction);
 
-    core.undoSession(session);
-    core.undoSession(session);
+    await core.undoSession(session);
+    await core.undoSession(session);
     assert.equal(session.lastCompaction, undefined);
-    core.redoSession(session);
+    await core.redoSession(session);
     assert.equal(session.lastCompaction?.trigger, "auto");
     assert.equal(session.lastCompaction?.compactionCount, 1);
 
@@ -375,7 +375,7 @@ test("post-compaction system prompt re-injects live todos and background shell j
     rawSnapshot.lastCompaction = { trigger: "bogus", compactionCount: 0 };
     fs.writeFileSync(snapshotPath, JSON.stringify(rawSnapshot));
     if (fs.existsSync(journalPath)) fs.rmSync(journalPath);
-    const loadedWithBadMeta = core.loadSession(session.id);
+    const loadedWithBadMeta = await core.loadSessionAsync(session.id);
     assert.equal(loadedWithBadMeta.lastCompaction, undefined);
   } finally {
     await model.close();
@@ -457,7 +457,7 @@ test("chat provider rejecting trailing system message attaches live state to the
       debug: false,
     };
     const core = new HarnessCore(config, new SessionStore(dataDir));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     session.historySummary = "Earlier summary.";
     session.todos = [{ content: "Check strict provider", status: "in_progress", priority: "high" }];
     const host = {
@@ -630,7 +630,7 @@ test("loaded skills are tracked, re-injected after compaction, persisted, and sh
       debug: false,
     };
     const core = new HarnessCore(config, new SessionStore(dataDir));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const host = {
       async emit() {},
       async requestPermission() {
@@ -672,9 +672,9 @@ test("loaded skills are tracked, re-injected after compaction, persisted, and sh
     );
 
     // Reload, fork, undo/redo preserve loadedSkills.
-    const reloaded = core.loadSession(session.id);
+    const reloaded = await core.loadSessionAsync(session.id);
     assert.deepEqual(reloaded.loadedSkills, [{ id: "demo-skill", path: skillPath }]);
-    const forked = core.forkSession(session);
+    const forked = await core.forkSession(session);
     assert.deepEqual(forked.loadedSkills, [{ id: "demo-skill", path: skillPath }]);
 
     // Forking into a different workspace with a same-named skill must not substitute it.
@@ -686,7 +686,7 @@ test("loaded skills are tracked, re-injected after compaction, persisted, and sh
         path.join(otherSkillDir, "SKILL.md"),
         "---\nname: demo-skill\ndescription: Different workspace skill\n---\nWRONG WORKSPACE RULE.\n",
       );
-      const forkedOther = core.forkSession(session, otherWorkspace);
+      const forkedOther = await core.forkSession(session, otherWorkspace);
       assert.equal(await core.prompt(forkedOther, { text: "Check forked skill" }, host, signal), "end_turn");
       const forkedTrailing = calls.at(-1).messages.at(-1).content;
       assert.ok(!forkedTrailing.includes("WRONG WORKSPACE RULE."), "fork must not substitute a different workspace's skill");
@@ -845,7 +845,7 @@ test("subagent carries over all active loaded skills with neutral wording", asyn
     const signal = new AbortController().signal;
 
     // Mixed: both normal and manual-only active skills carry over with neutral wording.
-    const mixedSession = core.newSession(workspace);
+    const mixedSession = await core.newSession(workspace);
     assert.equal(await core.prompt(mixedSession, { text: "Load both" }, host, signal), "end_turn");
     assert.equal(await core.prompt(mixedSession, { text: "Spawn child" }, host, signal), "end_turn");
     const mixedChildCall = calls.find((call) => lastUserText(call) === "Child task");
@@ -858,7 +858,7 @@ test("subagent carries over all active loaded skills with neutral wording", asyn
     assert.doesNotMatch(mixedSystem, /parent session/i);
 
     // Manual-only: active manual-only skill still carries over with neutral wording.
-    const manualOnlySession = core.newSession(workspace);
+    const manualOnlySession = await core.newSession(workspace);
     assert.equal(await core.prompt(manualOnlySession, { text: "Load manual only" }, host, signal), "end_turn");
     const callsBeforeManual = calls.length;
     assert.equal(await core.prompt(manualOnlySession, { text: "Spawn child" }, host, signal), "end_turn");

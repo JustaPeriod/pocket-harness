@@ -1187,7 +1187,7 @@ test("/config slash command starts, reuses, and closes the config UI server even
   const store = new SessionStore(dataDir);
   const baseConfig = loadConfig({ noConfig: true }).config;
   const core = new HarnessCore({ ...baseConfig, dataDir, baseUrl: "", apiKey: "", model: "" }, store);
-  const session = core.newSession(dirs.projectDir, [], undefined, { persist: false });
+  const session = await core.newSession(dirs.projectDir, [], undefined, { persist: false });
   const texts = [];
   const host = {
     emit(event) {
@@ -1273,7 +1273,7 @@ test("config UI with allowSaveWhileRunning allows saving while an ACP agent is r
     fakeCatalog,
     { forceFullAccess: true },
   );
-  const runningSession = core.newSession(dirs.projectDir, [], undefined, { persist: false });
+  const runningSession = await core.newSession(dirs.projectDir, [], undefined, { persist: false });
   let savedCallbackCount = 0;
   const server = await startConfigUiServer({
     projectDir: dirs.projectDir,
@@ -1316,10 +1316,10 @@ test("config UI with allowSaveWhileRunning allows saving while an ACP agent is r
     assert.equal(core.config.dataDir, dataDir);
     assert.equal(core.config.fullAccess, true);
     assert.equal(catalogInvalidated, 1);
-    const forkedSession = core.forkSession(runningSession, undefined, undefined, undefined, { persist: false, linkParent: false });
+    const forkedSession = await core.forkSession(runningSession, undefined, undefined, undefined, { persist: false, linkParent: false });
     assert.equal(forkedSession.model, "initial-model");
     assert.equal(forkedSession.config?.model, "initial-model");
-    const freshSession = core.newSession(dirs.projectDir, [], undefined, { persist: false });
+    const freshSession = await core.newSession(dirs.projectDir, [], undefined, { persist: false });
     assert.equal(freshSession.model, "live-acp-model");
     assert.equal(freshSession.config?.model, "live-acp-model");
     assert.equal(freshSession.config?.efficientMode, true);

@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-test("JSON dataDir is honored, validated, and overridden by the environment", () => {
+test("JSON dataDir is honored, validated, and overridden by the environment", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-config-data-dir-"));
   try {
     const dist = path.join(root, "dist");

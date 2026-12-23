@@ -130,7 +130,7 @@ function runInteractiveCli(args, lines, options = {}) {
   });
 }
 
-test("addTokenUsage accumulates valid counts, omits missing fields, and rejects hostile values", () => {
+test("addTokenUsage accumulates valid counts, omits missing fields, and rejects hostile values", async () => {
   assert.equal(addTokenUsage(undefined, undefined), undefined);
   assert.equal(addTokenUsage(undefined, { totalTokens: -5 }), undefined);
   assert.equal(addTokenUsage(undefined, { totalTokens: 12.5 }), undefined);
@@ -177,13 +177,13 @@ test("addTokenUsage accumulates valid counts, omits missing fields, and rejects 
   assert.equal(saturated.inputTokens, Number.MAX_SAFE_INTEGER);
 });
 
-test("SessionStore persists tokenUsage in full sessions and summaries, and ignores invalid data", () => {
+test("SessionStore persists tokenUsage in full sessions and summaries, and ignores invalid data", async () => {
   const dataDir = tempDir("store");
   const workspace = tempDir("store-ws");
   try {
     const store = new SessionStore(dataDir, { snapshotFsync: false });
     const now = new Date().toISOString();
-    store.save({
+    await store.saveAsync({
       id: "ph_tok1",
       cwd: workspace,
       additionalDirectories: [],
@@ -202,7 +202,7 @@ test("SessionStore persists tokenUsage in full sessions and summaries, and ignor
       transcript: [],
     });
 
-    const loaded = store.load("ph_tok1");
+    const loaded = await store.loadAsync("ph_tok1");
     assert.deepEqual(loaded.tokenUsage, {
       totalTokens: 1450,
       inputTokens: 1000,
@@ -211,12 +211,12 @@ test("SessionStore persists tokenUsage in full sessions and summaries, and ignor
       thoughtTokens: 120,
     });
 
-    const listed = store.list().find((entry) => entry.id === "ph_tok1");
+    const listed = (await store.listAsync()).find((entry) => entry.id === "ph_tok1");
     assert.ok(listed);
     assert.deepEqual(listed.tokenUsage, loaded.tokenUsage);
 
     // Corrupted/hostile tokenUsage in a saved snapshot should be dropped cleanly
-    store.save({
+    await store.saveAsync({
       id: "ph_badtok",
       cwd: workspace,
       additionalDirectories: [],
@@ -229,7 +229,7 @@ test("SessionStore persists tokenUsage in full sessions and summaries, and ignor
     const badJson = JSON.parse(fs.readFileSync(badPath, "utf8"));
     badJson.tokenUsage = { totalTokens: -10, inputTokens: "nope" };
     fs.writeFileSync(badPath, JSON.stringify(badJson));
-    const badLoaded = store.load("ph_badtok");
+    const badLoaded = await store.loadAsync("ph_badtok");
     assert.equal(badLoaded.tokenUsage, undefined);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -273,7 +273,7 @@ test("HarnessCore accumulates running token totals across turns, preserves on un
       contextWindow: 100000,
     };
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const host = {
       emit: async () => {},
       requestPermission: async () => "allow",
@@ -298,7 +298,7 @@ test("HarnessCore accumulates running token totals across turns, preserves on un
     });
 
     // Reloading from disk preserves cumulative totals
-    const reloaded = core.loadSession(session.id);
+    const reloaded = await core.loadSessionAsync(session.id);
     assert.deepEqual(reloaded.tokenUsage, {
       totalTokens: 420,
       inputTokens: 320,
@@ -308,7 +308,7 @@ test("HarnessCore accumulates running token totals across turns, preserves on un
     });
 
     // Undo does not erase already-spent tokens
-    core.undoSession(session);
+    await core.undoSession(session);
     assert.deepEqual(session.tokenUsage, {
       totalTokens: 420,
       inputTokens: 320,
@@ -318,7 +318,7 @@ test("HarnessCore accumulates running token totals across turns, preserves on un
     });
 
     // Branching starts a fresh token counter for the new branch
-    const branch = core.branchSession(session, "Branch");
+    const branch = await core.branchSessionAsync(session, "Branch");
     assert.equal(branch.tokenUsage, undefined);
   } finally {
     await server.close();
@@ -327,7 +327,7 @@ test("HarnessCore accumulates running token totals across turns, preserves on un
   }
 });
 
-test("CliHost formats and prints turn token summaries once per turn", () => {
+test("CliHost formats and prints turn token summaries once per turn", async () => {
   assert.equal(
     formatTokenBreakdown({
       totalTokens: 1240,
@@ -418,7 +418,7 @@ test("out-of-turn sampleMcp and persisted background usage survive session reloa
       contextWindow: 100000,
     };
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
 
     await core.sampleMcp(
       session,
@@ -431,7 +431,7 @@ test("out-of-turn sampleMcp and persisted background usage survive session reloa
       { persist: true },
     );
 
-    const reloaded = core.loadSession(session.id);
+    const reloaded = await core.loadSessionAsync(session.id);
     assert.deepEqual(reloaded.tokenUsage, {
       totalTokens: 150,
       inputTokens: 115,
@@ -452,7 +452,7 @@ test("out-of-turn sampleMcp and persisted background usage survive session reloa
       { persist: true },
     );
     assert.equal(session.tokenUsage.totalTokens, 190);
-    const onDisk = core.loadSession(session.id);
+    const onDisk = await core.loadSessionAsync(session.id);
     assert.equal(onDisk.tokenUsage.totalTokens, 150);
     assert.equal(onDisk.messages.length, 0);
 
@@ -460,7 +460,7 @@ test("out-of-turn sampleMcp and persisted background usage survive session reloa
     // the child session, keeping parent totals separate, and distinguishes background vs foreground.
     session.activePrompts = 0;
     session.messages.pop();
-    const child = core.newSession(workspace, undefined, undefined, { subagentParentSessionId: session.id });
+    const child = await core.newSession(workspace, undefined, undefined, { subagentParentSessionId: session.id });
     session.activeSubagents = new Set([child]);
     const samplingFlags = [];
     const samplingTargets = [];
@@ -501,8 +501,8 @@ test("out-of-turn sampleMcp and persisted background usage survive session reloa
       { sessionId: child.id, isSubagent: true },
       { sessionId: session.id, isSubagent: false },
     ]);
-    assert.equal(core.loadSession(child.id).tokenUsage.totalTokens, 200);
-    assert.equal(core.loadSession(session.id).tokenUsage.totalTokens, 290);
+    assert.equal((await core.loadSessionAsync(child.id)).tokenUsage.totalTokens, 200);
+    assert.equal((await core.loadSessionAsync(session.id)).tokenUsage.totalTokens, 290);
   } finally {
     await server.close();
     fs.rmSync(dataDir, { recursive: true, force: true });

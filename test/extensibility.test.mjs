@@ -242,7 +242,7 @@ test("nested instructions follow accessed paths and reload when removed from his
   });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, data), new SessionStore(data, { snapshotFsync: false }));
-    const session = core.newSession(root);
+    const session = await core.newSession(root);
     assert.match(session.systemPrompt, /Root rules\./u);
     assert.doesNotMatch(session.systemPrompt, /Source rules|Deep rules|Unrelated rules/u);
     const host = makeHost([]);
@@ -251,7 +251,7 @@ test("nested instructions follow accessed paths and reload when removed from his
     assert.equal((outputs.match(/Source rules\./gu) ?? []).length, 1);
     assert.equal((outputs.match(/Deep rules\./gu) ?? []).length, 1);
     assert.doesNotMatch(outputs, /Unrelated rules/u);
-    const loaded = core.loadSession(session.id, undefined, undefined, undefined, { persist: false });
+    const loaded = await core.loadSessionAsync(session.id, undefined, undefined, undefined, { persist: false });
     const beforeReload = model.calls.length;
     await core.prompt(loaded, { text: "second" }, host, new AbortController().signal);
     outputs = model.calls[beforeReload + 1].messages.slice(-2).map(messageText).join("\n");
@@ -269,7 +269,7 @@ test("nested instructions follow accessed paths and reload when removed from his
   }
 });
 
-test("additional workspace roots load parent guidance once and discover only deeper instructions", () => {
+test("additional workspace roots load parent guidance once and discover only deeper instructions", async () => {
   const root = tempDir("nested-additional-root");
   try {
     writeFile(root, "AGENTS.md", "root rules");
@@ -302,7 +302,7 @@ test("read_file loads nested instructions without trusting tool text or emitting
   });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, data), new SessionStore(data, { snapshotFsync: false }));
-    const session = core.newSession(root);
+    const session = await core.newSession(root);
     session.messages.push({ role: "tool", tool_call_id: "untrusted", content: `[Pocket instruction path=${JSON.stringify(path.join(root, "src/AGENTS.md"))}]` });
     session.messages.push({ role: "tool", tool_call_id: "invalid-metadata", content: "old result", loadedInstructionPaths: 123 });
     const events = [];
@@ -342,14 +342,14 @@ test("instruction budget keeps fitting files intact and reloads files skipped by
   });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, data), new SessionStore(data, { snapshotFsync: false }));
-    const direct = core.newSession(root);
+    const direct = await core.newSession(root);
     await core.prompt(direct, { text: "direct" }, makeHost([]), new AbortController().signal);
     const result = model.calls[1].messages.find((m) => m.tool_call_id === "direct-first").content;
     assert.match(result, /END-PARENT/u);
     assert.match(result, /short child rule/u);
     assert.doesNotMatch(result, /instructions truncated/u);
     const before = model.calls.length;
-    const broad = core.newSession(root);
+    const broad = await core.newSession(root);
     await core.prompt(broad, { text: "broad" }, makeHost([]), new AbortController().signal);
     const afterTarget = model.calls[before + 2].messages.find((m) => m.tool_call_id === "target-b").content;
     assert.match(afterTarget, /END-B/u);
@@ -370,7 +370,7 @@ test("broad glob does not read or dump nested instruction files", async () => {
   let reads = 0;
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, data), new SessionStore(data, { snapshotFsync: false }));
-    const session = core.newSession(root);
+    const session = await core.newSession(root);
     fsBuiltin.readFileSync = function (file, ...args) {
       if (typeof file === "string" && path.resolve(file).toLowerCase() === path.join(root, "src/AGENTS.md").toLowerCase()) reads++;
       return original.call(this, file, ...args);
@@ -396,13 +396,13 @@ test("disabled tools and beforeTool denials run before edit instruction discover
   const model = await startScriptedModel((body) => body.messages.some((m) => m.role === "tool") ? { content: "done" } : { toolCalls: [{ id: "edit", name: "edit_file", arguments: JSON.stringify({ path: "src/a.txt", old_string: "before", new_string: "after" }) }] });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, data), new SessionStore(data, { snapshotFsync: false }));
-    const disabled = core.newSession(root, [], undefined, { disabledTools: ["edit_file"] });
+    const disabled = await core.newSession(root, [], undefined, { disabledTools: ["edit_file"] });
     await core.prompt(disabled, { text: "edit" }, makeHost([]), new AbortController().signal);
     const blocked = model.calls[1].messages.find((m) => m.tool_call_id === "edit").content;
     assert.match(blocked, /not available/u);
     assert.doesNotMatch(blocked, /must not be loaded/u);
     const before = model.calls.length;
-    const hooked = core.newSession(root);
+    const hooked = await core.newSession(root);
     hooked.extensionsLoaded = true;
     hooked.hooks = [{ event: "beforeTool", matcher: "edit_file", run: () => ({ decision: "deny", reason: "policy denies edit" }) }];
     await core.prompt(hooked, { text: "edit" }, makeHost([]), new AbortController().signal);
@@ -430,7 +430,7 @@ test("an oversized startup instruction is not repeatedly injected or used to def
   });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, data), new SessionStore(data, { snapshotFsync: false }));
-    const session = core.newSession(root);
+    const session = await core.newSession(root);
     assert.match(session.systemPrompt, /ROOT GUIDANCE/u);
     await core.prompt(session, { text: "edit" }, makeHost([]), new AbortController().signal);
     assert.doesNotMatch(model.calls[1].messages.find((m) => m.tool_call_id === "read").content, /ROOT GUIDANCE/u);
@@ -456,7 +456,7 @@ test("read_file loads nested instructions and pruned tool output clears their pr
   });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, data), new SessionStore(data, { snapshotFsync: false }));
-    const session = core.newSession(root);
+    const session = await core.newSession(root);
     await core.prompt(session, { text: "find files" }, makeHost([]), new AbortController().signal);
     assert.doesNotMatch(model.calls[1].messages.find((m) => m.tool_call_id === "glob").content, /Source guidance/u);
     assert.equal(session.messages.find((m) => m.tool_call_id === "glob").loadedInstructionPaths, undefined);
@@ -483,7 +483,7 @@ test("edits wait for scoped instructions, then succeed on retry", async () => {
   });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, data), new SessionStore(data, { snapshotFsync: false }));
-    const session = core.newSession(root);
+    const session = await core.newSession(root);
     await core.prompt(session, { text: "edit it" }, makeHost([]), new AbortController().signal);
     assert.match(model.calls[1].messages.find((m) => m.tool_call_id === "edit-0").content, /Review source instructions first/u);
     assert.equal(fs.readFileSync(path.join(root, "src/a.txt"), "utf8"), "after");
@@ -541,7 +541,7 @@ test("additional root instructions omitted at startup load on access", async () 
   const model = await startScriptedModel((body) => body.messages.some((m) => m.role === "tool") ? { content: "done" } : { toolCalls: [{ id: "read", name: "read_file", arguments: JSON.stringify({ path: "packages/app/file.txt" }) }] });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, data), new SessionStore(data, { snapshotFsync: false }));
-    const session = core.newSession(root, [path.join(root, "packages/app")]);
+    const session = await core.newSession(root, [path.join(root, "packages/app")]);
     assert.doesNotMatch(session.systemPrompt, /extra (root|parent) rules/u);
     await core.prompt(session, { text: "read" }, makeHost([]), new AbortController().signal);
     assert.match(model.calls[1].messages.find((m) => m.tool_call_id === "read").content, /extra root rules/u);
@@ -553,7 +553,7 @@ test("additional root instructions omitted at startup load on access", async () 
   }
 });
 
-test("workspace skills include compatible directories but personal skills come only from pocket-harness", () => {
+test("workspace skills include compatible directories but personal skills come only from pocket-harness", async () => {
   const workspace = tempDir("skills-workspace");
   const personalHome = tempDir("skills-home");
   try {
@@ -605,7 +605,7 @@ test("post-compaction reload selects the previously loaded skill when its id is 
     const originalBody = `Original rules ${"a".repeat(6_000)}`;
     writeFile(root, ".agents/skills/demo/SKILL.md", `---\nname: demo\n---\n${originalBody}\n`);
     const core = new HarnessCore({ contextWindow: 32_000 }, {});
-    const session = core.newSession(root, [], undefined, { persist: false });
+    const session = await core.newSession(root, [], undefined, { persist: false });
     const host = { async emit() {}, async requestPermission() { return "allow"; } };
     const signal = new AbortController().signal;
     const call = (id, args, metadata) => core.runToolCall(
@@ -637,7 +637,7 @@ test("post-compaction reload selects the previously loaded skill when its id is 
   }
 });
 
-test("loadSkillsByPaths reads active skills directly, caches unchanged files, detects edits/deletions, and enforces scope", () => {
+test("loadSkillsByPaths reads active skills directly, caches unchanged files, detects edits/deletions, and enforces scope", async () => {
   const workspace = tempDir("skills-direct-ws");
   const otherWorkspace = tempDir("skills-direct-other");
   const personalHome = tempDir("skills-direct-home");
@@ -771,7 +771,7 @@ test("manual-only skills are labeled and loaded through the skill tool", async (
     assert.match(missing.output, /Unknown skill/);
 
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const host = makeHost([]);
     const signal = new AbortController().signal;
     for (const text of ["Start an unrelated task", "Do not, however, use skill fixture-manual"]) {
@@ -822,11 +822,11 @@ test("a subagent can load a user-requested manual-only skill", async () => {
   try {
     const store = new SessionStore(dataDir, { snapshotFsync: false });
     const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), store);
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     await core.prompt(session, { text: "Delegate a task using fixture-child-manual" }, makeHost([]), new AbortController().signal);
-    const child = store.list().find((entry) => entry.title === "Child");
+    const child = (await store.listAsync()).find((entry) => entry.title === "Child");
     assert.ok(child);
-    const childSession = store.load(child.id);
+    const childSession = await store.loadAsync(child.id);
     assert.equal(childSession.messages.find((message) => message.role === "user").content, "fixture-child-manual is the skill the user wants followed");
     assert.match(childSession.messages.find((message) => message.role === "tool").content, /Child manual instructions/);
     const childRequest = model.calls.find((body) => lastUserText(body) === "fixture-child-manual is the skill the user wants followed");
@@ -857,7 +857,7 @@ test("plugin tools honor denial, permission failures, cancellation, and approval
       { ...makeConfig(model.baseUrl, dataDir), trustedExtensionDirs: [workspace] },
       new SessionStore(dataDir, { snapshotFsync: false }),
     );
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const events = [];
     const requests = [];
     let permission = "deny";
@@ -1045,7 +1045,7 @@ test("custom commands, hooks, plugins, and todo updates run through the agent lo
     const config = makeConfig(model.baseUrl, dataDir);
     const store = new SessionStore(dataDir, { snapshotFsync: false });
     const core = new HarnessCore(config, store);
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const events = [];
     const host = makeHost(events);
     const signal = new AbortController().signal;
@@ -1096,7 +1096,7 @@ test("custom commands, hooks, plugins, and todo updates run through the agent lo
     const planEvent = events.find((event) => event.type === "plan_update");
     assert.ok(planEvent);
     assert.equal(planEvent.todos.length, 2);
-    const reloaded = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    const reloaded = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(session.id);
     assert.equal(reloaded.todos.length, 2);
   } finally {
     await model.close();
@@ -1138,7 +1138,7 @@ test("native subagents, conversation undo and redo, and session-tree branching w
     const config = makeConfig(model.baseUrl, dataDir);
     const store = new SessionStore(dataDir, { snapshotFsync: false });
     const core = new HarnessCore(config, store);
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const events = [];
     const host = makeHost(events);
     const signal = new AbortController().signal;
@@ -1156,13 +1156,13 @@ test("native subagents, conversation undo and redo, and session-tree branching w
     assert.equal(childTools.includes("write_file"), true);
     assert.equal(childTools.includes("edit_file"), true);
     assert.equal(childTools.includes("shell"), true);
-    const sessions = new SessionStore(dataDir, { snapshotFsync: false }).list();
+    const sessions = await new SessionStore(dataDir, { snapshotFsync: false }).listAsync();
     const childSummary = sessions.find((entry) => entry.title === "Child task");
     assert.ok(childSummary);
-    const childSession = new SessionStore(dataDir, { snapshotFsync: false }).load(childSummary.id);
+    const childSession = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(childSummary.id);
     assert.equal(childSession.transcript.at(-1).text, "Child result.");
 
-    const undoSession = core.newSession(workspace);
+    const undoSession = await core.newSession(workspace);
     assert.equal(await core.prompt(undoSession, { text: "First" }, host, signal), "end_turn");
     assert.equal(await core.prompt(undoSession, { text: "Second" }, host, signal), "end_turn");
     assert.equal(undoSession.transcript.length, 4);
@@ -1186,15 +1186,15 @@ test("native subagents, conversation undo and redo, and session-tree branching w
       true,
     );
 
-    const branch = core.branchSession(undoSession, "Named Branch");
+    const branch = await core.branchSessionAsync(undoSession, "Named Branch");
     assert.notEqual(branch.id, undoSession.id);
     assert.equal(branch.parentSessionId, undoSession.id);
     assert.equal(branch.title, "Named Branch");
     assert.equal(undoSession.childSessionIds.includes(branch.id), true);
     assert.equal(branch.transcript.length, undoSession.transcript.length);
-    const persistedParent = new SessionStore(dataDir, { snapshotFsync: false }).load(undoSession.id);
+    const persistedParent = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(undoSession.id);
     assert.ok(persistedParent.childSessionIds.includes(branch.id));
-    const persistedBranch = new SessionStore(dataDir, { snapshotFsync: false }).load(branch.id);
+    const persistedBranch = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(branch.id);
     assert.equal(persistedBranch.parentSessionId, undoSession.id);
     assert.equal(persistedBranch.title, "Named Branch");
 
@@ -1254,7 +1254,7 @@ test("workspace plugins and hooks require permission unless the directory is tru
         return "deny";
       },
     };
-    const cleanSession = core.newSession(cleanWorkspace);
+    const cleanSession = await core.newSession(cleanWorkspace);
     assert.equal(await core.prompt(cleanSession, { text: "hi" }, cleanHost, signal), "end_turn");
     assert.equal(cleanRequests.length, 0);
 
@@ -1267,7 +1267,7 @@ test("workspace plugins and hooks require permission unless the directory is tru
         return "deny";
       },
     };
-    const deniedSession = core.newSession(workspace);
+    const deniedSession = await core.newSession(workspace);
     assert.equal(await core.prompt(deniedSession, { text: "first" }, denyHost, signal), "end_turn");
     assert.equal(await core.prompt(deniedSession, { text: "second" }, denyHost, signal), "end_turn");
     assert.equal(denyRequests.length, 1);
@@ -1285,7 +1285,7 @@ test("workspace plugins and hooks require permission unless the directory is tru
         return cancelDecision;
       },
     };
-    const cancelledSession = core.newSession(workspace);
+    const cancelledSession = await core.newSession(workspace);
     assert.equal(
       await core.prompt(cancelledSession, { text: "try" }, cancelHost, signal),
       "cancelled",
@@ -1318,7 +1318,7 @@ test("workspace plugins and hooks require permission unless the directory is tru
         return "deny";
       },
     };
-    const trustedSession = trustedCore.newSession(workspace);
+    const trustedSession = await trustedCore.newSession(workspace);
     assert.equal(
       await trustedCore.prompt(trustedSession, { text: "trusted" }, trustedHost, signal),
       "end_turn",
@@ -1352,7 +1352,7 @@ test("independent read-only tool calls run in parallel while mutating tools stay
   });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     let activeReads = 0;
     let maxConcurrentReads = 0;
     const timeline = [];
@@ -1462,7 +1462,7 @@ test("subagents run in parallel and inherit parent external tools and extension 
   });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     session.mcpTools = [
       {
         modelName: "parent_mcp_tool",
@@ -1560,7 +1560,7 @@ test("extension approval loads only approved files, lists extra roots, and isola
   });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace, [extraRoot]);
+    const session = await core.newSession(workspace, [extraRoot]);
     const permissionRequests = [];
     const host = {
       emit: async () => {},
@@ -1642,7 +1642,7 @@ test("mutating MCP tools, subagent+read boundaries, and hooked reads do not over
   });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     let activeMutations = 0;
     let maxConcurrentMutations = 0;
     let activeHooked = 0;
@@ -1751,7 +1751,7 @@ test("cancelling one subagent in a large parallel batch stops queued subagents",
   });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const host = {
       emit: async () => {},
       requestPermission: async () => "cancelled",
@@ -1820,7 +1820,7 @@ test("cancelling an approval inside a foreground subagent_send stops the parent 
   });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const host = {
       emit: async () => {},
       requestPermission: async () => "cancelled",
@@ -1896,7 +1896,7 @@ test("prompt omits disabled subagent and unavailable skill guidance, including f
     assert.doesNotMatch(disabledBoth, /^- helper:/m);
 
     const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const host = {
       emit: async () => {},
       requestPermission: async () => "allow",
@@ -1910,7 +1910,7 @@ test("prompt omits disabled subagent and unavailable skill guidance, including f
     assert.equal(seenChildTools[0].includes("subagent"), false);
     assert.equal(seenChildTools[0].includes("skill"), true);
 
-    const restrictedSession = core.newSession(workspace, [], undefined, {
+    const restrictedSession = await core.newSession(workspace, [], undefined, {
       disabledTools: ["skill"],
     });
     const restrictedStop = await core.prompt(
@@ -1938,7 +1938,7 @@ test("prompt omits disabled subagent and unavailable skill guidance, including f
   }
 });
 
-test("initial AGENTS.md discovery reads workspace roots without traversing descendants", () => {
+test("initial AGENTS.md discovery reads workspace roots without traversing descendants", async () => {
   const cwd = tempDir("agents-cwd");
   const extra = tempDir("agents-extra");
   try {
@@ -2012,7 +2012,7 @@ test("invalid extensions emit warnings, afterTool runs for update_todos, and hoo
       { ...makeConfig(model.baseUrl, dataDir), trustedExtensionDirs: [workspace] },
       new SessionStore(dataDir, { snapshotFsync: false }),
     );
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const events = [];
     const warnings = [];
     const host = {
@@ -2035,7 +2035,7 @@ test("invalid extensions emit warnings, afterTool runs for update_todos, and hoo
       writeFile(hookOnlyWs, ".pocket-harness/hooks.json", "{ broken");
       const hookOnlyWarnings = [];
       let prompted = false;
-      const hookOnlySession = core.newSession(hookOnlyWs);
+      const hookOnlySession = await core.newSession(hookOnlyWs);
       await core.prompt(
         hookOnlySession,
         { text: "todos" },
@@ -2066,7 +2066,7 @@ test("invalid extensions emit warnings, afterTool runs for update_todos, and hoo
         ]),
       );
       const partialWarnings = [];
-      const partialSession = core.newSession(partialHookWs);
+      const partialSession = await core.newSession(partialHookWs);
       await core.prompt(
         partialSession,
         { text: "todos" },
@@ -2134,7 +2134,7 @@ test("plugin tools labeled execute or edit require permission by default unless 
       { ...makeConfig(model.baseUrl, dataDir), trustedExtensionDirs: [workspace] },
       new SessionStore(dataDir, { snapshotFsync: false }),
     );
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const prompted = [];
     await core.prompt(
       session,
@@ -2250,7 +2250,7 @@ test("plugin tools cannot shadow built-ins or MCP tools, sanitize names, default
       { ...makeConfig(model.baseUrl, dataDir), trustedExtensionDirs: [workspace] },
       new SessionStore(dataDir, { snapshotFsync: false }),
     );
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     session.mcpTools = [
       {
         modelName: "mcp_dup",
@@ -2381,7 +2381,7 @@ test("live MCP refresh mid-step cannot redirect a plugin call, and plugin rawOut
       new SessionStore(dataDir, { snapshotFsync: false }),
     );
     coreRef = core;
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     sessionRef = session;
     const updates = [];
     await core.prompt(
@@ -2463,7 +2463,7 @@ test("edits to separate files run in parallel while same-file, AGENTS.md, and ho
 
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
 
     let activePermissions = 0;
     let maxConcurrentPermissions = 0;

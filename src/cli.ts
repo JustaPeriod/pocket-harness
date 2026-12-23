@@ -422,15 +422,15 @@ async function runSessions(loaded: LoadedConfig, archived: CliOptions["archived"
   process.stdout.write(sessions.map((session) => formatSessionLine(session, formatTokenCount)).join(""));
 }
 
-function loadSessionForCli(
+async function loadSessionForCli(
   core: HarnessCore,
   sessionId: string,
   cwd: string,
   cwdExplicit: boolean,
   fullAccess = false,
-): AgentSession {
+): Promise<AgentSession> {
   try {
-    const session = core.loadSession(sessionId, cwdExplicit ? cwd : undefined);
+    const session = await core.loadSessionAsync(sessionId, cwdExplicit ? cwd : undefined);
     core.setSessionFullAccess(session, fullAccess);
     return session;
   } catch (error) {
@@ -454,8 +454,8 @@ async function runOneShot(
   const core = createCore(loaded, runtime, options.fullAccess);
   const session =
     options.resume === undefined
-      ? core.newSession(options.cwd)
-      : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit, core.config.fullAccess === true);
+      ? await core.newSession(options.cwd)
+      : await loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit, core.config.fullAccess === true);
   if (core.catalog instanceof runtime.ModelCatalog) {
     core.catalog.setUpdatedListener((models) => {
       if (core.isLiveConfigSession(session)) {
@@ -508,8 +508,8 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
   const core = createCore(loaded, runtime, options.fullAccess);
   let session: AgentSession =
     options.resume === undefined
-      ? core.newSession(options.cwd)
-      : loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit, core.config.fullAccess === true);
+      ? await core.newSession(options.cwd)
+      : await loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit, core.config.fullAccess === true);
   if (core.catalog instanceof runtime.ModelCatalog) {
     core.catalog.setUpdatedListener((models) => {
       if (core.isLiveConfigSession(session)) {
@@ -597,23 +597,23 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
         continue;
       }
       if (trimmed === "/undo") {
-        process.stderr.write(`${core.undoSession(session)}\n`);
+        process.stderr.write(`${await core.undoSession(session)}\n`);
         continue;
       }
       if (trimmed === "/redo") {
-        process.stderr.write(`${core.redoSession(session)}\n`);
+        process.stderr.write(`${await core.redoSession(session)}\n`);
         continue;
       }
       if (trimmed === "/efficient-mode" || trimmed.startsWith("/efficient-mode ")) {
         const arg = trimmed.slice("/efficient-mode".length).trim();
         const outcome = core.handleEfficientModeCommand(session, arg);
-        if (outcome.changed) core.persistSession(session);
+        if (outcome.changed) await core.persistSessionAsync(session);
         process.stderr.write(`${outcome.notice}\n`);
         continue;
       }
       if (trimmed === "/branch" || trimmed.startsWith("/branch ")) {
         const title = trimmed.slice("/branch".length).trim();
-        const branch = core.branchSession(session, title);
+        const branch = await core.branchSessionAsync(session, title);
         core.cancelBackgroundWork(session);
         await applyCatalogMetadata(core, branch, runtime);
         session = branch;
@@ -692,7 +692,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
           continue;
         }
         try {
-          const resumed = loadSessionForCli(core, sessionId, options.cwd, false, core.config.fullAccess === true);
+          const resumed = await loadSessionForCli(core, sessionId, options.cwd, false, core.config.fullAccess === true);
           core.cancelBackgroundWork(session);
           await applyCatalogMetadata(core, resumed, runtime);
           session = resumed;
@@ -703,7 +703,7 @@ async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promis
         continue;
       }
       if (trimmed === "/clear") {
-        const fresh = core.newSession(session.cwd);
+        const fresh = await core.newSession(session.cwd);
         core.cancelBackgroundWork(session);
         await applyCatalogMetadata(core, fresh, runtime);
         session = fresh;

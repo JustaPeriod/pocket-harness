@@ -91,7 +91,7 @@ test("catalog parsing reads optional max output limits from several shapes", asy
   }
 });
 
-test("output-limit errors are classified separately from context overflow", () => {
+test("output-limit errors are classified separately from context overflow", async () => {
   const numeric = new LlmError(
     'Model request failed with HTTP 400: {"error":{"type":"invalid_request_error","message":"max_tokens must be <= 4096"}}',
     { status: 400, code: "invalid_request_error" },
@@ -258,7 +258,7 @@ test("compaction clamps by the catalog output limit and retries with smaller bud
       return { stop, events, session };
     };
     const runManualCompact = async (maxOutputTokens) => {
-      const session = core.newSession(workspace);
+      const session = await core.newSession(workspace);
       session.messages = [
         { role: "user", content: "Do work" },
         { role: "assistant", content: "Work done" },
@@ -315,7 +315,7 @@ test("compaction clamps by the catalog output limit and retries with smaller bud
     assert.equal(fresh.session.compactionOutputCap, undefined);
 
     state.requests = [];
-    const reloaded = core.loadSession(hinted.session.id);
+    const reloaded = await core.loadSessionAsync(hinted.session.id);
     assert.equal(reloaded.compactionOutputCap, undefined);
     reloaded.messages = [
       { role: "user", content: "Reloaded work" },

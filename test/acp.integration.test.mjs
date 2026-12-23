@@ -839,13 +839,13 @@ test("ACP subagents are capability gated, restricted, and replayed under the par
     await legacyClient.request("session/prompt", { sessionId: legacy.sessionId, prompt: [{ type: "text", text: "Delegate child" }] });
     assert.equal(legacyClient.notifications.some((entry) => entry.params?.update?.sessionUpdate === "subagent_update"), false);
     const store = new SessionStore(dataDir);
-    assert.equal(store.load(childId).subagentParentSessionId, parent.sessionId);
-    const legacyChildren = store.list().filter((entry) => entry.subagentParentSessionId === legacy.sessionId);
+    assert.equal((await store.loadAsync(childId)).subagentParentSessionId, parent.sessionId);
+    const legacyChildren = (await store.listAsync()).filter((entry) => entry.subagentParentSessionId === legacy.sessionId);
     assert.equal(legacyChildren.length, 1);
     await client.request("session/delete", { sessionId: parent.sessionId });
-    assert.throws(() => store.load(childId), /Unknown session/);
+    await assert.rejects(async () => await store.loadAsync(childId), /Unknown session/);
     await legacyClient.request("session/delete", { sessionId: legacy.sessionId });
-    assert.throws(() => store.load(legacyChildren[0].id), /Unknown session/);
+    await assert.rejects(async () => await store.loadAsync(legacyChildren[0].id), /Unknown session/);
   } finally {
     await legacyClient?.close();
     await client.close();
@@ -870,9 +870,9 @@ test("deleting an active ACP session removes its running subagent without recrea
     await client.request("session/delete", { sessionId: parent.sessionId });
     await prompt;
     const store = new SessionStore(dataDir);
-    assert.throws(() => store.load(parent.sessionId), /Unknown session/);
-    assert.throws(() => store.load(childId), /Unknown session/);
-    assert.equal(store.list().some((entry) => entry.subagentParentSessionId === parent.sessionId), false);
+    await assert.rejects(async () => await store.loadAsync(parent.sessionId), /Unknown session/);
+    await assert.rejects(async () => await store.loadAsync(childId), /Unknown session/);
+    assert.equal((await store.listAsync()).some((entry) => entry.subagentParentSessionId === parent.sessionId), false);
     assert.equal(fs.existsSync(path.join(dataDir, "sessions", `${parent.sessionId}.cursors`)), false);
   } finally {
     await client.close();
@@ -918,7 +918,7 @@ test("ACP archive and status preserve sessions and support archive filters", asy
     const second = await client.request("session/new", { cwd: workspace, mcpServers: [] });
     await client.request("session/prompt", { sessionId: first.sessionId, prompt: [{ type: "text", text: "Remember this conversation" }] });
     const store = new SessionStore(dataDir);
-    const before = store.load(first.sessionId);
+    const before = await store.loadAsync(first.sessionId);
     assert.deepEqual(await client.request("session/status", { sessionId: first.sessionId }), { status: "open" });
     assert.deepEqual(await client.request("session/archive", { sessionId: first.sessionId }), {});
     assert.deepEqual(await client.request("session/archive", { sessionId: first.sessionId }), {});
@@ -930,8 +930,8 @@ test("ACP archive and status preserve sessions and support archive filters", asy
     assert.deepEqual((await client.request("session/list", { cwd: workspace })).sessions.map((entry) => entry.sessionId), [second.sessionId]);
     assert.deepEqual((await client.request("session/list", { cwd: workspace, archived: "only" })).sessions.map((entry) => entry.sessionId), [first.sessionId]);
     await assert.rejects(client.request("session/list", { cwd: workspace, archived: "other" }), (error) => error.code === -32602);
-    assert.equal(store.load(first.sessionId).updatedAt, before.updatedAt);
-    assert.deepEqual(store.load(first.sessionId).transcript, before.transcript);
+    assert.equal((await store.loadAsync(first.sessionId)).updatedAt, before.updatedAt);
+    assert.deepEqual((await store.loadAsync(first.sessionId)).transcript, before.transcript);
     await client.close();
     client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
     await client.request("initialize", t3InitializeParams());
@@ -970,7 +970,7 @@ test("archiving an active session remains effective after a cancelled child sett
     assert.deepEqual(await client.request("session/status", { sessionId: parent.sessionId }), { status: "saved" });
     fs.writeFileSync(path.join(workspace, "child-release"), "release");
     assert.equal((await prompt).stopReason, "cancelled");
-    assert.equal(new SessionStore(dataDir).load(parent.sessionId).archived, true);
+    assert.equal((await new SessionStore(dataDir).loadAsync(parent.sessionId)).archived, true);
     assert.deepEqual((await client.request("session/list", { cwd: workspace })).sessions, []);
     assert.deepEqual((await client.request("session/list", { cwd: workspace, archived: "only" })).sessions.map((entry) => entry.sessionId), [parent.sessionId]);
   } finally {
@@ -1237,7 +1237,7 @@ test("ACP audio and PDF attachments reach the model and survive session replay",
       { type: "file", file: { filename: "urn_attachment_report.pdf", file_data: "data:application/pdf;base64,BAUG" } },
       { type: "text", text: "Together" },
     ]);
-    assert.deepEqual(new SessionStore(dataDir).load(sessionId).transcript.find((entry) => entry.role === "user").parts.map((part) => part.type), ["text", "audio", "file", "text"]);
+    assert.deepEqual((await new SessionStore(dataDir).loadAsync(sessionId)).transcript.find((entry) => entry.role === "user").parts.map((part) => part.type), ["text", "audio", "file", "text"]);
     await assert.rejects(client.request("session/prompt", { sessionId, prompt: [{ type: "audio", mimeType: "audio/ogg", data: "AQID" }] }), /WAV and MP3/);
     await assert.rejects(client.request("session/prompt", { sessionId, prompt: [{ type: "resource", resource: { uri: "file:///data.zip", mimeType: "application/zip", blob: "AQID" } }] }), /PDF file attachments/);
     await assert.rejects(client.request("session/prompt", { sessionId, prompt: [{ type: "audio", mimeType: "audio/wav", data: "not base64" }] }), /base64/);
@@ -1397,7 +1397,7 @@ test("deleting a session while its prompt hook is running cannot recreate cursor
     await client.request("session/delete", { sessionId: parent.sessionId });
     fs.writeFileSync(path.join(workspace, "hook-release"), "release");
     assert.equal((await prompt).stopReason, "cancelled");
-    assert.throws(() => new SessionStore(dataDir).load(parent.sessionId), /Unknown session/);
+    await assert.rejects(async () => await new SessionStore(dataDir).loadAsync(parent.sessionId), /Unknown session/);
     assert.equal(fs.existsSync(cursorDir), false);
     assert.equal(model.calls.some((body) => lastUserText(body) === "Blocked prompt hook"), false);
   } finally {
@@ -1427,7 +1427,7 @@ test("closing then deleting an ACP session cannot recreate its running subagent"
     prompt.catch(() => {});
     await waitForTestFile(path.join(workspace, "child-started"));
     const childId = client.notifications.find((entry) => entry.params?.update?.sessionUpdate === "subagent_update").params.update.sessionId;
-    new SessionStore(dataDir).delete(childId);
+    await new SessionStore(dataDir).deleteAsync(childId);
     assert.equal(new SessionStore(dataDir).exists(childId), false);
     await assert.rejects(client.request("session/close", { sessionId: childId }), (error) => error.code === -32602 && /Subagent sessions/.test(error.message));
     await client.request("session/close", { sessionId: parent.sessionId });
@@ -1435,9 +1435,9 @@ test("closing then deleting an ACP session cannot recreate its running subagent"
     fs.writeFileSync(path.join(workspace, "child-release"), "release");
     assert.equal((await prompt).stopReason, "cancelled");
     const store = new SessionStore(dataDir);
-    assert.throws(() => store.load(parent.sessionId), /Unknown session/);
-    assert.throws(() => store.load(childId), /Unknown session/);
-    assert.equal(store.list().some((entry) => entry.subagentParentSessionId === parent.sessionId), false);
+    await assert.rejects(async () => await store.loadAsync(parent.sessionId), /Unknown session/);
+    await assert.rejects(async () => await store.loadAsync(childId), /Unknown session/);
+    assert.equal((await store.listAsync()).some((entry) => entry.subagentParentSessionId === parent.sessionId), false);
     assert.equal(fs.existsSync(path.join(dataDir, "sessions", `${parent.sessionId}.cursors`)), false);
   } finally {
     fs.writeFileSync(path.join(workspace, "child-release"), "release");
@@ -1474,7 +1474,7 @@ test("a closed ACP session cannot be reopened or edited until its cancelled prom
     fs.writeFileSync(path.join(workspace, "child-release"), "release");
     assert.equal((await prompt).stopReason, "cancelled");
     await client.request("session/resume", { sessionId: parent.sessionId, cwd: workspace, mcpServers: [] });
-    assert.equal(new SessionStore(dataDir).load(parent.sessionId).transcript.some((entry) => entry.role === "user" && entry.text === "Delegate blocked child"), true);
+    assert.equal((await new SessionStore(dataDir).loadAsync(parent.sessionId)).transcript.some((entry) => entry.role === "user" && entry.text === "Delegate blocked child"), true);
   } finally {
     fs.writeFileSync(path.join(workspace, "child-release"), "release");
     await client.close();
@@ -1502,8 +1502,8 @@ test("rewinding removes only subagent sessions from the discarded history", asyn
     const rewind = client.notifications.find((entry) => entry.params?.update?.sessionUpdate === "cursor_update" && entry.params.update.capabilities.rewind).params.update.cursorId;
     assert.deepEqual(await client.request("_session/rewind", { sessionId: parent.sessionId, cursorId: rewind }), { rewound: true });
     const store = new SessionStore(dataDir);
-    assert.equal(store.load(children[0]).subagentParentSessionId, parent.sessionId);
-    assert.throws(() => store.load(children[1]), /Unknown session/);
+    assert.equal((await store.loadAsync(children[0])).subagentParentSessionId, parent.sessionId);
+    await assert.rejects(async () => await store.loadAsync(children[1]), /Unknown session/);
   } finally {
     await client.close();
     await model.close();
@@ -1527,13 +1527,13 @@ test("cursor forks use the checkpoint plan while rewinds preserve and replay the
     const cursorId = client.notifications.find((entry) => entry.params?.update?.sessionUpdate === "cursor_update" && entry.params.update.capabilities.rewind).params.update.cursorId;
     const fork = await client.request("session/fork", { sessionId: parent.sessionId, cwd: workspace, cursorId, mcpServers: [] });
     const store = new SessionStore(dataDir);
-    assert.equal(store.load(fork.sessionId).todos[0].content, "Set plan earlier");
+    assert.equal((await store.loadAsync(fork.sessionId)).todos[0].content, "Set plan earlier");
     let replayStart = client.notifications.length;
     await client.request("session/load", { sessionId: fork.sessionId, cwd: workspace, mcpServers: [] });
     let plans = client.notifications.slice(replayStart).filter((entry) => entry.params?.sessionId === fork.sessionId && entry.params.update.sessionUpdate === "plan");
     assert.equal(plans.at(-1).params.update.entries[0].content, "Set plan earlier");
     assert.deepEqual(await client.request("_session/rewind", { sessionId: parent.sessionId, cursorId }), { rewound: true });
-    assert.equal(store.load(parent.sessionId).todos[0].content, "Set plan later");
+    assert.equal((await store.loadAsync(parent.sessionId)).todos[0].content, "Set plan later");
     await client.request("session/close", { sessionId: parent.sessionId });
     replayStart = client.notifications.length;
     await client.request("session/load", { sessionId: parent.sessionId, cwd: workspace, mcpServers: [] });
@@ -1565,17 +1565,17 @@ test("cursor announcements are valid after resume without replay and eviction", 
       await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: `Turn ${turn}` }] });
     }
     const store = new SessionStore(dataDir, { snapshotFsync: false });
-    const atLimit = store.load(parent.sessionId).cursors;
+    const atLimit = (await store.loadAsync(parent.sessionId)).cursors;
     assert.equal(atLimit.length, 50);
     assert.ok(atLimit.some((cursor) => cursor.id === firstEnd));
-    assert.doesNotThrow(() => store.loadCursor(parent.sessionId, firstEnd));
+    await assert.doesNotReject(async () => await store.loadCursorAsync(parent.sessionId, firstEnd));
     for (let turn = 24; turn < 27; turn++) {
       await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: `Turn ${turn}` }] });
     }
-    const afterEviction = store.load(parent.sessionId).cursors;
+    const afterEviction = (await store.loadAsync(parent.sessionId)).cursors;
     assert.equal(afterEviction.length, 50);
     assert.equal(afterEviction.some((cursor) => cursor.id === firstEnd), false);
-    assert.throws(() => store.loadCursor(parent.sessionId, firstEnd));
+    await assert.rejects(async () => await store.loadCursorAsync(parent.sessionId, firstEnd));
     const announced = new Set();
     const visibleMessages = new Set();
     let invalidations = 0;
@@ -1630,16 +1630,16 @@ test("ACP cursors fork and privately rewind a persisted conversation", async () 
     assert.equal(rewindUpdates[0].params.update.anchor.position, "after");
     const fork = await client.request("session/fork", { sessionId: parent.sessionId, cwd: workspace, cursorId, mcpServers: [] });
     const store = new SessionStore(dataDir, { snapshotFsync: false });
-    assert.deepEqual(store.load(fork.sessionId).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text), ["First turn"]);
-    assert.deepEqual(store.load(parent.sessionId).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text), ["First turn", "Second turn", "Third turn"]);
+    assert.deepEqual((await store.loadAsync(fork.sessionId)).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text), ["First turn"]);
+    assert.deepEqual((await store.loadAsync(parent.sessionId)).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text), ["First turn", "Second turn", "Third turn"]);
     const endFork = await client.request("session/fork", { sessionId: parent.sessionId, cwd: workspace, cursorId: firstEnd.cursorId, mcpServers: [] });
-    assert.deepEqual(store.load(endFork.sessionId).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text), ["First turn"]);
+    assert.deepEqual((await store.loadAsync(endFork.sessionId)).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text), ["First turn"]);
     await assert.rejects(client.request("_session/rewind", { sessionId: parent.sessionId, cursorId: firstEnd.cursorId }), (error) => error.code === -32602);
     await client.close();
     client = new AcpClient(serverEnvironment(model.baseUrl, dataDir));
     await client.request("initialize", params);
     const unopenedFork = await client.request("session/fork", { sessionId: parent.sessionId, cwd: workspace, cursorId: firstEnd.cursorId, mcpServers: [] });
-    assert.deepEqual(store.load(unopenedFork.sessionId).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text), ["First turn"]);
+    assert.deepEqual((await store.loadAsync(unopenedFork.sessionId)).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text), ["First turn"]);
     await client.request("session/load", { sessionId: parent.sessionId, cwd: workspace, mcpServers: [] });
     assert.ok(client.notifications.some((entry) => entry.params?.update?.sessionUpdate === "cursor_update" && entry.params.update.cursorId === cursorId));
     assert.ok(client.notifications.some((entry) => entry.params?.update?.sessionUpdate === "cursor_update" && entry.params.update.cursorId === firstEnd.cursorId && entry.params.update.anchor?.type === "agent_message"));
@@ -1652,7 +1652,7 @@ test("ACP cursors fork and privately rewind a persisted conversation", async () 
     await busyPrompt;
     assert.deepEqual(await client.request("_session/rewind", { sessionId: parent.sessionId, cursorId }), { rewound: true });
     assert.equal(fs.readFileSync(preservedFile, "utf8"), "keep workspace changes");
-    assert.deepEqual(new SessionStore(dataDir).load(parent.sessionId).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text), ["First turn"]);
+    assert.deepEqual((await new SessionStore(dataDir).loadAsync(parent.sessionId)).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text), ["First turn"]);
     await assert.rejects(client.request("_session/rewind", { sessionId: parent.sessionId, cursorId }), (error) => error.code === -32602);
     await assert.rejects(client.request("session/fork", { sessionId: parent.sessionId, cwd: workspace, cursorId, mcpServers: [] }), (error) => error.code === -32602);
     const beforeReplay = client.notifications.length;
@@ -1720,7 +1720,7 @@ test("ACP standard session/rewind rewinds at end and pre-turn cursors and emits 
     const afterRewind = await client.request("session/prompt", { sessionId: parent.sessionId, prompt: [{ type: "text", text: "After rewind" }] });
     assert.equal(afterRewind.stopReason, "end_turn");
     assert.deepEqual(
-      new SessionStore(dataDir).load(parent.sessionId).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text),
+      (await new SessionStore(dataDir).loadAsync(parent.sessionId)).transcript.filter((entry) => entry.role === "user").map((entry) => entry.text),
       ["First", "After rewind"],
     );
   } finally {
@@ -2267,16 +2267,16 @@ test("a config update racing a session resume cannot be silently lost", async ()
     const resume = second.request("session/resume", { sessionId: created.sessionId, cwd: workspace, mcpServers: [] });
     const store = new SessionStore(dataDir);
     const deadline = Date.now() + 5000;
-    while (store.load(created.sessionId).additionalDirectories.length > 0 && Date.now() < deadline) {
+    while ((await store.loadAsync(created.sessionId)).additionalDirectories.length > 0 && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    assert.deepEqual(store.load(created.sessionId).additionalDirectories, []);
+    assert.deepEqual((await store.loadAsync(created.sessionId)).additionalDirectories, []);
     releaseCatalog();
     const [configResult] = await Promise.all([config, resume]);
     if (configResult.error !== undefined) {
       assert.match(configResult.error.message, /session operation is already in progress/);
     } else {
-      assert.equal(store.load(created.sessionId).fullAccess, true);
+      assert.equal((await store.loadAsync(created.sessionId)).fullAccess, true);
     }
   } finally {
     releaseCatalog();
@@ -2307,11 +2307,11 @@ test("forking a closed session accepts a replacement for a removed workspace", a
     fs.rmSync(oldExtra, { recursive: true, force: true });
     const forked = await client.request("session/fork", { sessionId: created.sessionId, cwd: newWorkspace, additionalDirectories: [], mcpServers: [] });
     const store = new SessionStore(dataDir);
-    const parent = store.load(created.sessionId);
+    const parent = await store.loadAsync(created.sessionId);
     assert.equal(parent.cwd, canonicalOldWorkspace);
     assert.deepEqual(parent.additionalDirectories, [canonicalOldExtra]);
     assert.deepEqual(parent.childSessionIds, [forked.sessionId]);
-    const child = store.load(forked.sessionId);
+    const child = await store.loadAsync(forked.sessionId);
     assert.equal(child.cwd, fs.realpathSync.native(newWorkspace));
     assert.deepEqual(child.additionalDirectories, []);
     assert.equal(child.parentSessionId, created.sessionId);
@@ -3155,7 +3155,7 @@ test("truncated and refused turns with persisted assistant text do not publish a
     const beforeRefuse = client.notifications.length;
     assert.equal((await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Refuse me" }] })).stopReason, "refusal");
 
-    const saved = new SessionStore(dataDir).load(sessionId);
+    const saved = await new SessionStore(dataDir).loadAsync(sessionId);
     assert.equal(saved.transcript.filter((entry) => entry.role === "assistant" && entry.text === "Incomplete reply").length, 2);
     assert.equal((saved.cursors ?? []).some((cursor) => cursor.endAnchorMessageId !== undefined), false);
     const secondTurnCursors = client.notifications.slice(beforeRefuse).filter((n) => n.params?.update?.sessionUpdate === "cursor_update");
@@ -3368,7 +3368,7 @@ test("ACP defers session config changes made during an active turn until the nex
     assert.deepEqual(seenModels, ["model-a", "model-a", "model-b"]);
     assert.deepEqual(seenEfforts, ["off", "off", "high"]);
 
-    const saved = new SessionStore(dataDir).load(sessionId);
+    const saved = await new SessionStore(dataDir).loadAsync(sessionId);
     assert.equal(saved.model, "model-b");
     assert.equal(saved.reasoningEffort, "high");
   } finally {

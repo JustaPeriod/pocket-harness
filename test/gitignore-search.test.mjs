@@ -132,7 +132,7 @@ test("search_files and glob honor root, nested, and git exclude ignore rules", a
   }
 });
 
-test("compilePathGlob fast paths match standard patterns and reject line breaks or slash crossings", () => {
+test("compilePathGlob fast paths match standard patterns and reject line breaks or slash crossings", async () => {
   const anyTs = compilePathGlob("**/*.ts");
   assert.equal(anyTs.test("a.ts"), true);
   assert.equal(anyTs.test("src/nested/a.ts"), true);

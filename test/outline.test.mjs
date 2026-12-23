@@ -30,7 +30,7 @@ function makeContext(root) {
   };
 }
 
-test("detectOutline extracts declarations across TS, Python, Go, Rust, Markdown, JSON, YAML, and TOML", () => {
+test("detectOutline extracts declarations across TS, Python, Go, Rust, Markdown, JSON, YAML, and TOML", async () => {
   const tsLines = [
     "import {",
     "  type ImportedType,",
@@ -196,7 +196,7 @@ test("detectOutline extracts declarations across TS, Python, Go, Rust, Markdown,
   assert.deepEqual(unknownOut.entries, []);
 });
 
-test("findEnclosingSymbol respects closed braces and indentation", () => {
+test("findEnclosingSymbol respects closed braces and indentation", async () => {
   const lines = [
     "class Service {",
     "  first() {",
@@ -357,7 +357,7 @@ test("search_files adds enclosing-symbol labels per block when declaration is ou
   }
 });
 
-test("detectOutline and findEnclosingSymbol handle review regressions across languages, strings, scopes, and performance", () => {
+test("detectOutline and findEnclosingSymbol handle review regressions across languages, strings, scopes, and performance", async () => {
   // 1. Single-line / bodyless declarations must NOT enclose subsequent indented lines.
   const singleLineTs = [
     "export type Mode = 'fast' | 'safe';",
@@ -573,7 +573,7 @@ test("read_file outline handles empty files, outline: false with range, and abor
   }
 });
 
-test("detectOutline and findEnclosingSymbol handle nested scopes, JS regexes, Go raw strings, shell ${#var}, Python continuations, TS destructured params, and inline C-family bodies", () => {
+test("detectOutline and findEnclosingSymbol handle nested scopes, JS regexes, Go raw strings, shell ${#var}, Python continuations, TS destructured params, and inline C-family bodies", async () => {
   // 1. JS regex literals /[/*]/ and /\{/ must not hide declarations or leak braces.
   const regexTs = [
     "function first() {",
@@ -667,7 +667,7 @@ test("detectOutline and findEnclosingSymbol handle nested scopes, JS regexes, Go
   assert.ok(Date.now() - started < 500, `deeply nested outline took too long: ${Date.now() - started}ms`);
 });
 
-test("detectOutline handles division perf, regex after if(...), TS object return types, nested multiline fns, Python backslash continuations, C# verbatim strings, shell heredocs, and single-line C++ structs", () => {
+test("detectOutline handles division perf, regex after if(...), TS object return types, nested multiline fns, Python backslash continuations, C# verbatim strings, shell heredocs, and single-line C++ structs", async () => {
   // 1. 128 KB division expression stays linear time (< 500ms).
   const divStart = Date.now();
   const longDiv = [`const v = ${"a++ / ".repeat(20_000)}1;`];

@@ -28,7 +28,7 @@ import {
   withConversationSummary,
 } from "../dist/context.js";
 
-test("compaction defaults scale from a 1,048,576 token window", () => {
+test("compaction defaults scale from a 1,048,576 token window", async () => {
   const windowSize = 1_048_576;
   const reserve = resolveCompactionReserve(windowSize, undefined, undefined);
   assert.equal(reserve, Math.floor(windowSize * 0.15));
@@ -45,7 +45,7 @@ test("compaction defaults scale from a 1,048,576 token window", () => {
   assert.equal(resolvePrecomputeTrigger(1_048_576, 891_290), 838_862);
 });
 
-test("history split keeps whole recent turns and supports full compaction", () => {
+test("history split keeps whole recent turns and supports full compaction", async () => {
   const messages = [
     { role: "user", content: "first question" },
     { role: "assistant", content: "first answer" },
@@ -66,7 +66,7 @@ test("history split keeps whole recent turns and supports full compaction", () =
   assert.deepEqual(fullReset.recent, []);
 });
 
-test("compaction transcript reduces in levels and adds grounding facts", () => {
+test("compaction transcript reduces in levels and adds grounding facts", async () => {
   const messages = [
     { role: "user", content: `Question ${"u".repeat(5_000)}` },
     {
@@ -148,7 +148,7 @@ test("compaction transcript reduces in levels and adds grounding facts", () => {
   assert.ok(COMPACTION_SYSTEM_PROMPT.includes("## Open work"));
 });
 
-test("tool pruning protects the newest tokens, requires savings, and archives the original", () => {
+test("tool pruning protects the newest tokens, requires savings, and archives the original", async () => {
   const core = new HarnessCore({}, {});
   const oldOutput = "A".repeat(8_000);
   const newOutput = "B".repeat(12_000);
@@ -189,7 +189,7 @@ test("tool pruning protects the newest tokens, requires savings, and archives th
   assert.equal(session.archivedMessages[0].content, oldOutput);
 });
 
-test("tool pruning runs newest eligible outputs first to preserve the prompt cache prefix", () => {
+test("tool pruning runs newest eligible outputs first to preserve the prompt cache prefix", async () => {
   const core = new HarnessCore({}, {});
   const oldOutput = "A".repeat(8_000);
   const midOutput = "B".repeat(8_000);
@@ -239,7 +239,7 @@ test("tool pruning runs newest eligible outputs first to preserve the prompt cac
   assert.equal(session.archivedMessages[0].content, midOutput);
 });
 
-test("archived image payloads are bounded per image and per session", () => {
+test("archived image payloads are bounded per image and per session", async () => {
   const small = {
     role: "user",
     content: [
@@ -299,7 +299,7 @@ test("archived image payloads are bounded per image and per session", () => {
   assert.deepEqual(defaults, [2, 3]);
 });
 
-test("estimateMessageTokens scales audio and file attachments by decoded size", () => {
+test("estimateMessageTokens scales audio and file attachments by decoded size", async () => {
   const imageMsg = {
     role: "user",
     content: [{ type: "image", mimeType: "image/png", data: "A".repeat(400_000) }],
@@ -324,7 +324,7 @@ test("estimateMessageTokens scales audio and file attachments by decoded size", 
   assert.ok(estimateMessageTokens(largeAudio, 2) > estimateMessageTokens(largeAudio, 1));
 });
 
-test("withConversationSummary stays cache-stable while formatPostCompactionLiveState formats todos and capped jobs", () => {
+test("withConversationSummary stays cache-stable while formatPostCompactionLiveState formats todos and capped jobs", async () => {
   assert.equal(withConversationSummary("base", undefined), "base");
   assert.equal(
     formatPostCompactionLiveState(undefined, {
@@ -452,7 +452,7 @@ test("withConversationSummary stays cache-stable while formatPostCompactionLiveS
   assert.ok(!emptyState.includes("Repository instructions reminder"));
 });
 
-test("post-compaction skills scale 8% total / 4% per skill with no cap and prioritize last to first", () => {
+test("post-compaction skills scale 8% total / 4% per skill with no cap and prioritize last to first", async () => {
   assert.deepEqual(resolveSummarySkillBudgets(32_000), {
     perSkillChars: 5_120,
     totalChars: 10_240,
@@ -538,7 +538,7 @@ test("post-compaction skills scale 8% total / 4% per skill with no cap and prior
   assert.ok(reloadedHugeState.length < 1_000, "long description should be bounded");
 });
 
-test("edited oversized skills are not treated as already loaded in recent messages", () => {
+test("edited oversized skills are not treated as already loaded in recent messages", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ph-skill-edit-"));
   try {
     const skillDir = path.join(root, ".pocket-harness", "skills", "big-skill");
@@ -590,7 +590,7 @@ test("edited oversized skills are not treated as already loaded in recent messag
   }
 });
 
-test("tool pruning protects loaded skill outputs while pruning other older tool outputs", () => {
+test("tool pruning protects loaded skill outputs while pruning other older tool outputs", async () => {
   const core = new HarnessCore({}, {});
   const skillOutput = `Skill demo:\n\n${"S".repeat(8_000)}`;
   const otherOldOutput = "A".repeat(8_000);
@@ -637,7 +637,7 @@ test("tool pruning protects loaded skill outputs while pruning other older tool 
   assert.equal(session.messages[4].content, newOutput);
 });
 
-test("serializeTranscriptLevel labels tool-origin user messages as tool attachments and excludes them in user_only", () => {
+test("serializeTranscriptLevel labels tool-origin user messages as tool attachments and excludes them in user_only", async () => {
   const messages = [
     { role: "user", content: "Inspect the screenshot" },
     {

@@ -75,7 +75,7 @@ function makeHost() {
   };
 }
 
-test("buildSystemPrompt prepends EFFICIENT_MODE_INSTRUCTION as the first line when enabled", () => {
+test("buildSystemPrompt prepends EFFICIENT_MODE_INSTRUCTION as the first line when enabled", async () => {
   const tmp = makeTempDir();
   try {
     const workspace = new Workspace(tmp.dir);
@@ -106,7 +106,7 @@ test("/efficient-mode toggles, sets on/off/status, updates systemPrompt first li
   try {
     const store = new SessionStore(dataDir);
     const core = new HarnessCore(makeConfig(dataDir), store);
-    const session = core.newSession(cwd);
+    const session = await core.newSession(cwd);
     const host = makeHost();
     const signal = new AbortController().signal;
 
@@ -122,12 +122,12 @@ test("/efficient-mode toggles, sets on/off/status, updates systemPrompt first li
     });
     await core.prompt(session, { text: "/efficient-mode status" }, host, signal);
     assert.equal(host.texts.at(-1), "Efficient mode is currently disabled.");
-    assert.ok(store.load(session.id).transcript.some((entry) => entry.id === "evt-status"));
-    assert.equal(store.load(session.id).efficientMode, undefined);
+    assert.ok((await store.loadAsync(session.id)).transcript.some((entry) => entry.id === "evt-status"));
+    assert.equal((await store.loadAsync(session.id)).efficientMode, undefined);
 
     // Resumed session without explicit override inherits changed global config
     const coreGlobalOn = new HarnessCore(makeConfig(dataDir, { efficientMode: true }), store);
-    const inheritedReloaded = coreGlobalOn.loadSession(session.id);
+    const inheritedReloaded = await coreGlobalOn.loadSessionAsync(session.id);
     assert.equal(inheritedReloaded.efficientMode, undefined);
     assert.equal(inheritedReloaded.systemPrompt.split("\n")[0], EFFICIENT_MODE_INSTRUCTION);
 
@@ -139,16 +139,16 @@ test("/efficient-mode toggles, sets on/off/status, updates systemPrompt first li
     assert.equal(host.texts.at(-1), "Efficient mode enabled.");
 
     // Persists explicit override across reload and fork (even when global config is false)
-    const reloaded = core.loadSession(session.id);
+    const reloaded = await core.loadSessionAsync(session.id);
     assert.equal(reloaded.efficientMode, true);
     assert.equal(reloaded.systemPrompt.split("\n")[0], EFFICIENT_MODE_INSTRUCTION);
 
-    const forked = core.forkSession(session);
+    const forked = await core.forkSession(session);
     assert.equal(forked.efficientMode, true);
     assert.equal(forked.systemPrompt.split("\n")[0], EFFICIENT_MODE_INSTRUCTION);
 
     // Child subagent system prompt suffix is preserved when toggling efficient mode
-    const child = core.newSession(cwd, [], undefined, { subagentParentSessionId: session.id });
+    const child = await core.newSession(cwd, [], undefined, { subagentParentSessionId: session.id });
     const suffix = "\n\nSkills enabled for this session (not yet loaded — load with the skill tool when needed for your task): demo-skill";
     child.systemPrompt += suffix;
     session.activeSubagents = new Set([child]);
@@ -170,7 +170,7 @@ test("/efficient-mode toggles, sets on/off/status, updates systemPrompt first li
     assert.equal(session.efficientMode, false);
     assert.notEqual(session.systemPrompt.split("\n")[0], EFFICIENT_MODE_INSTRUCTION);
     assert.equal(host.texts.at(-1), "Efficient mode disabled.");
-    const overriddenReloaded = coreGlobalOn.loadSession(session.id);
+    const overriddenReloaded = await coreGlobalOn.loadSessionAsync(session.id);
     assert.equal(overriddenReloaded.efficientMode, false);
     assert.notEqual(overriddenReloaded.systemPrompt.split("\n")[0], EFFICIENT_MODE_INSTRUCTION);
 
@@ -187,7 +187,7 @@ test("/efficient-mode toggles, sets on/off/status, updates systemPrompt first li
 
     // Client override prompt that already starts with the instruction is not stripped on /efficient-mode off
     const clientPrompt = `${EFFICIENT_MODE_INSTRUCTION}\nClient custom rules.`;
-    const customSession = core.newSession(cwd, [], { mode: "override", text: clientPrompt });
+    const customSession = await core.newSession(cwd, [], { mode: "override", text: clientPrompt });
     assert.equal(customSession.systemPrompt.split("\n")[0], EFFICIENT_MODE_INSTRUCTION);
     await core.prompt(customSession, { text: "/efficient-mode off" }, host, signal);
     assert.equal(customSession.systemPrompt.split("\n")[0], EFFICIENT_MODE_INSTRUCTION);
@@ -222,7 +222,7 @@ test("toggling /efficient-mode updates wire instructions on Responses API", asyn
       makeConfig(dataDir, { baseUrl: `http://127.0.0.1:${port}/v1`, apiStyle: "responses" }),
       store,
     );
-    const session = core.newSession(cwd);
+    const session = await core.newSession(cwd);
     const host = makeHost();
     const signal = new AbortController().signal;
 
@@ -289,7 +289,7 @@ test("config.efficientMode defaults new sessions and Config UI exposes Global Se
 
     const store = new SessionStore(path.join(tmp.dir, "data"));
     const core = new HarnessCore(makeConfig(path.join(tmp.dir, "data"), { efficientMode: true }), store);
-    const session = core.newSession(projectDir);
+    const session = await core.newSession(projectDir);
     assert.equal(session.efficientMode, undefined);
     assert.equal(session.systemPrompt.split("\n")[0], EFFICIENT_MODE_INSTRUCTION);
   } finally {

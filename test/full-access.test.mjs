@@ -251,7 +251,7 @@ test("revoking full access restricts a running subagent", async () => {
   });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(cwd, [], undefined, { fullAccess: true });
+    const session = await core.newSession(cwd, [], undefined, { fullAccess: true });
     const permissions = [];
     const host = { emit: async () => {}, requestPermission: async (request) => { permissions.push(request.name); return "deny"; } };
     const prompt = core.prompt(session, { text: "delegate" }, host, new AbortController().signal);
@@ -291,7 +291,7 @@ test("revoking full access before execution requires permission for shell, plugi
   });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(cwd, [], undefined, { fullAccess: true });
+    const session = await core.newSession(cwd, [], undefined, { fullAccess: true });
     const permissions = [];
     const revoked = [];
     const host = {
@@ -396,12 +396,12 @@ test("HarnessCore fullAccess auto-approves tools, keeps extension approval, pers
   try {
     const config = makeConfig(model.baseUrl, dataDir, { fullAccess: false });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(cwd);
+    const session = await core.newSession(cwd);
     assert.equal(session.fullAccess, false);
     assert.equal(session.workspace.allowOutsideRoots, false);
 
     core.setSessionFullAccess(session, true);
-    core.persistSession(session);
+    await core.persistSessionAsync(session);
     assert.equal(session.workspace.allowOutsideRoots, true);
     assert.match(session.systemPrompt, /Full access mode is active/);
 
@@ -428,11 +428,11 @@ test("HarnessCore fullAccess auto-approves tools, keeps extension approval, pers
     assert.equal(fs.readFileSync(path.join(outside, "child.txt"), "utf8"), "child ok");
     assert.deepEqual(permissionRequests, ["workspace_extensions"]);
 
-    const reloaded = core.loadSession(session.id);
+    const reloaded = await core.loadSessionAsync(session.id);
     assert.equal(reloaded.fullAccess, true);
     assert.equal(reloaded.workspace.allowOutsideRoots, true);
 
-    const forked = core.forkSession(reloaded);
+    const forked = await core.forkSession(reloaded);
     assert.equal(forked.fullAccess, true);
     assert.equal(forked.workspace.allowOutsideRoots, true);
 
@@ -440,7 +440,7 @@ test("HarnessCore fullAccess auto-approves tools, keeps extension approval, pers
       makeConfig(model.baseUrl, dataDir, { fullAccess: true }),
       new SessionStore(dataDir, { snapshotFsync: false }),
     );
-    const turnedOff = restrictedCore.newSession(cwd, [], undefined, { fullAccess: false });
+    const turnedOff = await restrictedCore.newSession(cwd, [], undefined, { fullAccess: false });
     assert.equal(turnedOff.fullAccess, false);
     assert.equal(turnedOff.workspace.allowOutsideRoots, false);
     const childDeniedPerms = [];
@@ -527,14 +527,14 @@ test("POCKET_HARNESS_FULL_ACCESS env var and CLI --full-access work end to end",
     assert.equal(result.status, 0, result.stderr);
     assert.equal(fs.readFileSync(outsideFile, "utf8"), "cli full access");
     assert.match(result.stdout, /wrote it/);
-    const sessions = new SessionStore(dataDir, { snapshotFsync: false }).list();
+    const sessions = await new SessionStore(dataDir, { snapshotFsync: false }).listAsync();
     assert.equal(sessions.length, 1);
     const sessionId = sessions[0].id;
     fs.unlinkSync(outsideFile);
     const restricted = await runCli(["--resume", sessionId]);
     assert.equal(restricted.status, 0, restricted.stderr);
     assert.equal(fs.existsSync(outsideFile), false);
-    assert.equal(new SessionStore(dataDir, { snapshotFsync: false }).load(sessionId).fullAccess, false);
+    assert.equal((await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(sessionId)).fullAccess, false);
     const configured = await runCli(["--resume", sessionId], "true");
     assert.equal(configured.status, 0, configured.stderr);
     assert.equal(fs.readFileSync(outsideFile, "utf8"), "cli full access");
@@ -557,7 +557,7 @@ test("toggling full access mid-conversation preserves opening system prompt and 
   try {
     const config = makeConfig(model.baseUrl, dataDir, { fullAccess: false });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(cwd);
+    const session = await core.newSession(cwd);
     const host = {
       emit: async () => {},
       requestPermission: async () => "allow",

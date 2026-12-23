@@ -206,7 +206,7 @@ test("agent emits in-progress streaming tool updates before a shell completes", 
   try {
     const config = makeConfig(dataDir, { baseUrl: model.baseUrl });
     const core = new HarnessCore(config, new SessionStore(dataDir));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const events = [];
     const host = {
       async emit(event) {
@@ -518,7 +518,7 @@ test("shell reports stream diagnostics, accepts 30-minute foreground timeout, an
 
     // Unread background job completion notice is attached on next model turn and cleared by job_output
     const core = new HarnessCore(config, new SessionStore(dataDir));
-    const session = core.newSession(root);
+    const session = await core.newSession(root);
     const started = session.shellJobs.start(
       shellCommand(shell, "Write-Output ('bg-' + 'output-secret')", "printf '%s%s\\n' 'bg-' 'output-secret'"),
       5000,

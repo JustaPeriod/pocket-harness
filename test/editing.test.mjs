@@ -506,7 +506,7 @@ test("renameWithWindowsRetry retries transient Windows lock errors and explains 
   assert.equal(renameAfterCancelAttempts, 1);
 });
 
-test("formatShellEnvironmentNote and buildSystemPrompt surface Windows PowerShell guidance", () => {
+test("formatShellEnvironmentNote and buildSystemPrompt surface Windows PowerShell guidance", async () => {
   const pwshNote = formatShellEnvironmentNote({
     executable: "pwsh.exe",
     argsPrefix: ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"],

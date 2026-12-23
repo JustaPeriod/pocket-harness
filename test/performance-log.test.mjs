@@ -48,7 +48,7 @@ test("performance logging records model and tool timings without prompt or tool 
     const host = { emit: async () => {}, requestPermission: async () => "allow", debug: (message) => { messages.push(message); writeSessionsLog(dir, message, "test"); } };
     const config = { ...loadConfig({ noConfig: true }).config, baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", model: "fake", dataDir: dir, debug: false, sessionsLog: true, autoCompact: false, precomputeCompaction: false };
     const core = new HarnessCore(config, new SessionStore(dir));
-    const session = core.newSession(dir);
+    const session = await core.newSession(dir);
     assert.equal(await core.prompt(session, { text: "private prompt text" }, host, new AbortController().signal), "end_turn");
     const logs = messages.join("\n");
     assert.match(logs, /Performance: prompt started session=/u);
@@ -84,7 +84,7 @@ test("performance logging records model and tool timings without prompt or tool 
     messages.length = 0;
     const disabledConfig = { ...config, debug: false, sessionsLog: false };
     const disabledCore = new HarnessCore(disabledConfig, new SessionStore(dir));
-    const disabledSession = disabledCore.newSession(dir);
+    const disabledSession = await disabledCore.newSession(dir);
     assert.equal(await disabledCore.prompt(disabledSession, { text: "private prompt text" }, host, new AbortController().signal), "end_turn");
     assert.doesNotMatch(messages.join("\n"), /Performance:/u);
 
@@ -99,7 +99,7 @@ test("performance logging records model and tool timings without prompt or tool 
     retryNext = true;
     const retryConfig = { ...config, requestRetries: 1, requestRetryDelayMs: 10 };
     const retryCore = new HarnessCore(retryConfig, new SessionStore(dir));
-    const retrySession = retryCore.newSession(dir);
+    const retrySession = await retryCore.newSession(dir);
     assert.equal(await retryCore.prompt(retrySession, { text: "retry" }, host, new AbortController().signal), "end_turn");
     assert.match(fs.readFileSync(path.join(dir, "sessions.log"), "utf8"), /Performance: model retry .*attempt=1 wait_ms=10/u);
   } finally {

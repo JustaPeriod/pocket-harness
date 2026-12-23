@@ -89,7 +89,7 @@ test("compaction supplies audio and files to the summarizer and retains history 
   try {
     const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, { apiStyle: "chat", autoCompact: false, precomputeCompaction: false, requestRetries: 0 });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const parts = [
       { type: "text", text: "Read the report and recording" },
       { type: "file", mimeType: "application/pdf", filename: "report.pdf", uri: "file:///report.pdf", data: "AQID" },
@@ -151,7 +151,7 @@ test("media compaction retries a compatible model and avoids aggregate file limi
       apiStyle: "responses", compactionModel: ["text-only", "audio-only", "fake-model"], autoCompact: false, precomputeCompaction: false, requestRetries: 0,
     });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const parts = [
       { type: "text", text: "Compare these" },
       { type: "audio", mimeType: "audio/wav", data: "AQID" },
@@ -204,7 +204,7 @@ test("truncated media summaries do not replace history for either API", async ()
     try {
       const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, { apiStyle, autoCompact: false, precomputeCompaction: false, requestRetries: 0 });
       const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-      const session = core.newSession(workspace);
+      const session = await core.newSession(workspace);
       const parts = [
         { type: "text", text: "Read this" },
         { type: "file", mimeType: "application/pdf", filename: "report.pdf", uri: "file:///report.pdf", data: "AQID" },
@@ -219,7 +219,7 @@ test("truncated media summaries do not replace history for either API", async ()
       await assert.rejects(core.prompt(session, { text: "/compact" }, host, signal), /summary was truncated/);
       assert.deepEqual(session.messages, original);
       assert.equal(session.historySummary, "Previously saved summary.");
-      assert.deepEqual(new SessionStore(dataDir).load(session.id).messages, original);
+      assert.deepEqual((await new SessionStore(dataDir).loadAsync(session.id)).messages, original);
       assert.ok(events.some((event) => event.type === "compaction_failed"));
       assert.equal(events.some((event) => event.type === "compaction_completed" || event.type === "compaction_summary_delta"), false);
       truncate = "all";
@@ -265,7 +265,7 @@ test("filtered conversation and media summaries never replace history", async ()
   try {
     const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, { apiStyle: "chat", autoCompact: false, precomputeCompaction: false, requestRetries: 0 });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const parts = [{ type: "text", text: "Read this" }, { type: "file", mimeType: "application/pdf", filename: "report.pdf", uri: "file:///report.pdf", data: "AQID" }];
     session.messages.push({ role: "user", content: parts }, { role: "assistant", content: "Acknowledged." });
     const original = structuredClone(session.messages);
@@ -275,7 +275,7 @@ test("filtered conversation and media summaries never replace history", async ()
       filterPhase = phase;
       await assert.rejects(core.prompt(session, { text: "/compact" }, host, new AbortController().signal), /summary was filtered/);
       assert.deepEqual(session.messages, original);
-      assert.deepEqual(new SessionStore(dataDir).load(session.id).messages, original);
+      assert.deepEqual((await new SessionStore(dataDir).loadAsync(session.id)).messages, original);
       assert.equal(session.historySummary, undefined);
     }
     filterPhase = "tool";
@@ -330,7 +330,7 @@ test("failed automatic media compaction preserves tool outputs, including after 
         requestRetries: 0,
       });
       const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-      const session = core.newSession(workspace);
+      const session = await core.newSession(workspace);
       activeSession = session;
       prunedBeforeFailure = false;
       const initialMainCalls = mainCalls;
@@ -351,13 +351,13 @@ test("failed automatic media compaction preserves tool outputs, including after 
       ];
       session.messages = structuredClone(original);
       session.archivedMessages = [{ role: "assistant", content: "Older archive" }];
-      core.persistSession(session);
+      await core.persistSessionAsync(session);
       const events = [];
       const host = { emit: async (event) => { events.push(event); }, requestPermission: async () => "allow" };
       await assert.rejects(core.prompt(session, { text: "Continue" }, host, new AbortController().signal), /summary was truncated/);
       assert.deepEqual(session.messages.slice(0, original.length), original, mode);
       assert.deepEqual(session.archivedMessages, [{ role: "assistant", content: "Older archive" }], mode);
-      const saved = new SessionStore(dataDir).load(session.id);
+      const saved = await new SessionStore(dataDir).loadAsync(session.id);
       assert.deepEqual(saved.messages.slice(0, original.length), original, mode);
       assert.deepEqual(saved.archivedMessages, session.archivedMessages, mode);
       assert.equal(prunedBeforeFailure, mode === "overflow-after-prune" || mode === "overflow-after-prior-summary", mode);
@@ -406,7 +406,7 @@ test("failed media compaction commits restore state before the prompt's final sa
       });
       const store = new SessionStore(dataDir, { snapshotFsync: false });
       const core = new HarnessCore(config, store);
-      const session = core.newSession(workspace);
+      const session = await core.newSession(workspace);
       activeSession = session;
       prunedBeforeSummary = false;
       const file = { type: "file", mimeType: "application/pdf", filename: "report.pdf", uri: "file:///report.pdf", data: "AQID" };
@@ -421,7 +421,7 @@ test("failed media compaction commits restore state before the prompt's final sa
       session.messages = structuredClone(original);
       session.archivedMessages = [{ role: "assistant", content: "Older archive" }];
       session.historySummary = "Previously saved summary.";
-      core.persistSession(session);
+      await core.persistSessionAsync(session);
       const realSave = store.saveAsync.bind(store);
       let failed = false;
       store.saveAsync = async (stored, ...rest) => {
@@ -439,7 +439,7 @@ test("failed media compaction commits restore state before the prompt's final sa
       assert.deepEqual(session.messages.slice(0, original.length), original, mode);
       assert.deepEqual(session.archivedMessages, [{ role: "assistant", content: "Older archive" }], mode);
       assert.equal(session.historySummary, "Previously saved summary.", mode);
-      const saved = new SessionStore(dataDir).load(session.id);
+      const saved = await new SessionStore(dataDir).loadAsync(session.id);
       assert.deepEqual(saved.messages, session.messages, mode);
       assert.deepEqual(saved.archivedMessages, session.archivedMessages, mode);
       assert.equal(saved.historySummary, session.historySummary, mode);
@@ -489,7 +489,7 @@ test("media compaction cancellation respects the commit boundary across compacti
         requestRetries: 0,
       });
       const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-      const session = core.newSession(workspace);
+      const session = await core.newSession(workspace);
       activeSession = session;
       prunedBeforeCancellation = false;
       const file = { type: "file", mimeType: "application/pdf", filename: "report.pdf", uri: "file:///report.pdf", data: "AQID" };
@@ -504,14 +504,14 @@ test("media compaction cancellation respects the commit boundary across compacti
       session.messages = structuredClone(original);
       session.archivedMessages = [{ role: "assistant", content: "Older archive" }];
       session.historySummary = "Previously saved summary.";
-      core.persistSession(session);
+      await core.persistSessionAsync(session);
       const controller = new AbortController();
       const events = [];
       const host = {
         emit: async (event) => {
           events.push(event);
           if (mode === "overflow-after-commit" && event.type === "compaction_summary_delta") {
-            assert.equal(new SessionStore(dataDir).load(session.id).historySummary, "A complete summary.");
+            assert.equal((await new SessionStore(dataDir).loadAsync(session.id)).historySummary, "A complete summary.");
             controller.abort();
             await Promise.resolve();
           } else if (mode !== "overflow-after-commit" && event.type === "token_usage" && event.usage.inputTokens === 42) {
@@ -525,14 +525,14 @@ test("media compaction cancellation respects the commit boundary across compacti
       assert.equal(controller.signal.aborted, true, mode);
       if (mode === "overflow-after-commit") {
         assert.equal(session.historySummary, "A complete summary.");
-        assert.equal(new SessionStore(dataDir).load(session.id).historySummary, "A complete summary.");
+        assert.equal((await new SessionStore(dataDir).loadAsync(session.id)).historySummary, "A complete summary.");
         assert.ok(events.some((event) => event.type === "compaction_completed"));
         continue;
       }
       assert.deepEqual(session.messages.slice(0, original.length), original, mode);
       assert.deepEqual(session.archivedMessages, [{ role: "assistant", content: "Older archive" }], mode);
       assert.equal(session.historySummary, "Previously saved summary.", mode);
-      const saved = new SessionStore(dataDir).load(session.id);
+      const saved = await new SessionStore(dataDir).loadAsync(session.id);
       assert.deepEqual(saved.messages.slice(0, original.length), original, mode);
       assert.deepEqual(saved.archivedMessages, session.archivedMessages, mode);
       assert.equal(saved.historySummary, session.historySummary, mode);
@@ -584,7 +584,7 @@ test("media compaction retries context overflow with a shorter transcript and pr
     ];
     const host = { emit: async () => {}, requestPermission: async () => "allow" };
     const signal = new AbortController().signal;
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     session.messages = structuredClone(original);
     assert.equal(await core.prompt(session, { text: "/compact" }, host, signal), "end_turn");
     assert.equal(calls.length, 3);
@@ -594,14 +594,14 @@ test("media compaction retries context overflow with a shorter transcript and pr
     assert.match(retried, /BASE SUMMARY preserves the goal/);
     assert.match(session.historySummary, /goal and document/);
 
-    const failingSession = core.newSession(workspace);
+    const failingSession = await core.newSession(workspace);
     failingSession.messages = structuredClone(original);
     alwaysOverflow = true;
     await assert.rejects(core.prompt(failingSession, { text: "/compact" }, host, signal), /context length exceeded/);
     assert.deepEqual(failingSession.messages, original);
     assert.equal(failingSession.historySummary, undefined);
 
-    const failingTextSession = core.newSession(workspace);
+    const failingTextSession = await core.newSession(workspace);
     failingTextSession.messages = structuredClone(original);
     alwaysOverflow = false;
     overflowText = true;
@@ -647,7 +647,7 @@ test("automatic compaction keeps the active request when a tool returns an image
       contextWindow: 25_000, compactBuffer: 2_000, keepRecentTokens: 0, precomputeCompaction: false,
     });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     session.messages.push({ role: "user", content: "old request" }, { role: "assistant", content: "old answer" });
     session.mcpTools = [{
       modelName: "picture", mcpName: "picture", serverName: "test", title: "Picture", kind: "read",
@@ -662,9 +662,9 @@ test("automatic compaction keeps the active request when a tool returns an image
     assert.ok(mainCalls[1].messages.some((message) => message.role === "user" && Array.isArray(message.content) && message.content.some((part) => part.type === "image_url")));
     assert.ok(session.archivedMessages.some((message) => message.content === "old request"));
     assert.ok(!session.archivedMessages.some((message) => message.content === "Keep this exact current request"));
-    const saved = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    const saved = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(session.id);
     assert.ok(saved.messages.some((message) => message.origin === "tool"));
-    const restored = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false })).loadSession(session.id);
+    const restored = await new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false })).loadSessionAsync(session.id);
     assert.ok(restored.messages.some((message) => message.origin === "tool"));
   } finally {
     for (const socket of sockets) socket.destroy();
@@ -765,7 +765,7 @@ test("background summary precompute runs below the threshold and is applied with
     fs.writeFileSync(path.join(workspace, "big.txt"), `${"a".repeat(4_000)}\n`);
     const config = makeConfig(model.baseUrl, dataDir, { keepRecentTokens: 0 });
     const core = new HarnessCore(config, new SessionStore(dataDir));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const events = [];
     const debugMessages = [];
     const host = {
@@ -856,14 +856,14 @@ async function startHighCompletionModel() {
   };
 }
 
-test("session load trims archived messages to the configured retention limit", () => {
+test("session load trims archived messages to the configured retention limit", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-archive-ws-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-archive-limit-"));
   try {
     const store = new SessionStore(dataDir, { snapshotFsync: false });
     const id = "ph_retention1";
     const now = new Date().toISOString();
-    store.save({
+    await store.saveAsync({
       id,
       cwd: workspace,
       additionalDirectories: [],
@@ -882,12 +882,12 @@ test("session load trims archived messages to the configured retention limit", (
     const config = makeConfig("http://127.0.0.1:9/v1", dataDir, { archivedMessageLimit: 2 });
     const readerStore = new SessionStore(dataDir, { snapshotFsync: false });
     const core = new HarnessCore(config, readerStore);
-    const loaded = core.loadSession(id);
+    const loaded = await core.loadSessionAsync(id);
     assert.deepEqual(
       loaded.archivedMessages.map((message) => message.content),
       ["four", "five"],
     );
-    const persisted = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+    const persisted = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(id);
     assert.deepEqual(
       persisted.archivedMessages.map((message) => message.content),
       ["four", "five"],
@@ -905,7 +905,7 @@ test("large completion and reasoning totals do not inflate context usage or trig
   try {
     const config = makeConfig(model.baseUrl, dataDir);
     const core = new HarnessCore(config, new SessionStore(dataDir));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const events = [];
     const host = {
       async emit(event) {
@@ -964,7 +964,7 @@ test("manual /compact restores text-only live state on commit save failure", asy
       requestRetries: 0, requestRetryDelayMs: 1, requestTimeoutMs: 5000, shellTimeoutMs: 5000,
       maxSteps: 4, dataDir,
     }, store);
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const originalMessages = [
       { role: "user", content: "First turn" },
       { role: "assistant", content: "Answer" },
@@ -972,7 +972,7 @@ test("manual /compact restores text-only live state on commit save failure", asy
     session.messages = [...originalMessages];
     session.archivedMessages = [{ role: "assistant", content: "Old archive" }];
     session.historySummary = "Old summary.";
-    core.persistSession(session);
+    await core.persistSessionAsync(session);
     let persistCalls = 0;
     const originalPersistAsync = core.persistSessionAsync.bind(core);
     core.persistSessionAsync = async () => {
@@ -981,7 +981,7 @@ test("manual /compact restores text-only live state on commit save failure", asy
     };
     const events = [];
     const host = {
-      emit(event) {
+      async emit(event) {
         events.push(event);
         session.transcript.push({ id: `evt_${session.transcript.length}`, role: "event", text: "", event });
       },
@@ -999,8 +999,8 @@ test("manual /compact restores text-only live state on commit save failure", asy
     assert.deepEqual(session.archivedMessages, [{ role: "assistant", content: "Old archive" }]);
 
     core.persistSessionAsync = originalPersistAsync;
-    core.persistSession(session);
-    const saved = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    await core.persistSessionAsync(session);
+    const saved = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(session.id);
     assert.equal(saved.historySummary, "Old summary.");
     assert.deepEqual(saved.messages, originalMessages);
     assert.deepEqual(saved.archivedMessages, [{ role: "assistant", content: "Old archive" }]);
@@ -1037,14 +1037,13 @@ test("media /compact recovers or avoids orphan compaction_started when the secon
         requestRetries: 0, requestRetryDelayMs: 1, requestTimeoutMs: 5000, shellTimeoutMs: 5000,
         maxSteps: 4, dataDir,
       }, store);
-      const session = core.newSession(workspace);
+      const session = await core.newSession(workspace);
       session.messages = [
         { role: "user", content: [{ type: "audio", data: "AQID", mimeType: "audio/wav" }] },
         { role: "assistant", content: "Heard it" },
       ];
       session.historySummary = "Old summary.";
-      core.persistSession(session);
-      const originalPersist = core.persistSession.bind(core);
+      await core.persistSessionAsync(session);
       let saveCount = 0;
       const originalPersistAsync = core.persistSessionAsync.bind(core);
       core.persistSessionAsync = async (...args) => {
@@ -1055,19 +1054,19 @@ test("media /compact recovers or avoids orphan compaction_started when the secon
       };
       let injectedTitleSave = false;
       const host = {
-        emit(event) {
+        async emit(event) {
           session.transcript.push({ id: `evt_${session.transcript.length}`, role: "event", text: "", event });
           if (mode === "persistent" && event.type === "compaction_started" && !injectedTitleSave) {
             injectedTitleSave = true;
             session.title = "Renamed mid-compact";
-            originalPersist(session);
+            await originalPersistAsync(session);
           }
         },
         requestPermission: async () => "allow",
       };
       if (mode === "transient") {
         assert.equal(await core.prompt(session, { text: "/compact" }, host, new AbortController().signal), "end_turn");
-        const saved = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+        const saved = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(session.id);
         const started = saved.transcript.filter((e) => e.event?.type === "compaction_started");
         const completed = saved.transcript.filter((e) => e.event?.type === "compaction_completed");
         assert.equal(started.length, 1);
@@ -1080,7 +1079,7 @@ test("media /compact recovers or avoids orphan compaction_started when the secon
           core.prompt(session, { text: "/compact" }, host, new AbortController().signal),
           /Could not compact context: persistent event save error/,
         );
-        const saved = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+        const saved = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(session.id);
         assert.equal(saved.title, "Renamed mid-compact");
         assert.equal(saved.historySummary, "Media summary.");
         assert.equal(saved.transcript.some((e) => e.event?.type === "compaction_started"), false);
@@ -1120,7 +1119,7 @@ test("failed compaction rollback does not restore provider state after a model s
       requestRetries: 0, requestRetryDelayMs: 1, requestTimeoutMs: 5000, shellTimeoutMs: 5000,
       maxSteps: 4, dataDir,
     }, store);
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     session.model = "model-a";
     session.messages = [
       { role: "user", content: "First turn" },
@@ -1130,7 +1129,7 @@ test("failed compaction rollback does not restore provider state after a model s
     session.providerResponseState = { responseId: "resp_old_model", nextInputIndex: 2 };
     session.providerPromptTokens = 500;
     session.providerPromptMessageCount = 2;
-    core.persistSession(session);
+    await core.persistSessionAsync(session);
     onModelCall = () => {
       session.model = "model-b";
       session.providerResponseState = undefined;
@@ -1147,7 +1146,7 @@ test("failed compaction rollback does not restore provider state after a model s
     assert.equal(session.providerPromptTokens, undefined);
     assert.equal(session.providerPromptMessageCount, undefined);
     assert.equal(session.historySummary, "Old summary.");
-    const saved = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    const saved = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(session.id);
     assert.equal(saved.model, "model-b");
     assert.equal(saved.providerResponseId, undefined);
   } finally {
@@ -1184,22 +1183,22 @@ test("text-only /compact streams deltas live while concurrent saves omit unfinis
       requestRetries: 0, requestRetryDelayMs: 1, requestTimeoutMs: 5000, shellTimeoutMs: 5000,
       maxSteps: 4, dataDir,
     }, store);
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     session.messages = [
       { role: "user", content: "First turn" },
       { role: "assistant", content: "Answer" },
     ];
-    core.persistSession(session);
+    await core.persistSessionAsync(session);
     const events = [];
     let midStreamSaved;
     const host = {
-      emit(event) {
+      async emit(event) {
         events.push(event);
         session.transcript.push({ id: `evt_${session.transcript.length}`, role: "event", text: "", event });
         if (event.type === "compaction_summary_delta" && midStreamSaved === undefined) {
           session.title = "Saved mid-stream";
-          core.persistSession(session);
-          midStreamSaved = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+          await core.persistSessionAsync(session);
+          midStreamSaved = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(session.id);
           releaseStream();
         }
       },
@@ -1214,7 +1213,7 @@ test("text-only /compact streams deltas live while concurrent saves omit unfinis
     assert.deepEqual(events.filter((event) => event.type === "compaction_summary_delta").map((event) => event.text), ["Live chunk ", "done."]);
     assert.equal(events.filter((event) => event.type === "compaction_completed").length, 1);
 
-    const finalSaved = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    const finalSaved = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(session.id);
     assert.equal(finalSaved.transcript.filter((entry) => entry.event?.type === "compaction_started").length, 1);
     assert.equal(finalSaved.transcript.filter((entry) => entry.event?.type === "compaction_summary_delta").length, 2);
     assert.equal(finalSaved.transcript.filter((entry) => entry.event?.type === "compaction_completed").length, 1);
@@ -1241,7 +1240,7 @@ test("cancelling a waiting prompt aborts unshared precomputed compaction and res
       makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, { apiStyle: "chat" }),
       store,
     );
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
 
     const makeInFlight = () => {
       const controller = new AbortController();

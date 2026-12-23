@@ -1658,7 +1658,7 @@ export function createAcpApp(
       const additional = optionalStringArray(additionalDirectories, "additionalDirectories");
       let session: AgentSession;
       try {
-        session = core.newSession(cwd, additional ?? [], clientPrompt, { persist: false });
+        session = await core.newSession(cwd, additional ?? [], clientPrompt, { persist: false });
       } catch (error) {
         if (error instanceof WorkspaceError) {
           throw acp.RequestError.invalidParams(
@@ -2351,7 +2351,7 @@ export function createAcpApp(
       sessionTransitions.add(raw.sessionId);
       try {
         try {
-          core.cursorCheckpoint(session, raw.cursorId);
+          await core.cursorCheckpoint(session, raw.cursorId);
         } catch (error) {
           if (error instanceof HarnessError) {
             throw acp.RequestError.invalidParams({ cursorId: raw.cursorId }, error.message);
@@ -2411,7 +2411,7 @@ export function createAcpApp(
         }
         const previousCursors = session.cursors?.map((cursor) => cursor.id) ?? [];
         try {
-          core.rewindToCursor(session, raw.cursorId, { allowEndCursor: true });
+          await core.rewindToCursor(session, raw.cursorId, { allowEndCursor: true });
         } catch (error) {
           if (error instanceof HarnessError) {
             throw acp.RequestError.invalidParams({ cursorId: raw.cursorId }, error.message);
@@ -2446,7 +2446,7 @@ export function createAcpApp(
       sessionTransitions.add(raw.sessionId);
       try {
         const previousCursors = session.cursors?.map((cursor) => cursor.id) ?? [];
-        try { core.rewindToCursor(session, raw.cursorId); }
+        try { await core.rewindToCursor(session, raw.cursorId); }
         catch (error) {
           if (error instanceof HarnessError) throw acp.RequestError.invalidParams({ cursorId: raw.cursorId }, error.message);
           throw toInternalError(error);
@@ -2494,7 +2494,7 @@ export function createAcpApp(
       }
       let checkpoint;
       if (typeof raw.cursorId === "string") {
-        try { checkpoint = core.cursorCheckpoint(source, raw.cursorId); }
+        try { checkpoint = await core.cursorCheckpoint(source, raw.cursorId); }
         catch (error) {
           if (error instanceof HarnessError) throw acp.RequestError.invalidParams({ cursorId: raw.cursorId }, error.message);
           throw toInternalError(error);
@@ -2502,7 +2502,7 @@ export function createAcpApp(
       }
       let forked: AgentSession;
       try {
-        forked = core.forkSession(source, cwd, additional, clientPrompt, { linkParent: false, persist: false });
+        forked = await core.forkSession(source, cwd, additional, clientPrompt, { linkParent: false, persist: false });
       } catch (error) {
         if (error instanceof WorkspaceError) {
           throw acp.RequestError.invalidParams({ cwd, additionalDirectories: additional }, error.message);

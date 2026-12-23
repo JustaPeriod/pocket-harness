@@ -128,7 +128,7 @@ function sendResponsesJson(response, payload) {
   response.end(JSON.stringify(payload));
 }
 
-test("per-call token usage includes measured cache and reasoning details", () => {
+test("per-call token usage includes measured cache and reasoning details", async () => {
   assert.deepEqual(toTokenUsage({ promptTokens: 100, completionTokens: 20, totalTokens: 999, cachedPromptTokens: 60, cacheCreationTokens: 5, reasoningTokens: 7 }), {
     totalTokens: 120, inputTokens: 100, outputTokens: 20, cachedReadTokens: 60, cachedWriteTokens: 5, thoughtTokens: 7,
   });
@@ -406,7 +406,7 @@ test("agent sends session affinity headers and chains previous_response_id with 
       replayReasoningItems: true,
     });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const events = [];
     const signal = new AbortController().signal;
     assert.equal(
@@ -419,7 +419,7 @@ test("agent sends session affinity headers and chains previous_response_id with 
     assert.equal(firstRequest.headers["x-opencode-session"], session.id);
     assert.equal(firstRequest.body.previous_response_id, undefined);
     assert.equal(firstRequest.body.store, true);
-    const persistedAfterFirst = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    const persistedAfterFirst = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(session.id);
     assert.equal(persistedAfterFirst.providerResponseId, "resp_1");
     assert.equal(persistedAfterFirst.providerResponseNextInputIndex, 2);
 
@@ -434,7 +434,7 @@ test("agent sends session affinity headers and chains previous_response_id with 
       { role: "user", content: "Second" },
     ]);
     assert.equal(secondRequest.headers["x-session-id"], session.id);
-    const persistedAfterSecond = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    const persistedAfterSecond = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(session.id);
     assert.equal(persistedAfterSecond.providerResponseId, "resp_2");
   } finally {
     await server.close();
@@ -474,7 +474,7 @@ test("agent replays encrypted reasoning items with stateless Responses requests"
       replayReasoningItems: true,
     });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const events = [];
     const signal = new AbortController().signal;
     await core.prompt(session, { text: "First" }, makeHost(events), signal);
@@ -526,7 +526,7 @@ test("agent omits replayed reasoning items when replayReasoningItems is false", 
       replayReasoningItems: false,
     });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const host = makeHost([]);
     const signal = new AbortController().signal;
     await core.prompt(session, { text: "First" }, host, signal);
@@ -544,7 +544,7 @@ test("agent omits replayed reasoning items when replayReasoningItems is false", 
   }
 });
 
-test("previous response id errors are classified narrowly", () => {
+test("previous response id errors are classified narrowly", async () => {
   assert.equal(
     isPreviousResponseIdError(
       new LlmError(
@@ -680,7 +680,7 @@ test("agent falls back to full history when previous_response_id is rejected", a
     });
     const store = new SessionStore(dataDir, { snapshotFsync: false });
     const core = new HarnessCore(config, store);
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const events = [];
     const debug = [];
     const host = {
@@ -723,7 +723,7 @@ test("agent falls back to full history when previous_response_id is rejected", a
     assert.equal(session.responsesChainingDisabled, true);
     assert.equal(session.providerResponseState, undefined);
     assert.ok(debug.some((message) => message.includes("previous_response_id was rejected")));
-    const persisted = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    const persisted = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(session.id);
     assert.equal(persisted.providerResponseId, undefined);
 
     assert.equal(
@@ -866,7 +866,7 @@ test("agent usage events and debug output include cache hit fields", async () =>
   try {
     const config = makeConfig(server.baseUrl, dataDir, { apiStyle: "chat", sessionsLog: true });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const events = [];
     const debug = [];
     const host = {
@@ -1418,7 +1418,7 @@ test("generic provider rejection retries with full history and persists chaining
     });
     const store = new SessionStore(dataDir, { snapshotFsync: false });
     const core = new HarnessCore(config, store);
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const debug = [];
     const host = {
       async emit() {},
@@ -1444,7 +1444,7 @@ test("generic provider rejection retries with full history and persists chaining
     assert.ok(debug.some((message) => message.includes("retrying with full history")));
 
     // Persisted across session reload so subsequent turns do not retry chaining
-    const reloaded = core.loadSession(session.id);
+    const reloaded = await core.loadSessionAsync(session.id);
     assert.equal(reloaded.responsesChainingDisabled, true);
     assert.equal(reloaded.providerResponseState, undefined);
 
@@ -1712,7 +1712,7 @@ test("automatic session prompt_cache_key is sent by default, respects overrides,
       extraBody: {},
     });
     const core = new HarnessCore(config, new SessionStore(dataDir));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const host = {
       async emit() {},
       async requestPermission() {
@@ -1768,7 +1768,7 @@ test("automatic session prompt_cache_key is sent by default, respects overrides,
         makeConfig(authServer.baseUrl, dataDir, { apiStyle: "chat", model: "model-c", extraBody: {} }),
         new SessionStore(dataDir),
       );
-      const authSession = authCore.newSession(workspace);
+      const authSession = await authCore.newSession(workspace);
       await assert.rejects(
         () => authCore.prompt(authSession, { text: "Auth fail" }, host, signal),
         /HTTP 401/,
@@ -1801,7 +1801,7 @@ test("automatic session prompt_cache_key is sent by default, respects overrides,
         makeConfig(genericTrailingServer.baseUrl, dataDir, { apiStyle: "chat", model: "model-d", extraBody: {} }),
         new SessionStore(dataDir),
       );
-      const genericSession = genericCore.newSession(workspace);
+      const genericSession = await genericCore.newSession(workspace);
       genericSession.historySummary = "Earlier summary.";
       genericSession.todos = [{ content: "Generic check", status: "in_progress", priority: "high" }];
       assert.equal(await genericCore.prompt(genericSession, { text: "Turn 1" }, host, signal), "end_turn");
@@ -1847,7 +1847,7 @@ test("Responses API server storage and turn chaining default to off and are tied
       responsesPreviousResponseId: undefined,
     });
     const core = new HarnessCore(defaultConfig, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const signal = new AbortController().signal;
     assert.equal(await core.prompt(session, { text: "First" }, makeHost([]), signal), "end_turn");
     assert.equal(await core.prompt(session, { text: "Second" }, makeHost([]), signal), "end_turn");
@@ -1905,7 +1905,7 @@ test("Responses API retries without include when rejected and does not falsely d
       reasoningEffort: "off",
     });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const signal = new AbortController().signal;
     assert.equal(await core.prompt(session, { text: "First" }, makeHost([]), signal), "end_turn");
     assert.equal(server.requests.length, 2);
@@ -1960,7 +1960,7 @@ test("Responses API retries without include when rejected and does not falsely d
       replayReasoningItems: false,
     });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const signal = new AbortController().signal;
     turn = 1;
     assert.equal(await core.prompt(session, { text: "First" }, makeHost([]), signal), "end_turn");
@@ -2006,7 +2006,7 @@ test("Responses API retries without include when rejected and does not falsely d
       replayReasoningItems: true,
     });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const signal = new AbortController().signal;
     assert.equal(await core.prompt(session, { text: "Hi" }, makeHost([]), signal), "end_turn");
     const winning = includePreservedServer.requests.at(-1);
@@ -2051,7 +2051,7 @@ test("Responses API retries without include when rejected and does not falsely d
       replayReasoningItems: true,
     });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     const signal = new AbortController().signal;
     assert.equal(await core.prompt(session, { text: "Both" }, makeHost([]), signal), "end_turn");
     const winning = rejectBothServer.requests.at(-1);
@@ -2097,7 +2097,7 @@ test("Responses API retries without include when rejected and does not falsely d
       replayReasoningItems: true,
     });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     session.historySummary = "Earlier summary.";
     session.todos = [{ content: "Check", status: "in_progress", priority: "high" }];
     const signal = new AbortController().signal;

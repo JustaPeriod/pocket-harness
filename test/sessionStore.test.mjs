@@ -1,8 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
-import fsBuiltin from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -15,44 +13,44 @@ function tempDir(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `pocket-harness-${name}-`));
 }
 
-test("core reports save conflicts and I/O errors, and retains the winning session", () => {
+test("core reports save conflicts and I/O errors, and retains the winning session", async () => {
   const dataDir = tempDir("core-save-errors");
   const workspace = tempDir("core-save-workspace");
   try {
     const config = { model: "fake", reasoningEffort: "off", dataDir };
     const first = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
     const second = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const initial = first.newSession(workspace);
-    const a = first.loadSession(initial.id);
-    const b = second.loadSession(initial.id);
+    const initial = await first.newSession(workspace);
+    const a = await first.loadSessionAsync(initial.id);
+    const b = await second.loadSessionAsync(initial.id);
     b.title = "saved title";
-    second.persistSession(b);
+    await second.persistSessionAsync(b);
     a.title = "unsaved title";
-    assert.throws(() => first.persistSession(a), SessionConflictError);
-    assert.equal(new SessionStore(dataDir, { snapshotFsync: false }).load(initial.id).title, "saved title");
-    second.store.save = () => { throw new Error("disk full"); };
-    assert.throws(() => second.persistSession(b), /disk full/);
+    await assert.rejects(async () => await first.persistSessionAsync(a), SessionConflictError);
+    assert.equal((await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(initial.id)).title, "saved title");
+    second.store.saveAsync = async () => { throw new Error("disk full"); };
+    await assert.rejects(async () => await second.persistSessionAsync(b), /disk full/);
   } finally {
     removeDir(dataDir);
     removeDir(workspace);
   }
 });
 
-test("provider context and cache measurements survive session reloads", () => {
+test("provider context and cache measurements survive session reloads", async () => {
   const dataDir = tempDir("core-usage-persistence");
   const workspace = tempDir("core-usage-workspace");
   try {
     const config = { model: "fake", reasoningEffort: "off", dataDir };
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     session.messages.push({ role: "user", content: "hello" });
     session.providerPromptTokens = 1234;
     session.providerPromptMessageCount = 1;
     session.tokenEstimateRatio = 2.5;
     session.lastCacheUsage = { cachedPromptTokens: 900, promptCacheMissTokens: 334 };
-    core.persistSession(session);
+    await core.persistSessionAsync(session);
     const reader = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
-    const loaded = reader.loadSession(session.id);
+    const loaded = await reader.loadSessionAsync(session.id);
     assert.equal(loaded.providerPromptTokens, 1234);
     assert.equal(loaded.providerPromptMessageCount, 1);
     assert.equal(loaded.tokenEstimateRatio, 2.5);
@@ -61,8 +59,8 @@ test("provider context and cache measurements survive session reloads", () => {
     loaded.providerPromptMessageCount = undefined;
     loaded.tokenEstimateRatio = undefined;
     loaded.lastCacheUsage = undefined;
-    reader.persistSession(loaded);
-    const cleared = new SessionStore(dataDir, { snapshotFync: false }).load(session.id);
+    await reader.persistSessionAsync(loaded);
+    const cleared = await new SessionStore(dataDir, { snapshotFync: false }).loadAsync(session.id);
     assert.equal(cleared.providerPromptTokens, undefined);
     assert.equal(cleared.lastCacheUsage, undefined);
   } finally {
@@ -89,7 +87,7 @@ function makeSession(id, overrides = {}) {
   };
 }
 
-test("attachment validation handles large base64 payloads and rejects malformed padding", () => {
+test("attachment validation handles large base64 payloads and rejects malformed padding", async () => {
   assert.equal(isValidAttachmentData("AQID".repeat(2_000_000)), true);
   for (const value of ["", "AAA", "====", "AA=A", "A===", "AB C", "💩"]) {
     assert.equal(isValidAttachmentData(value), false);
@@ -97,7 +95,7 @@ test("attachment validation handles large base64 payloads and rejects malformed 
   for (const value of ["AAAA", "AAA=", "AA=="]) assert.equal(isValidAttachmentData(value), true);
 });
 
-test("audio and files share bounded storage across history and cursor checkpoints", () => {
+test("audio and files share bounded storage across history and cursor checkpoints", async () => {
   const dataDir = tempDir("store-attachments");
   try {
     const options = { snapshotFsync: false, maxAttachmentBytes: 2048, maxSessionAttachmentBytes: 2048 };
@@ -112,42 +110,42 @@ test("audio and files share bounded storage across history and cursor checkpoint
       messages: [{ role: "user", content: [audio] }],
       transcript: [{ id: "m1", role: "user", text: "", parts: [audio] }],
     });
-    store.save(state);
+    await store.saveAsync(state);
     const sessionsDir = path.join(dataDir, "sessions");
     const blobDir = path.join(sessionsDir, `${id}.attachments`);
     const snapshot = fs.readFileSync(path.join(sessionsDir, `${id}.json`), "utf8");
     assert.equal(snapshot.includes(dataA), false);
-    store.saveCursor(id, "cursor1", { messages: state.messages, archivedMessages: [], transcript: state.transcript });
+    await store.saveCursorAsync(id, "cursor1", { messages: state.messages, archivedMessages: [], transcript: state.transcript });
     assert.equal(fs.readFileSync(path.join(sessionsDir, `${id}.cursors`, "cursor1.json"), "utf8").includes(dataA), false);
     assert.equal(fs.readdirSync(blobDir).length, 1);
-    assert.deepEqual(new SessionStore(dataDir, options).load(id).messages, state.messages);
-    assert.deepEqual(store.loadCursor(id, "cursor1").transcript, state.transcript);
-    store.assertAttachmentCapacity(id, { ...state, archivedMessages: [] }, [file]);
+    assert.deepEqual((await new SessionStore(dataDir, options).loadAsync(id)).messages, state.messages);
+    assert.deepEqual((await store.loadCursorAsync(id, "cursor1")).transcript, state.transcript);
+    await store.assertAttachmentCapacityAsync(id, { ...state, archivedMessages: [] }, [file]);
     const next = { ...state, messages: [{ role: "user", content: [file] }], transcript: [{ id: "m2", role: "user", text: "", parts: [file] }] };
-    store.save(next);
+    await store.saveAsync(next);
     assert.equal(fs.readdirSync(blobDir).length, 2, "the cursor still needs the previous attachment");
-    assert.throws(() => store.assertAttachmentCapacity(id, { ...next, archivedMessages: [] }, [{ ...file, data: dataC }]), SessionAttachmentLimitError);
-    assert.deepEqual(new SessionStore(dataDir, options).load(id).messages, next.messages);
-    store.deleteCursor(id, "cursor1");
+    await assert.rejects(async () => await store.assertAttachmentCapacityAsync(id, { ...next, archivedMessages: [] }, [{ ...file, data: dataC }]), SessionAttachmentLimitError);
+    assert.deepEqual((await new SessionStore(dataDir, options).loadAsync(id)).messages, next.messages);
+    await store.deleteCursorAsync(id, "cursor1");
     assert.equal(fs.readdirSync(blobDir).length, 1, "deleting the final reference reclaims the old attachment");
     const abandonedBlob = path.join(blobDir, "a".repeat(64));
     fs.writeFileSync(abandonedBlob, Buffer.alloc(1024), { mode: 0o600 });
-    store.assertAttachmentCapacity(id, { ...next, archivedMessages: [] }, [{ ...file, data: dataC }]);
+    await store.assertAttachmentCapacityAsync(id, { ...next, archivedMessages: [] }, [{ ...file, data: dataC }]);
     assert.equal(fs.existsSync(abandonedBlob), false, "a blob staged before a crash does not consume the quota");
 
     const fork = { ...next, id: "ph_mediafork", parentSessionId: id };
-    store.save(fork);
-    store.delete(id);
+    await store.saveAsync(fork);
+    await store.deleteAsync(id);
     assert.equal(fs.existsSync(blobDir), false);
-    assert.deepEqual(new SessionStore(dataDir, options).load(fork.id).messages, fork.messages);
+    assert.deepEqual((await new SessionStore(dataDir, options).loadAsync(fork.id)).messages, fork.messages);
   } finally {
     removeDir(dataDir);
   }
 });
 
-test("stale journal generations do not keep removed attachments against the quota", () => {
+test("stale journal generations do not keep removed attachments against the quota", async () => {
   const dataDir = tempDir("store-stale-attachment");
-  const originalUnlink = fsBuiltin.unlinkSync;
+  const originalUnlink = fs.promises.unlink;
   try {
     const id = "ph_stale_attachment";
     const journalPath = path.join(dataDir, "sessions", `${id}.jsonl`);
@@ -157,41 +155,38 @@ test("stale journal generations do not keep removed attachments against the quot
     const fileA = { type: "file", mimeType: "application/pdf", filename: "a.pdf", uri: "file:///a.pdf", data: Buffer.alloc(4, 1).toString("base64") };
     const fileB = { ...fileA, filename: "b.pdf", uri: "file:///b.pdf", data: Buffer.alloc(4, 2).toString("base64") };
     const base = makeSession(id, { messages: [], transcript: [], archivedMessages: [] });
-    store.save(base);
-    store.save({ ...base, messages: [{ role: "user", content: [fileA] }], transcript: [{ id: "a", role: "user", text: "", parts: [fileA] }] });
+    await store.saveAsync(base);
+    await store.saveAsync({ ...base, messages: [{ role: "user", content: [fileA] }], transcript: [{ id: "a", role: "user", text: "", parts: [fileA] }] });
     let blockedRemoval = false;
-    fsBuiltin.unlinkSync = (target) => {
+    fs.promises.unlink = async (target) => {
       if (target === journalPath && !blockedRemoval) {
         blockedRemoval = true;
         throw Object.assign(new Error("simulated journal removal failure"), { code: "EACCES" });
       }
-      return originalUnlink(target);
+      return await originalUnlink(target);
     };
-    syncBuiltinESMExports();
-    store.save(base);
-    fsBuiltin.unlinkSync = originalUnlink;
-    syncBuiltinESMExports();
+    await store.saveAsync(base);
+    fs.promises.unlink = originalUnlink;
     assert.equal(blockedRemoval, true);
     assert.match(fs.readFileSync(journalPath, "utf8"), /__pocket_attachment_v1__:/);
     assert.equal(fs.readdirSync(blobDir).length, 0, "obsolete journal references must not retain the removed blob");
-    assert.doesNotThrow(() => store.assertAttachmentCapacity(id, base, [fileB]));
+    await assert.doesNotReject(async () => await store.assertAttachmentCapacityAsync(id, base, [fileB]));
 
-    store.saveCursor(id, "retained", { messages: [{ role: "user", content: [fileA] }], transcript: [] });
-    assert.throws(() => store.assertAttachmentCapacity(id, base, [fileB]), SessionAttachmentLimitError);
-    store.deleteCursor(id, "retained");
-    assert.doesNotThrow(() => store.assertAttachmentCapacity(id, base, [fileB]));
+    await store.saveCursorAsync(id, "retained", { messages: [{ role: "user", content: [fileA] }], transcript: [] });
+    await assert.rejects(async () => await store.assertAttachmentCapacityAsync(id, base, [fileB]), SessionAttachmentLimitError);
+    await store.deleteCursorAsync(id, "retained");
+    await assert.doesNotReject(async () => await store.assertAttachmentCapacityAsync(id, base, [fileB]));
     const current = { ...base, messages: [{ role: "user", content: [fileB] }], transcript: [{ id: "b", role: "user", text: "", parts: [fileB] }] };
-    store.save(current);
+    await store.saveAsync(current);
     assert.equal(fs.readdirSync(blobDir).length, 1, "current-generation journal references must retain their blob");
-    assert.deepEqual(new SessionStore(dataDir, options).load(id).messages, current.messages);
+    assert.deepEqual((await new SessionStore(dataDir, options).loadAsync(id)).messages, current.messages);
   } finally {
-    fsBuiltin.unlinkSync = originalUnlink;
-    syncBuiltinESMExports();
+    fs.promises.unlink = originalUnlink;
     removeDir(dataDir);
   }
 });
 
-test("session store rejects snapshots without a valid generation or with raw inline attachments", () => {
+test("session store rejects snapshots without a valid generation or with raw inline attachments", async () => {
   const dataDir = tempDir("store-strict-format");
   try {
     const sessionsDir = path.join(dataDir, "sessions");
@@ -200,7 +195,7 @@ test("session store rejects snapshots without a valid generation or with raw inl
 
     const missingGen = makeSession("ph_nogen");
     fs.writeFileSync(path.join(sessionsDir, "ph_nogen.json"), JSON.stringify(missingGen));
-    assert.throws(() => store.load("ph_nogen"), /missing or invalid snapshot generation/);
+    await assert.rejects(async () => await store.loadAsync("ph_nogen"), /missing or invalid snapshot generation/);
 
     const inlineData = Buffer.alloc(128, 7).toString("base64");
     const part = { type: "audio", mimeType: "audio/wav", data: inlineData };
@@ -212,13 +207,13 @@ test("session store rejects snapshots without a valid generation or with raw inl
       __pocketHarnessGeneration: 1,
     };
     fs.writeFileSync(path.join(sessionsDir, "ph_inline1.json"), JSON.stringify(inlineSession));
-    assert.throws(() => store.load("ph_inline1"), /Invalid saved attachment reference/);
+    await assert.rejects(async () => await store.loadAsync("ph_inline1"), /Invalid saved attachment reference/);
   } finally {
     removeDir(dataDir);
   }
 });
 
-test("session store keeps a snapshot and appends small per-session journal deltas", () => {
+test("session store keeps a snapshot and appends small per-session journal deltas", async () => {
   const dataDir = tempDir("store-journal");
   try {
     const sessionsDir = path.join(dataDir, "sessions");
@@ -231,7 +226,7 @@ test("session store keeps a snapshot and appends small per-session journal delta
       updatedAt: "2026-01-01T00:00:00.000Z",
       archivedMessages: [{ role: "user", content: "archived-1" }],
     });
-    store.save(base);
+    await store.saveAsync(base);
     assert.equal(fs.existsSync(snapshotPath), true);
     assert.equal(fs.existsSync(journalPath), false);
     const baseSnapshot = fs.readFileSync(snapshotPath, "utf8");
@@ -243,7 +238,7 @@ test("session store keeps a snapshot and appends small per-session journal delta
       transcript: [...base.transcript, { id: "m2", role: "assistant", text: "answer" }],
       archivedMessages: [...base.archivedMessages, { role: "assistant", content: "archived-2" }],
     };
-    store.save(second);
+    await store.saveAsync(second);
     assert.equal(fs.existsSync(journalPath), true);
     assert.equal(fs.readFileSync(snapshotPath, "utf8"), baseSnapshot);
     const firstLines = fs.readFileSync(journalPath, "utf8").trim().split(/\r?\n/u);
@@ -261,7 +256,7 @@ test("session store keeps a snapshot and appends small per-session journal delta
       updatedAt: "2026-01-01T00:00:02.000Z",
       messages: [second.messages[0], { role: "assistant", content: "[Earlier tool output omitted]" }],
     };
-    store.save(pruned);
+    await store.saveAsync(pruned);
     const secondLines = fs.readFileSync(journalPath, "utf8").trim().split(/\r?\n/u);
     assert.equal(secondLines.length, 2);
     const secondRecord = JSON.parse(secondLines[1]);
@@ -274,7 +269,7 @@ test("session store keeps a snapshot and appends small per-session journal delta
       transcript: [],
       archivedMessages: [...pruned.archivedMessages, { role: "user", content: "archived-3" }],
     };
-    store.save(compacted);
+    await store.saveAsync(compacted);
     const thirdRecord = JSON.parse(fs.readFileSync(journalPath, "utf8").trim().split(/\r?\n/u)[2]);
     assert.equal(thirdRecord.arrays.messages.dropFront, 1);
     assert.equal(thirdRecord.arrays.messages.replace, undefined);
@@ -282,13 +277,13 @@ test("session store keeps a snapshot and appends small per-session journal delta
     assert.equal(thirdRecord.arrays.transcript.replace.length, 0);
 
     const other = makeSession("ph_other2");
-    store.save(other);
+    await store.saveAsync(other);
     assert.equal(fs.existsSync(path.join(sessionsDir, "ph_other2.json")), true);
     assert.equal(fs.existsSync(path.join(sessionsDir, "ph_other2.jsonl")), false);
 
     fs.appendFileSync(journalPath, '{"v":1,"arrays":', "utf8");
     const reader = new SessionStore(dataDir, { snapshotFsync: false });
-    const loaded = reader.load(id);
+    const loaded = await reader.loadAsync(id);
     assert.equal(loaded.updatedAt, "2026-01-01T00:00:03.000Z");
     assert.equal(loaded.messages.length, 1);
     assert.equal(loaded.messages[0].content, "[Earlier tool output omitted]");
@@ -296,7 +291,7 @@ test("session store keeps a snapshot and appends small per-session journal delta
     assert.equal(loaded.archivedMessages.length, 3);
     assert.equal(loaded.archivedMessages[2].content, "archived-3");
     assert.deepEqual(
-      reader.list().map((session) => session.id).sort(),
+      (await reader.listAsync()).map((session) => session.id).sort(),
       [id, "ph_other2"],
     );
   } finally {
@@ -304,73 +299,70 @@ test("session store keeps a snapshot and appends small per-session journal delta
   }
 });
 
-test("interrupted journal appends distinguish incomplete and completed records", () => {
+test("interrupted journal appends distinguish incomplete and completed records", async () => {
   for (const failure of ["partial", "partial-unrepaired", "complete"]) {
     const dataDir = tempDir("store-append-failure");
-    const originalAppend = fsBuiltin.appendFileSync;
-    const originalTruncate = fsBuiltin.truncateSync;
+    const originalAppend = fs.promises.appendFile;
+    const originalTruncate = fs.promises.truncate;
     try {
       const id = "ph_append_failure";
       const journalPath = path.join(dataDir, "sessions", `${id}.jsonl`);
       const store = new SessionStore(dataDir, { snapshotFsync: false });
       const base = makeSession(id);
-      store.save(base);
+      await store.saveAsync(base);
       const prior = { ...base, title: "Previously committed" };
-      store.save(prior);
+      await store.saveAsync(prior);
       const attempted = { ...prior, title: "New title", historySummary: "Compacted summary" };
       let failureInjected = false;
-      fsBuiltin.appendFileSync = (target, data, ...args) => {
+      fs.promises.appendFile = async (target, data, ...args) => {
         if (target === journalPath && !failureInjected) {
           failureInjected = true;
           const written = failure === "complete" ? data : String(data).slice(0, -1);
-          originalAppend(target, written, ...args);
+          await originalAppend(target, written, ...args);
           throw Object.assign(new Error("simulated append failure"), { code: "ENOSPC" });
         }
-        return originalAppend(target, data, ...args);
+        return await originalAppend(target, data, ...args);
       };
-      fsBuiltin.truncateSync = (target, ...args) => {
+      fs.promises.truncate = async (target, ...args) => {
         if (failure === "partial-unrepaired" && target === journalPath) throw new Error("simulated truncate failure");
-        return originalTruncate(target, ...args);
+        return await originalTruncate(target, ...args);
       };
-      syncBuiltinESMExports();
       if (failure === "complete") {
-        assert.doesNotThrow(() => store.save(attempted), failure);
+        await assert.doesNotReject(async () => await store.saveAsync(attempted), failure);
       } else {
-        assert.throws(() => store.save(attempted), /simulated append failure/, failure);
+        await assert.rejects(async () => await store.saveAsync(attempted), /simulated append failure/, failure);
       }
       assert.equal(failureInjected, true, failure);
-      fsBuiltin.appendFileSync = originalAppend;
-      fsBuiltin.truncateSync = originalTruncate;
-      syncBuiltinESMExports();
+      fs.promises.appendFile = originalAppend;
+      fs.promises.truncate = originalTruncate;
       if (failure === "partial-unrepaired") {
         const journal = fs.readFileSync(journalPath, "utf8");
         assert.equal(journal.endsWith("\n"), false);
         assert.doesNotThrow(() => JSON.parse(journal.split("\n").at(-1)), "the interrupted record is otherwise valid JSON");
-        const recovered = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+        const recovered = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(id);
         assert.equal(recovered.title, prior.title);
         assert.equal(recovered.historySummary, undefined);
-        store.load(id);
+        await store.loadAsync(id);
       }
       const later = { ...(failure === "complete" ? attempted : prior), updatedAt: "2026-01-01T00:00:05.000Z" };
-      assert.doesNotThrow(() => store.save(later), failure);
-      const loaded = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+      await assert.doesNotReject(async () => await store.saveAsync(later), failure);
+      const loaded = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(id);
       assert.equal(loaded.title, later.title, failure);
       assert.equal(loaded.historySummary, later.historySummary, failure);
     } finally {
-      fsBuiltin.appendFileSync = originalAppend;
-      fsBuiltin.truncateSync = originalTruncate;
-      syncBuiltinESMExports();
+      fs.promises.appendFile = originalAppend;
+      fs.promises.truncate = originalTruncate;
       removeDir(dataDir);
     }
   }
 });
 
-test("a committed journal save remains successful when snapshot maintenance fails", () => {
+test("a committed journal save remains successful when snapshot maintenance fails", async () => {
   for (const failure of ["snapshot", "journal-removal"]) {
     const dataDir = tempDir("store-compact-maintenance");
-    const originalRename = fsBuiltin.renameSync;
-    const originalWrite = fsBuiltin.writeFileSync;
-    const originalUnlink = fsBuiltin.unlinkSync;
+    const originalRename = fs.promises.rename;
+    const originalWrite = fs.promises.writeFile;
+    const originalUnlink = fs.promises.unlink;
     try {
       const id = "ph_maintenance";
       const snapshotPath = path.join(dataDir, "sessions", `${id}.json`);
@@ -378,54 +370,51 @@ test("a committed journal save remains successful when snapshot maintenance fail
       const store = new SessionStore(dataDir, { snapshotFsync: false, journalMaxRecords: 1 });
       const file = { type: "file", mimeType: "application/pdf", filename: "report.pdf", uri: "file:///report.pdf", data: "AQID" };
       const base = makeSession(id, { messages: [{ role: "user", content: [file] }] });
-      store.save(base);
+      await store.saveAsync(base);
       const next = { ...base, historySummary: "The committed summary", messages: [{ role: "user", content: "after compaction" }], archivedMessages: base.messages };
       let failureInjected = false;
-      fsBuiltin.renameSync = (source, target) => {
+      fs.promises.rename = async (source, target) => {
         if (failure === "snapshot" && target === snapshotPath) {
           failureInjected = true;
           throw Object.assign(new Error("simulated snapshot rename failure"), { code: "EACCES" });
         }
-        return originalRename(source, target);
+        return await originalRename(source, target);
       };
-      fsBuiltin.writeFileSync = (target, ...args) => {
+      fs.promises.writeFile = async (target, ...args) => {
         if (failure === "snapshot" && target === snapshotPath) {
           throw Object.assign(new Error("simulated snapshot replacement failure"), { code: "EACCES" });
         }
-        return originalWrite(target, ...args);
+        return await originalWrite(target, ...args);
       };
-      fsBuiltin.unlinkSync = (target) => {
+      fs.promises.unlink = async (target) => {
         if (failure === "journal-removal" && target === journalPath && !failureInjected) {
           failureInjected = true;
           throw Object.assign(new Error("simulated journal removal failure"), { code: "EACCES" });
         }
-        return originalUnlink(target);
+        return await originalUnlink(target);
       };
-      syncBuiltinESMExports();
-      assert.doesNotThrow(() => store.save(next), failure);
+      await assert.doesNotReject(async () => await store.saveAsync(next), failure);
       assert.equal(failureInjected, true, failure);
-      fsBuiltin.renameSync = originalRename;
-      fsBuiltin.writeFileSync = originalWrite;
-      fsBuiltin.unlinkSync = originalUnlink;
-      syncBuiltinESMExports();
+      fs.promises.rename = originalRename;
+      fs.promises.writeFile = originalWrite;
+      fs.promises.unlink = originalUnlink;
       const later = { ...next, title: "Still writable after maintenance failure" };
-      assert.doesNotThrow(() => store.save(later), failure);
-      const loaded = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+      await assert.doesNotReject(async () => await store.saveAsync(later), failure);
+      const loaded = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(id);
       assert.equal(loaded.historySummary, next.historySummary, failure);
       assert.equal(loaded.title, later.title, failure);
       assert.deepEqual(loaded.messages, later.messages, failure);
       assert.deepEqual(loaded.archivedMessages, base.messages, failure);
     } finally {
-      fsBuiltin.renameSync = originalRename;
-      fsBuiltin.writeFileSync = originalWrite;
-      fsBuiltin.unlinkSync = originalUnlink;
-      syncBuiltinESMExports();
+      fs.promises.rename = originalRename;
+      fs.promises.writeFile = originalWrite;
+      fs.promises.unlink = originalUnlink;
       removeDir(dataDir);
     }
   }
 });
 
-test("session journals compact into the snapshot once they reach the record limit", () => {
+test("session journals compact into the snapshot once they reach the record limit", async () => {
   const dataDir = tempDir("store-compact");
   try {
     const sessionsDir = path.join(dataDir, "sessions");
@@ -438,25 +427,25 @@ test("session journals compact into the snapshot once they reach the record limi
       journalMaxBytes: 10_000_000,
     });
     let session = makeSession(id, { updatedAt: "2026-01-01T00:00:00.000Z", archivedMessages: [] });
-    store.save(session);
+    await store.saveAsync(session);
     session = {
       ...session,
       updatedAt: "2026-01-01T00:00:01.000Z",
       messages: [...session.messages, { role: "assistant", content: "one" }],
     };
-    store.save(session);
+    await store.saveAsync(session);
     assert.equal(fs.existsSync(journalPath), true);
     session = {
       ...session,
       updatedAt: "2026-01-01T00:00:02.000Z",
       messages: [...session.messages, { role: "assistant", content: "two" }],
     };
-    store.save(session);
+    await store.saveAsync(session);
     assert.equal(fs.existsSync(journalPath), false);
     const snapshot = JSON.parse(fs.readFileSync(snapshotPath, "utf8"));
     assert.equal(snapshot.updatedAt, "2026-01-01T00:00:02.000Z");
     assert.equal(snapshot.messages.length, 3);
-    const loaded = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+    const loaded = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(id);
     assert.equal(loaded.messages.length, 3);
     assert.equal(loaded.messages[2].content, "two");
   } finally {
@@ -476,7 +465,7 @@ test("session store uses write locks, clears stale locks, and detects conflictin
       lockStaleMs: 1_000,
     });
     const base = makeSession(id, { updatedAt: "2026-01-01T00:00:00.000Z" });
-    store.save(base);
+    await store.saveAsync(base);
 
     const lockDir = `${lockPath}.d`;
     fs.mkdirSync(lockDir, { recursive: true });
@@ -486,8 +475,7 @@ test("session store uses write locks, clears stale locks, and detects conflictin
       JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: "00000000-0000-0000-0000-000000000001", ticket: 1 }),
       "utf8",
     );
-    assert.throws(
-      () => store.save({ ...base, updatedAt: "2026-01-01T00:00:01.000Z" }),
+    await assert.rejects(async () => await store.saveAsync({ ...base, updatedAt: "2026-01-01T00:00:01.000Z" }),
       /Timed out waiting for session lock/,
     );
     assert.equal(fs.existsSync(liveTicket), true);
@@ -501,7 +489,7 @@ test("session store uses write locks, clears stale locks, and detects conflictin
       JSON.stringify({ pid: 999_999_999, createdAt: Date.now() - 5_000, token: "00000000-0000-0000-0000-000000000002", ticket: 1 }),
       "utf8",
     );
-    store.save({ ...base, updatedAt: "2026-01-01T00:00:02.000Z" });
+    await store.saveAsync({ ...base, updatedAt: "2026-01-01T00:00:02.000Z" });
     assert.equal(fs.existsSync(deadTicket), false);
 
     // An old lock owned by a live process must NOT be evicted solely due to age.
@@ -519,8 +507,7 @@ test("session store uses write locks, clears stale locks, and detects conflictin
     );
     const past = new Date(Date.now() - 60_000);
     fs.utimesSync(oldLiveTicket, past, past);
-    assert.throws(
-      () => store.save({ ...base, updatedAt: "2026-01-01T00:00:03.000Z" }),
+    await assert.rejects(async () => await store.saveAsync({ ...base, updatedAt: "2026-01-01T00:00:03.000Z" }),
       /Timed out waiting for session lock/,
     );
     assert.equal(fs.existsSync(oldLiveTicket), true);
@@ -555,8 +542,7 @@ test("session store uses write locks, clears stale locks, and detects conflictin
         "utf8",
       );
       fs.utimesSync(blockedLiveTicket, farPast, farPast);
-      assert.throws(
-        () => store.save({ ...base, updatedAt: "2026-01-01T00:00:05.000Z" }),
+      await assert.rejects(async () => await store.saveAsync({ ...base, updatedAt: "2026-01-01T00:00:05.000Z" }),
         /Timed out waiting for session lock/,
       );
       assert.equal(fs.existsSync(blockedLiveTicket), true);
@@ -577,50 +563,50 @@ test("session store uses write locks, clears stale locks, and detects conflictin
         "utf8",
       );
       fs.utimesSync(reusedPidTicket, farPast, farPast);
-      store.save({ ...base, updatedAt: "2026-01-01T00:00:06.000Z" });
+      await store.saveAsync({ ...base, updatedAt: "2026-01-01T00:00:06.000Z" });
       assert.equal(fs.existsSync(reusedPidTicket), false);
     }
 
     const writerA = new SessionStore(dataDir, { snapshotFsync: false });
     const writerB = new SessionStore(dataDir, { snapshotFsync: false });
-    const stateA = writerA.load(id);
-    const stateB = writerB.load(id);
+    const stateA = await writerA.loadAsync(id);
+    const stateB = await writerB.loadAsync(id);
     const nextA = {
       ...stateA,
       updatedAt: "2026-01-01T00:00:03.000Z",
       messages: [...stateA.messages, { role: "assistant", content: "from A" }],
     };
-    writerA.save(nextA);
-    assert.throws(
-      () =>
-        writerB.save({
+    await writerA.saveAsync(nextA);
+    await assert.rejects(
+      async () =>
+        await writerB.saveAsync({
           ...stateB,
           updatedAt: "2026-01-01T00:00:04.000Z",
           messages: [...stateB.messages, { role: "assistant", content: "from B" }],
         }),
       SessionConflictError,
     );
-    const reloadedB = writerB.load(id);
-    writerB.save({
+    const reloadedB = await writerB.loadAsync(id);
+    await writerB.saveAsync({
       ...reloadedB,
       updatedAt: "2026-01-01T00:00:05.000Z",
       messages: [...reloadedB.messages, { role: "assistant", content: "from B" }],
     });
-    const final = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+    const final = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(id);
     assert.equal(final.messages.length, 3);
     assert.equal(final.messages[1].content, "from A");
     assert.equal(final.messages[2].content, "from B");
 
-    assert.equal(store.delete(id), true);
+    assert.equal(await store.deleteAsync(id), true);
     assert.equal(fs.existsSync(path.join(sessionsDir, `${id}.json`)), false);
     assert.equal(fs.existsSync(path.join(sessionsDir, `${id}.jsonl`)), false);
-    assert.throws(() => store.load(id), SessionNotFoundError);
+    await assert.rejects(async () => await store.loadAsync(id), SessionNotFoundError);
   } finally {
     removeDir(dataDir);
   }
 });
 
-test("session journals persist equal-length replacements and truncated tails stay writable", () => {
+test("session journals persist equal-length replacements and truncated tails stay writable", async () => {
   const dataDir = tempDir("store-content");
   try {
     const sessionsDir = path.join(dataDir, "sessions");
@@ -639,7 +625,7 @@ test("session journals persist equal-length replacements and truncated tails sta
       archivedMessages: [{ role: "user", content: "red" }],
       transcript: [{ id: "m1", role: "assistant", text: "yes" }],
     });
-    store.save(base);
+    await store.saveAsync(base);
     const changed = {
       ...base,
       updatedAt: "2026-01-01T00:00:01.000Z",
@@ -653,8 +639,8 @@ test("session journals persist equal-length replacements and truncated tails sta
       archivedMessages: [{ role: "user", content: "tan" }],
       transcript: [{ id: "m1", role: "assistant", text: "no!" }],
     };
-    store.save(changed);
-    const reloaded = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+    await store.saveAsync(changed);
+    const reloaded = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(id);
     assert.equal(reloaded.messages[0].content, "dog");
     assert.equal(reloaded.messages[0].reasoning_items[0].encrypted_content, "bbb");
     assert.equal(reloaded.archivedMessages[0].content, "tan");
@@ -662,15 +648,15 @@ test("session journals persist equal-length replacements and truncated tails sta
 
     fs.appendFileSync(journalPath, '{"v":1,"arrays":', "utf8");
     const recovered = new SessionStore(dataDir, { snapshotFsync: false });
-    const loaded = recovered.load(id);
+    const loaded = await recovered.loadAsync(id);
     assert.equal(loaded.messages[0].content, "dog");
     const next = {
       ...loaded,
       updatedAt: "2026-01-01T00:00:02.000Z",
       messages: [...loaded.messages, { role: "assistant", content: "next" }],
     };
-    recovered.save(next);
-    const final = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+    await recovered.saveAsync(next);
+    const final = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(id);
     assert.equal(final.messages.length, 2);
     assert.equal(final.messages[1].content, "next");
   } finally {
@@ -678,7 +664,7 @@ test("session journals persist equal-length replacements and truncated tails sta
   }
 });
 
-test("session listing uses a metadata summary without loading full histories", () => {
+test("session listing uses a metadata summary without loading full histories", async () => {
   const dataDir = tempDir("store-summary");
   try {
     const sessionsDir = path.join(dataDir, "sessions");
@@ -689,9 +675,9 @@ test("session listing uses a metadata summary without loading full histories", (
       updatedAt: "2026-01-01T00:00:00.000Z",
       title: "Original title",
     });
-    store.save(base);
+    await store.saveAsync(base);
     assert.equal(fs.existsSync(summaryPath), true);
-    const first = new SessionStore(dataDir, { snapshotFsync: false }).list();
+    const first = await new SessionStore(dataDir, { snapshotFsync: false }).listAsync();
     assert.equal(first.length, 1);
     assert.equal(first[0].title, "Original title");
     assert.equal("messages" in first[0], false);
@@ -704,87 +690,82 @@ test("session listing uses a metadata summary without loading full histories", (
       messages: [...base.messages, { role: "assistant", content: "more" }],
       transcript: [...base.transcript, { id: "m2", role: "assistant", text: "more" }],
     };
-    store.save(renamed);
-    const listed = new SessionStore(dataDir, { snapshotFsync: false }).list();
+    await store.saveAsync(renamed);
+    const listed = await new SessionStore(dataDir, { snapshotFsync: false }).listAsync();
     assert.equal(listed[0].title, "Renamed title");
     assert.equal(listed[0].updatedAt, "2026-01-01T00:00:05.000Z");
 
     fs.unlinkSync(summaryPath);
-    const rebuilt = new SessionStore(dataDir, { snapshotFsync: false }).list();
+    const rebuilt = await new SessionStore(dataDir, { snapshotFsync: false }).listAsync();
     assert.equal(rebuilt[0].title, "Renamed title");
     assert.equal(JSON.parse(fs.readFileSync(summaryPath, "utf8")).title, "Renamed title");
 
     const reader = new SessionStore(dataDir, { snapshotFsync: false });
-    assert.equal(reader.delete(id), true);
+    assert.equal(await reader.deleteAsync(id), true);
     assert.equal(fs.existsSync(summaryPath), false);
   } finally {
     removeDir(dataDir);
   }
 });
 
-test("failed mixed-generation journal repair preserves later committed records", () => {
+test("failed mixed-generation journal repair preserves later committed records", async () => {
   const dataDir = tempDir("store-repair-failure");
-  const originalUnlink = fsBuiltin.unlinkSync;
-  const originalWrite = fsBuiltin.writeFileSync;
+  const originalUnlink = fs.promises.unlink;
+  const originalWrite = fs.promises.writeFile;
   try {
     const id = "ph_repair_failure";
     const journalPath = path.join(dataDir, "sessions", `${id}.jsonl`);
     const store = new SessionStore(dataDir, { snapshotFsync: false, journalMaxRecords: 2, journalMaxBytes: 10_000_000 });
     const base = makeSession(id);
-    store.save(base);
-    store.save({ ...base, title: "First save" });
+    await store.saveAsync(base);
+    await store.saveAsync({ ...base, title: "First save" });
     let blockedRemoval = false;
-    fsBuiltin.unlinkSync = (target) => {
+    fs.promises.unlink = async (target) => {
       if (target === journalPath && !blockedRemoval) {
         blockedRemoval = true;
         throw Object.assign(new Error("simulated journal removal failure"), { code: "EACCES" });
       }
-      return originalUnlink(target);
+      return await originalUnlink(target);
     };
-    syncBuiltinESMExports();
     const snapshotState = { ...base, title: "Snapshot state" };
-    store.save(snapshotState);
+    await store.saveAsync(snapshotState);
     assert.equal(blockedRemoval, true);
-    fsBuiltin.unlinkSync = originalUnlink;
-    syncBuiltinESMExports();
+    fs.promises.unlink = originalUnlink;
     const committed = { ...snapshotState, title: "Later committed save", historySummary: "Must survive repair" };
-    store.save(committed);
+    await store.saveAsync(committed);
     const originalJournal = fs.readFileSync(journalPath, "utf8");
     assert.ok(new Set(originalJournal.trim().split("\n").map((line) => JSON.parse(line).g)).size > 1);
 
     let repairFailureInjected = false;
-    fsBuiltin.writeFileSync = (target, data, ...args) => {
+    fs.promises.writeFile = async (target, data, ...args) => {
       if (typeof target === "string" && (target === journalPath || target.startsWith(`${journalPath}.`))) {
         repairFailureInjected = true;
-        originalWrite(target, "", ...args);
+        await originalWrite(target, "", ...args);
         throw Object.assign(new Error("simulated repair write failure"), { code: "ENOSPC" });
       }
-      return originalWrite(target, data, ...args);
+      return await originalWrite(target, data, ...args);
     };
-    syncBuiltinESMExports();
     const reader = new SessionStore(dataDir, { snapshotFsync: false });
-    assert.throws(() => reader.load(id), /simulated repair write failure/);
+    await assert.rejects(async () => await reader.loadAsync(id), /simulated repair write failure/);
     assert.equal(repairFailureInjected, true);
     assert.equal(fs.readFileSync(journalPath, "utf8"), originalJournal);
-    fsBuiltin.writeFileSync = originalWrite;
-    syncBuiltinESMExports();
-    const loaded = reader.load(id);
+    fs.promises.writeFile = originalWrite;
+    const loaded = await reader.loadAsync(id);
     assert.equal(loaded.title, committed.title);
     assert.equal(loaded.historySummary, committed.historySummary);
     const later = { ...loaded, title: "Writable after failed repair" };
-    reader.save(later);
-    const reloaded = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+    await reader.saveAsync(later);
+    const reloaded = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(id);
     assert.equal(reloaded.title, later.title);
     assert.equal(reloaded.historySummary, committed.historySummary);
   } finally {
-    fsBuiltin.unlinkSync = originalUnlink;
-    fsBuiltin.writeFileSync = originalWrite;
-    syncBuiltinESMExports();
+    fs.promises.unlink = originalUnlink;
+    fs.promises.writeFile = originalWrite;
     removeDir(dataDir);
   }
 });
 
-test("session journals ignore stale pre-compaction generations after a crash", () => {
+test("session journals ignore stale pre-compaction generations after a crash", async () => {
   const dataDir = tempDir("store-generation");
   try {
     const sessionsDir = path.join(dataDir, "sessions");
@@ -796,23 +777,23 @@ test("session journals ignore stale pre-compaction generations after a crash", (
       journalMaxBytes: 10_000_000,
     });
     let session = makeSession(id, { updatedAt: "2026-01-01T00:00:00.000Z" });
-    store.save(session);
+    await store.saveAsync(session);
     session = {
       ...session,
       updatedAt: "2026-01-01T00:00:01.000Z",
       messages: [...session.messages, { role: "assistant", content: "second" }],
     };
-    store.save(session);
+    await store.saveAsync(session);
     const staleJournal = fs.readFileSync(journalPath, "utf8");
     session = {
       ...session,
       updatedAt: "2026-01-01T00:00:02.000Z",
       messages: [...session.messages, { role: "assistant", content: "third" }],
     };
-    store.save(session);
+    await store.saveAsync(session);
     assert.equal(fs.existsSync(journalPath), false);
     fs.writeFileSync(journalPath, staleJournal, "utf8");
-    const loaded = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+    const loaded = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(id);
     assert.equal(loaded.messages.length, 3);
     assert.deepEqual(
       loaded.messages.map((message) => message.content.slice(0, 6)),
@@ -825,13 +806,13 @@ test("session journals ignore stale pre-compaction generations after a crash", (
   }
 });
 
-test("getSummary reads metadata without hydrating attachments and reports missing sessions", () => {
+test("getSummary reads metadata without hydrating attachments and reports missing sessions", async () => {
   const dataDir = tempDir("store-summary-only");
   try {
     const store = new SessionStore(dataDir, { snapshotFsync: false });
     const id = "ph_summary_only";
     const audio = { type: "audio", mimeType: "audio/wav", data: Buffer.from("audio-bytes").toString("base64") };
-    store.save(makeSession(id, {
+    await store.saveAsync(makeSession(id, {
       subagentParentSessionId: "ph_parent_1",
       archived: true,
       messages: [{ role: "user", content: [audio] }],
@@ -840,19 +821,19 @@ test("getSummary reads metadata without hydrating attachments and reports missin
     const summaryFile = path.join(dataDir, "sessions", `${id}.summary.json`);
     if (fs.existsSync(summaryFile)) fs.unlinkSync(summaryFile);
     fs.rmSync(path.join(dataDir, "sessions", `${id}.attachments`), { recursive: true, force: true });
-    const summary = new SessionStore(dataDir, { snapshotFsync: false }).getSummary(id);
+    const summary = await new SessionStore(dataDir, { snapshotFsync: false }).getSummaryAsync(id);
     assert.equal(summary.subagentParentSessionId, "ph_parent_1");
     assert.equal(summary.archived, true);
-    assert.throws(() => store.getSummary("ph_missing_1"), SessionNotFoundError);
-    assert.throws(() => store.getSummary("../invalid"), SessionNotFoundError);
+    await assert.rejects(async () => await store.getSummaryAsync("ph_missing_1"), SessionNotFoundError);
+    await assert.rejects(async () => await store.getSummaryAsync("../invalid"), SessionNotFoundError);
   } finally {
     removeDir(dataDir);
   }
 });
 
-test("metadata-only saves skip attachment staging and message replacement compacts attachments", () => {
+test("metadata-only saves skip attachment staging and message replacement compacts attachments", async () => {
   const dataDir = tempDir("store-meta-skip-attach");
-  const originalReaddir = fsBuiltin.readdirSync;
+  const originalReaddir = fs.promises.readdir;
   try {
     const store = new SessionStore(dataDir, { snapshotFsync: false, journalMaxRecords: 100 });
     const id = "ph_meta_skip";
@@ -864,34 +845,31 @@ test("metadata-only saves skip attachment staging and message replacement compac
       messages: [{ role: "user", content: [audio] }],
       transcript: [{ id: "m1", role: "user", text: "hi" }],
     });
-    store.save(initial);
+    await store.saveAsync(initial);
     assert.equal(fs.readdirSync(attachmentDir).length, 1);
 
     let attachmentDirReads = 0;
-    fsBuiltin.readdirSync = (target, ...args) => {
+    fs.promises.readdir = async (target, ...args) => {
       if (path.resolve(String(target)) === path.resolve(attachmentDir)) attachmentDirReads += 1;
-      return originalReaddir(target, ...args);
+      return await originalReaddir(target, ...args);
     };
-    syncBuiltinESMExports();
-    store.save({ ...initial, title: "Renamed" });
-    fsBuiltin.readdirSync = originalReaddir;
-    syncBuiltinESMExports();
+    await store.saveAsync({ ...initial, title: "Renamed" });
+    fs.promises.readdir = originalReaddir;
     assert.equal(attachmentDirReads, 0, "title-only save should not scan attachment storage");
 
     // Replacing messages to drop the attachment should trigger early snapshot compaction and prune the blob.
-    store.save({ ...initial, title: "Renamed", messages: [{ role: "user", content: "compacted" }] });
+    await store.saveAsync({ ...initial, title: "Renamed", messages: [{ role: "user", content: "compacted" }] });
     assert.equal(fs.existsSync(journalPath), false);
     assert.equal(fs.readdirSync(attachmentDir).length, 0);
   } finally {
-    fsBuiltin.readdirSync = originalReaddir;
-    syncBuiltinESMExports();
+    fs.promises.readdir = originalReaddir;
     removeDir(dataDir);
   }
 });
 
-test("primitive fingerprint reuse detects in-place mutations and text-only appends skip attachment dir scans", () => {
+test("primitive fingerprint reuse detects in-place mutations and text-only appends skip attachment dir scans", async () => {
   const dataDir = tempDir("store-fp-reuse");
-  const originalReaddir = fsBuiltin.readdirSync;
+  const originalReaddir = fs.promises.readdir;
   try {
     const store = new SessionStore(dataDir, { snapshotFsync: false, journalMaxRecords: 100 });
     const id = "ph_fp_reuse";
@@ -907,31 +885,28 @@ test("primitive fingerprint reuse detects in-place mutations and text-only appen
       messages: [msg],
       transcript: [{ id: "u1", role: "user", text: "hello" }, deltaEntry],
     });
-    store.save(session);
+    await store.saveAsync(session);
 
     let attachmentDirReads = 0;
-    fsBuiltin.readdirSync = (target, ...args) => {
+    fs.promises.readdir = async (target, ...args) => {
       if (path.resolve(String(target)) === path.resolve(attachmentDir)) attachmentDirReads += 1;
-      return originalReaddir(target, ...args);
+      return await originalReaddir(target, ...args);
     };
-    syncBuiltinESMExports();
     session.messages.push({ role: "assistant", content: "world" });
     session.transcript.push({ id: "a1", role: "assistant", text: "world" });
-    store.save(session);
-    fsBuiltin.readdirSync = originalReaddir;
-    syncBuiltinESMExports();
+    await store.saveAsync(session);
+    fs.promises.readdir = originalReaddir;
     assert.equal(attachmentDirReads, 0, "text-only append should not scan attachment storage");
 
     // In-place mutations to previously fingerprinted primitive entries must still be detected.
     msg.content = "hello-mutated";
     deltaEntry.event.text = "alpha-mutated";
-    store.save(session);
-    const reloaded = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+    await store.saveAsync(session);
+    const reloaded = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(id);
     assert.equal(reloaded.messages[0].content, "hello-mutated");
     assert.equal(reloaded.transcript[1].event.text, "alpha-mutated");
   } finally {
-    fsBuiltin.readdirSync = originalReaddir;
-    syncBuiltinESMExports();
+    fs.promises.readdir = originalReaddir;
     removeDir(dataDir);
   }
 });
@@ -945,7 +920,7 @@ test("ACP host coalesces adjacent delta chunks without mutating persisted transc
       messages: [{ role: "user", content: "hi" }],
       transcript: [{ id: "u1", role: "user", text: "hi" }],
     });
-    store.save(session);
+    await store.saveAsync(session);
 
     const sent = [];
     const client = {
@@ -997,10 +972,10 @@ test("ACP host coalesces adjacent delta chunks without mutating persisted transc
 
     // Persist once, then emit another chunk with the same subagent messageId:
     // it must append a new entry rather than rewriting the already-persisted entry.
-    store.save(session);
+    await store.saveAsync(session);
     await host.emit({ type: "subagent_event", sessionId: "sub1", event: { type: "message_delta", messageId: "sm1", text: "part3" } });
     assert.equal(session.transcript.length, 7);
-    store.save(session);
+    await store.saveAsync(session);
 
     const journalLines = fs
       .readFileSync(path.join(dataDir, "sessions", `${id}.jsonl`), "utf8")
@@ -1016,7 +991,7 @@ test("ACP host coalesces adjacent delta chunks without mutating persisted transc
     // A no-op save on a cloned session must also mark the last transcript entry as persisted
     // so subsequent matching deltas append rather than rewriting the transcript.
     const cloned = structuredClone(session);
-    store.save(cloned);
+    await store.saveAsync(cloned);
     const clonedHost = makeAcpHost(
       client,
       id,
@@ -1035,7 +1010,7 @@ test("ACP host coalesces adjacent delta chunks without mutating persisted transc
     );
     await clonedHost.emit({ type: "subagent_event", sessionId: "sub1", event: { type: "message_delta", messageId: "sm1", text: "part4" } });
     assert.equal(cloned.transcript.length, 8);
-    store.save(cloned);
+    await store.saveAsync(cloned);
     const afterCloneLines = fs
       .readFileSync(path.join(dataDir, "sessions", `${id}.jsonl`), "utf8")
       .trim()
@@ -1049,44 +1024,42 @@ test("ACP host coalesces adjacent delta chunks without mutating persisted transc
     // Releasing snapshots drops retained text without losing conflict/diff tracking.
     store.releaseSessionSnapshots(id);
     cloned.messages.push({ role: "assistant", content: "after-release" });
-    store.save(cloned);
-    const reloaded = new SessionStore(dataDir, { snapshotFsync: false }).load(id);
+    await store.saveAsync(cloned);
+    const reloaded = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(id);
     assert.equal(reloaded.messages.at(-1).content, "after-release");
   } finally {
     removeDir(dataDir);
   }
 });
 
-test("session store skips redundant summary writes on load and unchanged saves", () => {
+test("session store skips redundant summary writes on load and unchanged saves", async () => {
   const dataDir = tempDir("store-summary-skip");
-  const originalWrite = fsBuiltin.writeFileSync;
+  const originalWrite = fs.promises.writeFile;
   try {
     const id = "ph_summary_skip";
     const summaryPrefix = path.join(dataDir, "sessions", `${id}.json.meta`);
     const store = new SessionStore(dataDir);
     const session = makeSession(id);
-    store.save(session);
+    await store.saveAsync(session);
 
     let summaryWrites = 0;
-    fsBuiltin.writeFileSync = (target, ...args) => {
+    fs.promises.writeFile = async (target, ...args) => {
       if (typeof target === "string" && target.startsWith(summaryPrefix)) {
         summaryWrites += 1;
       }
-      return originalWrite(target, ...args);
+      return await originalWrite(target, ...args);
     };
-    syncBuiltinESMExports();
 
     // Unchanged save should not rewrite the already-fresh summary file.
-    store.save(session);
+    await store.saveAsync(session);
     assert.equal(summaryWrites, 0);
 
     // Loading a session whose summary already matches should not rewrite it either.
     const reader = new SessionStore(dataDir);
-    reader.load(id);
+    await reader.loadAsync(id);
     assert.equal(summaryWrites, 0);
   } finally {
-    fsBuiltin.writeFileSync = originalWrite;
-    syncBuiltinESMExports();
+    fs.promises.writeFile = originalWrite;
     removeDir(dataDir);
   }
 });
@@ -1140,7 +1113,7 @@ test("saveAsync, saveCursorAsync, deleteCursorAsync, and listAsync work without 
       messages: [...updated1.messages, { role: "assistant", content: "msg-2" }],
     };
     await Promise.all([store.saveAsync(updated1), store.saveAsync(updated2)]);
-    const reloaded = store.load("async-a");
+    const reloaded = await store.loadAsync("async-a");
     assert.equal(reloaded.messages.length, 3);
     assert.equal(reloaded.messages[2].content, "msg-2");
 
@@ -1161,7 +1134,7 @@ test("saveAsync, saveCursorAsync, deleteCursorAsync, and listAsync work without 
       clearInterval(ticker);
     }
     assert.ok(timerTicks >= 1, `expected event loop timer to fire while saveAsync waited for lock, got ${timerTicks} ticks`);
-    assert.equal(store.load("async-b").title, "Beta updated");
+    assert.equal((await store.loadAsync("async-b")).title, "Beta updated");
 
     // saveCursorAsync and deleteCursorAsync round-trip cleanly and reject invalid checkpoints.
     await store.saveCursorAsync("async-a", "cur_1", {
@@ -1170,21 +1143,19 @@ test("saveAsync, saveCursorAsync, deleteCursorAsync, and listAsync work without 
       archivedMessages: [],
       title: "Alpha",
     });
-    const loadedCursor = store.loadCursor("async-a", "cur_1");
+    const loadedCursor = await store.loadCursorAsync("async-a", "cur_1");
     assert.equal(loadedCursor.messages.length, 3);
     await assert.rejects(
       () => store.saveCursorAsync("async-a", "cur_bad", "not-an-object"),
       /Cursor checkpoint must be an object/,
     );
     await store.deleteCursorAsync("async-a", "cur_1");
-    assert.throws(() => store.loadCursor("async-a", "cur_1"));
+    await assert.rejects(async () => await store.loadCursorAsync("async-a", "cur_1"));
 
-    // listAsync reports corrupt session files as damaged, rebuilds missing summaries, and matches sync list() order.
+    // listAsync reports corrupt session files as damaged and rebuilds missing summaries in order.
     fs.writeFileSync(path.join(dataDir, "sessions", "corrupt.json"), "{bad json", "utf8");
     fs.unlinkSync(path.join(dataDir, "sessions", "async-b.json.meta"));
     const asyncList = await store.listAsync();
-    const syncList = store.list();
-    assert.deepEqual(asyncList, syncList);
     assert.deepEqual(asyncList.map((entry) => entry.id), ["async-b", "async-a", "corrupt"]);
     assert.equal(asyncList[2].corrupt, true);
     assert.match(asyncList[2].title, /Damaged session: corrupt/);
@@ -1207,13 +1178,6 @@ test("deleteAsync prevents queued saveAsync from recreating a deleted session an
     const release = acquireBakeryLockSync(lockPath, { lockTimeoutMs: 2_000, lockStaleMs: 5_000 });
     const pendingSave = store.saveAsync({ ...doomed, title: "Stale update", updatedAt: "2026-01-01T00:00:10.000Z" });
     const pendingDelete = store.deleteAsync("doomed-1");
-    // While an async operation is waiting to acquire the lock, a same-process sync save fails fast
-    // instead of blocking the event loop until timeout.
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.throws(
-      () => store.save({ ...doomed, title: "Sync collide" }),
-      /Cannot acquire synchronous lock/,
-    );
     setTimeout(() => { release(); }, 30);
     await Promise.all([pendingSave, pendingDelete]);
     assert.equal(store.exists("doomed-1"), false);
@@ -1334,7 +1298,7 @@ test("PH-11: snapshots flush by default, journal writes retry transient EBUSY lo
     assert.equal(reloaded.title, "Step 2");
     assert.equal(reloaded.messages.at(-1).content, "hello after transient lock");
 
-    // 3. Replacing a snapshot with zeros (even preserving exact size and mtime) causes list() and listAsync()
+    // 3. Replacing a snapshot with zeros (even preserving exact size and mtime) causes listAsync()
     // to report the thread as damaged while preserving cached archive/cwd metadata.
     const archivedSession = makeSession("zeroed-1", { title: "Archived thread", archived: true });
     await defaultStore.saveAsync(archivedSession);
@@ -1343,8 +1307,6 @@ test("PH-11: snapshots flush by default, journal writes retry transient EBUSY lo
     fs.writeFileSync(damagedPath, Buffer.alloc(origStat.size, 0));
     fs.utimesSync(damagedPath, origStat.atime, origStat.mtime);
     const listedAsync = await defaultStore.listAsync();
-    const listedSync = defaultStore.list();
-    assert.deepEqual(listedAsync, listedSync);
     const damaged = listedAsync.find((entry) => entry.id === "zeroed-1");
     assert.ok(damaged, "zeroed snapshot must appear in list instead of being silently omitted");
     assert.equal(damaged.corrupt, true);
@@ -1395,7 +1357,7 @@ test("saving does not serialize earlier tool output again", async () => {
     // Entries are replaced, never edited, and a replacement must still be saved.
     session.transcript[0] = { ...session.transcript[0], event: { ...session.transcript[0].event, rawOutput: { output: "replaced" } } };
     await store.saveAsync(session);
-    const reloaded = new SessionStore(dataDir, { snapshotFsync: false }).load(session.id);
+    const reloaded = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(session.id);
     assert.deepEqual(reloaded.transcript[0].event.rawOutput, { output: "replaced" });
     assert.equal(reloaded.transcript.length, 5);
   } finally {

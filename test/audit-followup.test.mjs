@@ -381,7 +381,7 @@ test("read_file tells the model about the cursor without automatically continuin
     fs.writeFileSync(path.join(root, "long.txt"), "x".repeat(100_000));
     const config = { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", model: "test", apiStyle: "chat", autoCompact: false, precomputeCompaction: false, requestRetries: 0, maxSteps: 4, requestTimeoutMs: 5000, shellTimeoutMs: 5000, dataDir: root, debug: false };
     const core = new HarnessCore(config, new SessionStore(root, { snapshotFsync: false }));
-    const session = core.newSession(root);
+    const session = await core.newSession(root);
     const host = { emit: async () => {}, requestPermission: async () => "allow" };
     assert.equal(await core.prompt(session, { text: "Read the first page" }, host, new AbortController().signal), "end_turn");
     assert.equal(requests.length, 2);
@@ -430,7 +430,7 @@ test("a model can use the complete continuation call returned by read_file", asy
     fs.writeFileSync(path.join(root, "logs with spaces", "long.txt"), `${source}\noutside range`);
     const config = { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", model: "test", apiStyle: "chat", autoCompact: false, precomputeCompaction: false, requestRetries: 0, maxSteps: 4, requestTimeoutMs: 5000, shellTimeoutMs: 5000, dataDir: root, debug: false };
     const core = new HarnessCore(config, new SessionStore(root, { snapshotFsync: false }));
-    const session = core.newSession(root);
+    const session = await core.newSession(root);
     const host = { emit: async () => {}, requestPermission: async () => "allow" };
     assert.equal(await core.prompt(session, { text: "Read the requested line" }, host, new AbortController().signal), "end_turn");
     assert.equal(serverError, undefined);
@@ -465,7 +465,7 @@ test("foreground shell preserves late failure text after output truncation", asy
   } finally { removeDir(root); }
 });
 
-test("web_fetch converts malformed repeated tags without blocking and removes scripts", () => {
+test("web_fetch converts malformed repeated tags without blocking and removes scripts", async () => {
   const script = `import http from 'node:http';
     import * as os from 'node:os';
     import { Workspace } from ${JSON.stringify(new URL("../dist/workspace.js", import.meta.url).href)};
@@ -491,29 +491,29 @@ test("prompt images share attachment quota and checkpoints remain recoverable", 
     const now = new Date().toISOString();
     const session = { id: "images", cwd: root, createdAt: now, updatedAt: now, messages: [{ role: "user", content: [imageA] }], archivedMessages: [], transcript: [{ id: "one", role: "user", text: "", parts: [imageA] }] };
     const store = new SessionStore(root, { snapshotFsync: false, maxAttachmentBytes: 4000, maxSessionAttachmentBytes: 4000 });
-    store.assertAttachmentCapacity(session.id, { ...session, messages: [], transcript: [] }, [imageA, imageA]);
-    store.save(session);
+    await store.assertAttachmentCapacityAsync(session.id, { ...session, messages: [], transcript: [] }, [imageA, imageA]);
+    await store.saveAsync(session);
     assert.equal(fs.readdirSync(path.join(root, "sessions", "images.attachments")).length, 1);
     assert.doesNotMatch(fs.readFileSync(path.join(root, "sessions", "images.json"), "utf8"), /AQEBAQEBAQEB/);
-    store.saveCursor(session.id, "cursor", session);
-    assert.equal(store.loadCursor(session.id, "cursor").transcript[0].parts[0].data, imageA.data);
+    await store.saveCursorAsync(session.id, "cursor", session);
+    assert.equal((await store.loadCursorAsync(session.id, "cursor")).transcript[0].parts[0].data, imageA.data);
     const config = { baseUrl: "http://127.0.0.1:1/v1", apiKey: "test", model: "test", autoCompact: false, requestTimeoutMs: 1000, shellTimeoutMs: 1000, dataDir: root, debug: false };
     const core = new HarnessCore(config, store);
-    const live = core.newSession(root);
+    const live = await core.newSession(root);
     live.id = session.id;
     live.messages = session.messages;
     live.transcript = session.transcript;
     await assert.rejects(core.prompt(live, { text: "next", images: [imageB] }, { emit: async () => {}, requestPermission: async () => "allow" }, new AbortController().signal), SessionAttachmentLimitError);
     session.messages = [];
     session.transcript = [];
-    store.save(session);
-    assert.throws(() => store.assertAttachmentCapacity(session.id, session, [imageB]), SessionAttachmentLimitError);
-    store.deleteCursor(session.id, "cursor");
-    assert.doesNotThrow(() => store.assertAttachmentCapacity(session.id, session, [imageB]));
+    await store.saveAsync(session);
+    await assert.rejects(async () => await store.assertAttachmentCapacityAsync(session.id, session, [imageB]), SessionAttachmentLimitError);
+    await store.deleteCursorAsync(session.id, "cursor");
+    await assert.doesNotReject(async () => await store.assertAttachmentCapacityAsync(session.id, session, [imageB]));
   } finally { removeDir(root); }
 });
 
-test("cursor chunks share unchanged history, reject unchunked checkpoints, and preserve data on corruption", () => {
+test("cursor chunks share unchanged history, reject unchunked checkpoints, and preserve data on corruption", async () => {
   const root = tempDir();
   try {
     const now = new Date().toISOString();
@@ -523,29 +523,29 @@ test("cursor chunks share unchanged history, reject unchunked checkpoints, and p
     const checkpoint = { messages, archivedMessages: [], transcript: [], title: "saved" };
     const session = { id: "cursors", cwd: root, createdAt: now, updatedAt: now, ...checkpoint };
     const store = new SessionStore(root, { snapshotFsync: false });
-    store.save(session);
-    store.saveCursor(session.id, "first", checkpoint);
+    await store.saveAsync(session);
+    await store.saveCursorAsync(session.id, "first", checkpoint);
     const chunks = path.join(root, "sessions", "cursors.cursor-chunks");
     const before = fs.readdirSync(chunks).length;
     const next = { ...checkpoint, messages: [...messages, { role: "assistant", content: "new" }] };
-    store.saveCursor(session.id, "second", next);
+    await store.saveCursorAsync(session.id, "second", next);
     assert.equal(fs.readdirSync(chunks).length, before + 1);
-    assert.deepEqual(store.loadCursor(session.id, "first"), checkpoint);
-    assert.deepEqual(store.loadCursor(session.id, "second"), next);
+    assert.deepEqual(await store.loadCursorAsync(session.id, "first"), checkpoint);
+    assert.deepEqual(await store.loadCursorAsync(session.id, "second"), next);
     const cursorDir = path.join(root, "sessions", "cursors.cursors");
     const unchunked = { messages: [{ role: "user", content: "legacy" }], archivedMessages: [], transcript: [] };
     fs.writeFileSync(path.join(cursorDir, "unchunked.json"), JSON.stringify(unchunked));
-    assert.throws(() => store.loadCursor(session.id, "unchunked"), /Invalid cursor checkpoint manifest/);
+    await assert.rejects(async () => await store.loadCursorAsync(session.id, "unchunked"), /Invalid cursor checkpoint manifest/);
     fs.unlinkSync(path.join(cursorDir, "unchunked.json"));
     session.messages = [];
-    store.save(session);
+    await store.saveAsync(session);
     const manifest = JSON.parse(fs.readFileSync(path.join(cursorDir, "first.json"), "utf8"));
     const chunk = path.join(chunks, `${manifest.arrays.messages.at(-1)}.json`);
     fs.writeFileSync(chunk, "[]");
     const blobs = path.join(root, "sessions", "cursors.attachments");
     const beforeBlobs = fs.readdirSync(blobs);
-    assert.throws(() => store.loadCursor(session.id, "first"), /corrupt/);
-    assert.throws(() => store.deleteCursor(session.id, "second"), /corrupt/);
+    await assert.rejects(async () => await store.loadCursorAsync(session.id, "first"), /corrupt/);
+    await assert.rejects(async () => await store.deleteCursorAsync(session.id, "second"), /corrupt/);
     assert.deepEqual(fs.readdirSync(blobs), beforeBlobs);
   } finally { removeDir(root); }
 });
@@ -566,7 +566,7 @@ test("parallel MCP tool images share the session quota and event blobs", async (
     const store = new SessionStore(root, { snapshotFsync: false, maxAttachmentBytes: 4000, maxSessionAttachmentBytes: 4000 });
     const config = { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", model: "test", apiStyle: "chat", autoCompact: false, precomputeCompaction: false, requestRetries: 0, maxSteps: 4, requestTimeoutMs: 5000, shellTimeoutMs: 5000, dataDir: root, debug: false };
     const core = new HarnessCore(config, store);
-    const session = core.newSession(root);
+    const session = await core.newSession(root);
     const images = [1, 2].map((byte) => ({ mimeType: "image/png", data: Buffer.alloc(3000, byte).toString("base64") }));
     session.mcpTools = images.map((image, index) => {
       const name = index === 0 ? "one" : "two";
@@ -584,7 +584,7 @@ test("parallel MCP tool images share the session quota and event blobs", async (
     assert.ok(session.messages.some((message) => message.role === "tool" && /attachment limit/.test(message.content)));
     const blobs = path.join(root, "sessions", `${session.id}.attachments`);
     assert.equal(fs.readdirSync(blobs).length, 1);
-    const saved = new SessionStore(root, { snapshotFsync: false }).load(session.id);
+    const saved = await new SessionStore(root, { snapshotFsync: false }).loadAsync(session.id);
     assert.ok(saved.transcript.some((entry) => entry.event?.content?.some((block) => block.content?.data === modelImages[0].data)));
     assert.ok(!fs.readFileSync(path.join(root, "sessions", `${session.id}.json`), "utf8").includes(modelImages[0].data));
     assert.ok(!fs.readFileSync(path.join(root, "sessions", `${session.id}.jsonl`), "utf8").includes(modelImages[0].data));
@@ -625,7 +625,7 @@ test("parallel subagent image updates obey the parent quota with either client c
       const store = new SessionStore(root, { snapshotFsync: false, maxAttachmentBytes: 4000, maxSessionAttachmentBytes: 4000 });
       const config = { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", model: "test", apiStyle: "chat", autoCompact: false, precomputeCompaction: false, requestRetries: 0, maxSteps: 4, requestTimeoutMs: 5000, shellTimeoutMs: 5000, dataDir: root, debug: false };
       const core = new HarnessCore(config, store);
-      const session = core.newSession(root);
+      const session = await core.newSession(root);
       session.mcpTools = [{ modelName: "picture", mcpName: "picture", serverName: "mock", title: "picture", kind: "read", readOnly: true,
         definition: { type: "function", function: { name: "picture", description: "Return an image", parameters: { type: "object" } } },
         call: async ({ which }) => {
@@ -644,7 +644,7 @@ test("parallel subagent image updates obey the parent quota with either client c
       assert.equal(images.length, 1, `exposed=${exposed}`);
       assert.ok(updates.some((event) => event.content?.some((block) => /attachment limit/.test(block.content?.text ?? ""))), `exposed=${exposed}`);
       assert.equal(fs.readdirSync(path.join(root, "sessions", `${session.id}.attachments`)).length, 1);
-      const saved = new SessionStore(root, { snapshotFsync: false }).load(session.id);
+      const saved = await new SessionStore(root, { snapshotFsync: false }).loadAsync(session.id);
       const savedEvents = saved.transcript.map((entry) => entry.event?.type === "subagent_event" ? entry.event.event : entry.event);
       assert.ok(savedEvents.some((event) => event?.content?.some((block) => block.content?.data === images[0].content.data)));
       assert.ok(!fs.readFileSync(path.join(root, "sessions", `${session.id}.jsonl`), "utf8").includes(images[0].content.data));
@@ -838,7 +838,7 @@ test("internal AbortError in a tool or afterTool hook does not cancel sibling to
       dataDir,
       debug: false,
     }, new SessionStore(dataDir, { snapshotFsync: false }));
-    const session = core.newSession(workspace);
+    const session = await core.newSession(workspace);
     session.extensionsLoaded = true;
     session.sessionStartRan = true;
     let siblingCompleted = false;
