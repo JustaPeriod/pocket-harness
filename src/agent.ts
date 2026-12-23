@@ -1530,8 +1530,8 @@ export class HarnessCore {
         if (entry.event !== undefined && ["tool_call", "tool_call_update", "thought_delta", "compaction_started", "compaction_completed", "compaction_failed", "subagent_update", "subagent_event", "subagent_message"].includes(entry.event.type)) break;
       }
     }
-    await this.pushUndoCheckpoint(session);
     if (promptCancelled()) return "cancelled";
+    this.pushUndoCheckpoint(session);
     if (session.title === undefined) {
       session.title = titleFromPrompt(originalUserText);
     }
@@ -1565,6 +1565,11 @@ export class HarnessCore {
       role: "user",
       content: effectiveParts !== undefined ? structuredClone(effectiveParts) : userText,
     });
+    await this.deleteUndoneSubagents(session);
+    if (promptCancelled()) {
+      await this.persistSessionAsync(session, host);
+      return "cancelled";
+    }
     if (checkpoint !== undefined && host.cursorCreated !== undefined) {
       const cursor: StoredCursor = {
         id: newId("cur"), messageId: userEntry.id,
@@ -3489,11 +3494,10 @@ export class HarnessCore {
     this.resetPrecompute(session, true);
   }
 
-  private async pushUndoCheckpoint(session: AgentSession): Promise<void> {
+  private pushUndoCheckpoint(session: AgentSession): void {
     const stack = session.undoStack ?? (session.undoStack = []);
     stack.push(this.makeCheckpoint(session));
     if (stack.length > MAX_CHECKPOINTS) stack.shift();
-    await this.deleteUndoneSubagents(session);
     session.redoStack = [];
   }
 
@@ -3740,12 +3744,29 @@ export class HarnessCore {
     this.restoreCheckpoint(session, checkpoint);
     if (session.undoneSubagentIds !== undefined && session.undoneSubagentIds.size > 0) {
       const restoredIds = await this.referencedSubagentIds(session);
+      if (Boolean(session.deleted) || Boolean(session.backgroundWorkCancelled)) {
+        const previous = undoStack.pop();
+        if (previous !== undefined) this.restoreCheckpoint(session, previous);
+        redoStack.push(checkpoint);
+        return "Cannot redo after the session was closed.";
+      }
       for (const id of restoredIds) {
-        if (session.undoneSubagentIds?.delete(id)) {
+        if (session.undoneSubagentIds?.has(id)) {
           await this.setSubagentUndoneFlag(session, id, false);
+          if (Boolean(session.deleted) || Boolean(session.backgroundWorkCancelled)) {
+            await this.setSubagentUndoneFlag(session, id, true);
+            break;
+          }
+          session.undoneSubagentIds?.delete(id);
         }
       }
       if (session.undoneSubagentIds?.size === 0) session.undoneSubagentIds = undefined;
+    }
+    if (Boolean(session.deleted) || Boolean(session.backgroundWorkCancelled)) {
+      const previous = undoStack.pop();
+      if (previous !== undefined) this.restoreCheckpoint(session, previous);
+      redoStack.push(checkpoint);
+      return "Cannot redo after the session was closed.";
     }
     const removed = this.pruneCursors(session);
     if (options?.persist !== false) {
@@ -4931,6 +4952,18 @@ export class HarnessCore {
     const runDone = new Promise<void>((resolve) => {
       resolveRunDone = resolve;
     });
+    const prevEntryState = options.isFollowUp
+      ? {
+          status: entry.status,
+          background: entry.background,
+          stopReason: entry.stopReason,
+          error: entry.error,
+          result: entry.result,
+          unread: entry.unread,
+          finishedAt: entry.finishedAt,
+          turnCount: entry.turnCount,
+        }
+      : undefined;
     entry.status = "running";
     entry.background = options.background;
     entry.cancelRequested = false;
@@ -4952,6 +4985,7 @@ export class HarnessCore {
     (session.activeSubagents ??= new Set()).add(child);
     await this.persistSubagentState(session, entry);
     if (
+      signal.aborted ||
       Boolean(session.deleted) ||
       Boolean(session.backgroundWorkCancelled) ||
       Boolean(child.deleted) ||
@@ -4960,16 +4994,30 @@ export class HarnessCore {
       if (!options.background) signal.removeEventListener("abort", onParentAbort);
       if (entry.runId === runId) {
         entry.controller = undefined;
-        if (entry.runPromise === runDone) entry.runPromise = undefined;
-        if (this.runningSubagentIds.get(child.id) === runDone) {
-          this.runningSubagentIds.delete(child.id);
+        if (prevEntryState !== undefined) {
+          entry.status = prevEntryState.status;
+          entry.background = prevEntryState.background;
+          entry.stopReason = prevEntryState.stopReason;
+          entry.error = prevEntryState.error;
+          entry.result = prevEntryState.result;
+          entry.unread = prevEntryState.unread;
+          entry.finishedAt = prevEntryState.finishedAt;
+          entry.turnCount = prevEntryState.turnCount;
+        } else {
+          entry.turnCount = Math.max(0, entry.turnCount - 1);
+          entry.status = "cancelled";
+          entry.stopReason = "cancelled";
+          entry.finishedAt = new Date().toISOString();
         }
-        entry.status = "cancelled";
-        entry.stopReason = "cancelled";
-        entry.finishedAt = new Date().toISOString();
         session.activeSubagents?.delete(child);
         await this.persistSubagentState(session, entry);
-        this.resolveSubagentWaiters(entry);
+        if (entry.runId === runId) {
+          if (entry.runPromise === runDone) entry.runPromise = undefined;
+          if (this.runningSubagentIds.get(child.id) === runDone) {
+            this.runningSubagentIds.delete(child.id);
+          }
+          this.resolveSubagentWaiters(entry);
+        }
       }
       resolveRunDone();
       if (signal.aborted) throw abortError();
