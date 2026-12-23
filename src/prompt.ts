@@ -206,10 +206,11 @@ function formatSkillIndex(skills: readonly SkillInfo[]): string[] {
 
 export function formatShellEnvironmentNote(shell: ShellInfo): string | undefined {
   if (shell.kind !== "powershell") return undefined;
+  const gitAndServerGuidance = "For interactive git commands, use git commit --amend --no-edit and set $env:GIT_EDITOR='true' just for git rebase --continue. Start servers directly with background: true rather than Start-Process or start /b.";
   if (shell.label.includes("PowerShell 7")) {
-    return "PowerShell 7 notes: use PowerShell syntax (not bash heredocs or bash for-in loops; use foreach ($x in ...) and here-strings @' ... '@). Unix utilities like grep/sed/awk are not installed by default (use cmd /c when needed). Avoid deeply nested quotes in inline commands.";
+    return `PowerShell 7 notes: use PowerShell syntax (not bash heredocs or bash for-in loops; use foreach ($x in ...) and here-strings @' ... '@). Unix utilities like grep/sed/awk are not installed by default (use cmd /c when needed). Avoid deeply nested quotes in inline commands. ${gitAndServerGuidance}`;
   }
-  return "Windows PowerShell notes: use PowerShell syntax (no bash heredocs, no &&/|| operators; use foreach ($x in ...) and here-strings @' ... '@). Unix utilities like grep/sed/awk are not installed by default (use cmd /c when needed). Avoid deeply nested quotes in inline commands.";
+  return `Windows PowerShell notes: use PowerShell syntax (no bash heredocs, no &&/|| operators; use foreach ($x in ...) and here-strings @' ... '@). Unix utilities like grep/sed/awk are not installed by default (use cmd /c when needed). Avoid deeply nested quotes in inline commands. ${gitAndServerGuidance}`;
 }
 
 export function buildSystemPrompt(

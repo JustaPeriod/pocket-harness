@@ -12,8 +12,6 @@ import { stripVTControlCharacters } from "node:util";
 import * as vm from "node:vm";
 import * as zlib from "node:zlib";
 
-import chardet from "chardet";
-
 import { abortError, throwIfAborted } from "./abort.js";
 import { buildChildEnv } from "./config.js";
 import { loadSkill, loadSkillsByPaths } from "./extensibility.js";
@@ -1611,7 +1609,6 @@ function readError(message: string): ToolResult {
 const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const UTF16LE_DECODER = new TextDecoder("utf-16le", { fatal: true, ignoreBOM: false });
 const UTF16BE_DECODER = new TextDecoder("utf-16be", { fatal: true, ignoreBOM: false });
-const SHIFT_JIS_DECODER = new TextDecoder("shift_jis", { fatal: true });
 
 interface DecodedTextBuffer {
   text: string;
@@ -1644,18 +1641,6 @@ function detectUtf16Bom(buffer: Buffer): "utf-16le" | "utf-16be" | undefined {
   return undefined;
 }
 
-function countDistinctNonAsciiBytes(buffer: Buffer): number {
-  const seen = new Set<number>();
-  for (let i = 0; i < buffer.length; i++) {
-    const b = buffer[i]!;
-    if (b >= 0x80) {
-      seen.add(b);
-      if (seen.size >= 3) return seen.size;
-    }
-  }
-  return seen.size;
-}
-
 function hasDisallowedTextControlChar(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
@@ -1664,61 +1649,6 @@ function hasDisallowedTextControlChar(text: string): boolean {
     }
   }
   return false;
-}
-
-const SUPPORTED_LEGACY_LABELS = new Map<string, string>([
-  ["windows-1250", "windows-1250"],
-  ["windows-1251", "windows-1251"],
-  ["windows-1252", "windows-1252"],
-  ["windows-1253", "windows-1253"],
-  ["windows-1254", "windows-1254"],
-  ["windows-1255", "windows-1255"],
-  ["windows-1256", "windows-1256"],
-  ["windows-1257", "windows-1257"],
-  ["windows-1258", "windows-1258"],
-  ["iso-8859-1", "windows-1252"],
-  ["iso-8859-2", "iso-8859-2"],
-  ["iso-8859-5", "iso-8859-5"],
-  ["iso-8859-6", "iso-8859-6"],
-  ["iso-8859-7", "iso-8859-7"],
-  ["iso-8859-8", "iso-8859-8"],
-  ["iso-8859-9", "windows-1254"],
-  ["iso-8859-15", "iso-8859-15"],
-  ["shift_jis", "shift_jis"],
-  ["euc-jp", "euc-jp"],
-  ["euc-kr", "euc-kr"],
-  ["gb18030", "gb18030"],
-  ["big5", "big5"],
-  ["koi8-r", "koi8-r"],
-]);
-
-function hasC1ControlChar(text: string): boolean {
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code >= 0x80 && code <= 0x9f) return true;
-  }
-  return false;
-}
-
-function tryDetectShiftJisKana(buffer: Buffer): string | undefined {
-  let decoded: string;
-  try {
-    decoded = SHIFT_JIS_DECODER.decode(buffer);
-  } catch {
-    return undefined;
-  }
-  // Require at least 3 full-width hiragana, katakana, or CJK punctuation
-  // characters (0x81..0x83 lead bytes in Shift-JIS), which virtually never
-  // occur as false positives in Western single-byte encodings.
-  let kanaOrPunct = 0;
-  for (let i = 0; i < decoded.length; i++) {
-    const code = decoded.charCodeAt(i);
-    if (code >= 0x3000 && code <= 0x30ff) {
-      kanaOrPunct++;
-      if (kanaOrPunct >= 3) return decoded;
-    }
-  }
-  return undefined;
 }
 
 function decodeTextBuffer(
@@ -1747,34 +1677,10 @@ function decodeTextBuffer(
   try {
     return { text: STRICT_UTF8_DECODER.decode(buffer) };
   } catch {
-    // Not valid UTF-8; inspect carefully before attempting legacy conversion.
+    // Not valid UTF-8; refuse without guessing when no BOM proves the encoding.
   }
   if (hasDisallowedBinaryControlByte(buffer)) {
     throw new Error(`${display} looks like a binary file.`);
-  }
-  const shiftJisText = tryDetectShiftJisKana(buffer);
-  if (shiftJisText !== undefined) {
-    return { text: shiftJisText, convertedFrom: "shift_jis" };
-  }
-  if (countDistinctNonAsciiBytes(buffer) >= 3) {
-    const sample = buffer.length > 65_536 ? buffer.subarray(0, 65_536) : buffer;
-    const matches = chardet.analyse(sample);
-    const top = matches[0];
-    const second = matches[1];
-    const margin = top === undefined ? 0 : top.confidence - (second?.confidence ?? 0);
-    if (top !== undefined && top.confidence >= 30 && margin >= 15) {
-      const label = SUPPORTED_LEGACY_LABELS.get(top.name.toLowerCase());
-      if (label !== undefined) {
-        try {
-          const text = new TextDecoder(label, { fatal: true }).decode(buffer);
-          if (!hasDisallowedTextControlChar(text) && !hasC1ControlChar(text)) {
-            return { text, convertedFrom: label };
-          }
-        } catch {
-          // Fall through to safe refusal.
-        }
-      }
-    }
   }
   throw new Error(
     mode === "edit"
@@ -1813,6 +1719,33 @@ function usesOnlyCrlf(text: string): boolean {
     }
   }
   return hasCrlf;
+}
+
+function findEditPositions(
+  sourceText: string,
+  oldString: string,
+): { matchedOldString: string; positions: number[] } {
+  const findAll = (needle: string): number[] => {
+    const found: number[] = [];
+    let fromIndex = 0;
+    while (true) {
+      const idx = sourceText.indexOf(needle, fromIndex);
+      if (idx < 0) break;
+      found.push(idx);
+      fromIndex = idx + needle.length;
+    }
+    return found;
+  };
+  const exact = findAll(oldString);
+  if (exact.length > 0) return { matchedOldString: oldString, positions: exact };
+  if (usesOnlyCrlf(sourceText) && oldString.includes("\n")) {
+    const crlfOld = oldString.replace(/\r?\n/gu, "\r\n");
+    if (crlfOld !== oldString) {
+      const crlfMatches = findAll(crlfOld);
+      if (crlfMatches.length > 0) return { matchedOldString: crlfOld, positions: crlfMatches };
+    }
+  }
+  return { matchedOldString: oldString, positions: [] };
 }
 
 function normalizeReplacementLineEndings(
@@ -6291,15 +6224,8 @@ async function toolEditFile(args: Record<string, unknown>, context: ToolContext)
   }
   const buffer = await fs.promises.readFile(filePath);
   const { text: oldText, convertedFrom } = decodeTextBuffer(buffer, display);
-  const effectiveNewString = normalizeReplacementLineEndings(oldText, oldString, newString);
-  const positions: number[] = [];
-  let fromIndex = 0;
-  while (true) {
-    const found = oldText.indexOf(oldString, fromIndex);
-    if (found < 0) break;
-    positions.push(found);
-    fromIndex = found + oldString.length;
-  }
+  const { matchedOldString, positions } = findEditPositions(oldText, oldString);
+  const effectiveNewString = normalizeReplacementLineEndings(oldText, matchedOldString, newString);
   if (positions.length === 0) {
     const hint = formatEditNotFoundHint(oldText, oldString);
     throw new Error(
@@ -6313,7 +6239,7 @@ async function toolEditFile(args: Record<string, unknown>, context: ToolContext)
       `old_string matched ${positions.length} times in ${display}. Include more context or set replace_all to true.`,
     );
   }
-  const newText = applyStringReplacements(oldText, oldString, newString, effectiveNewString, positions, replaceAll);
+  const newText = applyStringReplacements(oldText, matchedOldString, newString, effectiveNewString, positions, replaceAll);
   await writeTextFileAtomic(filePath, newText, true, context.signal, buffer);
   const replacements = replaceAll ? positions.length : 1;
   const diffContent = makeDiffContent(filePath, oldText, newText);
@@ -7019,15 +6945,8 @@ async function toolEditBatch(args: Record<string, unknown>, context: ToolContext
       };
       pending.set(filePath, file);
     }
-    const effectiveNewString = normalizeReplacementLineEndings(file.text, edit.oldString, edit.newString);
-    const positions: number[] = [];
-    let fromIndex = 0;
-    while (true) {
-      const found = file.text.indexOf(edit.oldString, fromIndex);
-      if (found < 0) break;
-      positions.push(found);
-      fromIndex = found + edit.oldString.length;
-    }
+    const { matchedOldString, positions } = findEditPositions(file.text, edit.oldString);
+    const effectiveNewString = normalizeReplacementLineEndings(file.text, matchedOldString, edit.newString);
     if (positions.length === 0) {
       const hint = formatEditNotFoundHint(file.text, edit.oldString);
       throw new Error(
@@ -7044,7 +6963,7 @@ async function toolEditBatch(args: Record<string, unknown>, context: ToolContext
     const replacements = edit.replaceAll ? positions.length : 1;
     file.text = applyStringReplacements(
       file.text,
-      edit.oldString,
+      matchedOldString,
       edit.newString,
       effectiveNewString,
       positions,
@@ -7234,6 +7153,11 @@ function wrapPowerShellCommand(command: string): string {
     "try {",
     "  [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
     "  $OutputEncoding = [Console]::OutputEncoding",
+    "  if ($PSVersionTable.PSVersion.Major -lt 6) {",
+    "    $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'",
+    "    $PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8'",
+    "    $PSDefaultParameterValues['Add-Content:Encoding'] = 'utf8'",
+    "  }",
     "  if ($null -ne $PSStyle) { $PSStyle.OutputRendering = 'PlainText' }",
     "} catch {}",
     "$ErrorActionPreference = 'Continue'",
@@ -7247,14 +7171,14 @@ function wrapPowerShellCommand(command: string): string {
     "} 2>&1 | ForEach-Object {",
     "if ($_ -is [System.Management.Automation.ErrorRecord]) {",
     "if ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') { $script:__ph_ps_err = $true }",
-    "[Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
+    "[Console]::Error.WriteLine($_.ToString())",
     "} else {",
     "$_",
     "}",
     "} | Out-Default",
     "} catch {",
     "$script:__ph_ps_err = $true",
-    "[Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
+    "[Console]::Error.WriteLine($_.ToString())",
     "}",
     "if ($script:__ph_ps_err) { if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; exit 1 }",
     "if (-not $script:__ph_ok -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
@@ -7391,6 +7315,7 @@ export interface ShellJobSnapshot {
   stdoutTruncated: boolean;
   stderrTruncated: boolean;
   unread: boolean;
+  terminationUnconfirmed?: boolean;
 }
 
 interface ManagedShellJob {
@@ -7411,7 +7336,9 @@ interface ManagedShellJob {
   unread: boolean;
   timedOut: boolean;
   killRequested: boolean;
+  terminationUnconfirmed: boolean;
   timer: NodeJS.Timeout | undefined;
+  killFallbackTimer: NodeJS.Timeout | undefined;
   waiters: Set<() => void>;
 }
 
@@ -7422,8 +7349,19 @@ export class ShellJobManager {
   private readonly jobs = new Map<string, ManagedShellJob>();
   private nextId = 1;
 
+  private isDirectChildAlive(job: ManagedShellJob): boolean {
+    return job.pid !== undefined && job.child.exitCode === null && job.child.signalCode === null;
+  }
+
+  private canTerminateJob(job: ManagedShellJob): boolean {
+    if (job.pid === undefined) return false;
+    return process.platform === "win32" ? this.isDirectChildAlive(job) : true;
+  }
+
   hasRunningJobs(): boolean {
-    return [...this.jobs.values()].some((job) => job.status === "running");
+    return [...this.jobs.values()].some(
+      (job) => job.status === "running" && (!job.terminationUnconfirmed || this.isDirectChildAlive(job)),
+    );
   }
 
   start(
@@ -7458,12 +7396,13 @@ export class ShellJobManager {
       unread: false,
       timedOut: false,
       killRequested: false,
+      terminationUnconfirmed: false,
       timer:
         timeoutMs > 0
           ? setTimeout(() => {
               if (job.status !== "running") return;
               job.timedOut = true;
-              terminateProcessTree(child.pid);
+              if (this.canTerminateJob(job)) terminateProcessTree(child.pid);
               if (job.status === "running") {
                 job.status = "timed_out";
                 job.finishedAt = new Date().toISOString();
@@ -7472,6 +7411,7 @@ export class ShellJobManager {
               }
             }, timeoutMs)
           : undefined,
+      killFallbackTimer: undefined,
       waiters: new Set(),
     };
     job.timer?.unref?.();
@@ -7525,8 +7465,10 @@ export class ShellJobManager {
         if (job.status !== "running") job.unread = true;
       }
       if (job.timer !== undefined) clearTimeout(job.timer);
+      if (job.killFallbackTimer !== undefined) clearTimeout(job.killFallbackTimer);
       job.exitCode = code ?? (signal ? 128 : null);
       if (job.status === "running") {
+        job.terminationUnconfirmed = false;
         if (job.killRequested) {
           job.status = "killed";
           if (job.stdoutBytes > 0 || job.stderrBytes > 0) job.unread = true;
@@ -7561,6 +7503,7 @@ export class ShellJobManager {
       stdoutTruncated: job.stdoutTruncated,
       stderrTruncated: job.stderrTruncated,
       unread: job.unread,
+      ...(job.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
     };
   }
 
@@ -7590,7 +7533,7 @@ export class ShellJobManager {
     const job = this.jobs.get(id);
     if (job === undefined) throw new Error(`Unknown background job: ${id}.`);
     if (signal.aborted) throw abortError();
-    if (job.status !== "running") return this.snapshot(job);
+    if (job.status !== "running" || job.terminationUnconfirmed) return this.snapshot(job);
     return await new Promise<ShellJobSnapshot>((resolve, reject) => {
       let settled = false;
       let timer: NodeJS.Timeout | undefined;
@@ -7623,28 +7566,32 @@ export class ShellJobManager {
 
   kill(id: string): boolean {
     const job = this.jobs.get(id);
-    if (job === undefined || job.status !== "running" || job.killRequested) return false;
+    if (job === undefined || job.status !== "running") return false;
+    if (job.killRequested) {
+      if (!job.terminationUnconfirmed || !this.canTerminateJob(job)) return false;
+    }
     job.killRequested = true;
+    job.terminationUnconfirmed = false;
     if (job.timer !== undefined) clearTimeout(job.timer);
-    terminateProcessTree(job.pid);
-    const fallback = setTimeout(() => {
+    if (job.killFallbackTimer !== undefined) clearTimeout(job.killFallbackTimer);
+    if (this.canTerminateJob(job)) terminateProcessTree(job.pid);
+    job.killFallbackTimer = setTimeout(() => {
       if (job.status !== "running") return;
-      job.status = "killed";
-      if (job.stdoutBytes > 0 || job.stderrBytes > 0) job.unread = true;
-      job.finishedAt = new Date().toISOString();
+      job.terminationUnconfirmed = true;
       this.resolveWaiters(job);
     }, 1_500);
-    fallback.unref?.();
+    job.killFallbackTimer.unref?.();
     return true;
   }
 
   closeAll(): void {
     for (const job of this.jobs.values()) {
       if (job.timer !== undefined) clearTimeout(job.timer);
+      if (job.killFallbackTimer !== undefined) clearTimeout(job.killFallbackTimer);
       if (job.status === "running") {
         job.status = "killed";
         job.finishedAt = new Date().toISOString();
-        terminateProcessTree(job.pid);
+        if (this.canTerminateJob(job)) terminateProcessTree(job.pid);
       }
       this.resolveWaiters(job);
     }
@@ -7659,7 +7606,13 @@ function formatJobResult(job: ShellJobSnapshot): ToolResult {
     `command: ${job.command}`,
   ];
   if (job.exitCode !== null) lines.push(`exit code: ${job.exitCode}`);
-  if (job.status === "running") lines.push("(job is still running)");
+  if (job.status === "running") {
+    lines.push(
+      job.terminationUnconfirmed
+        ? "(termination requested; exit not yet confirmed)"
+        : "(job is still running)",
+    );
+  }
   const cleanStdout = stripAnsi(job.stdout);
   const cleanStderr = stripAnsi(job.stderr);
   const stdoutDisplayTruncated = job.stdoutTruncated || cleanStdout.length > 20_000;
@@ -7696,6 +7649,7 @@ function formatJobResult(job: ShellJobSnapshot): ToolResult {
       stderrNonEmpty: job.stderrBytes > 0,
       ...(stdoutRawTruncated ? { stdoutTruncated: true } : {}),
       ...(stderrRawTruncated ? { stderrTruncated: true } : {}),
+      ...(job.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
     },
   };
 }
@@ -7975,6 +7929,11 @@ function buildPowerShellFileRunner(): string {
     "try {",
     "  [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
     "  $OutputEncoding = [Console]::OutputEncoding",
+    "  if ($PSVersionTable.PSVersion.Major -lt 6) {",
+    "    $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'",
+    "    $PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8'",
+    "    $PSDefaultParameterValues['Add-Content:Encoding'] = 'utf8'",
+    "  }",
     "  if ($null -ne $PSStyle) { $PSStyle.OutputRendering = 'PlainText' }",
     "} catch {}",
     "$script:__ph_path = $env:__PH_SCRIPT_PATH",
@@ -7986,13 +7945,13 @@ function buildPowerShellFileRunner(): string {
     "  & $script:__ph_path 2>&1 | ForEach-Object {",
     "    if ($_ -is [System.Management.Automation.ErrorRecord]) {",
     "      if ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') { $script:__ph_ps_err = $true }",
-    "      [Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
+    "      [Console]::Error.WriteLine($_.ToString())",
     "    } else {",
     "      $_",
     "    }",
     "  } | Out-Default",
     "} catch {",
-    "  [Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
+    "  [Console]::Error.WriteLine($_.ToString())",
     "  exit 1",
     "}",
     "if ($global:LASTEXITCODE -is [int] -and $global:LASTEXITCODE -ne 0) { exit $global:LASTEXITCODE }",
@@ -8006,6 +7965,11 @@ function buildPowerShellScriptRunner(content: string): string {
     "try {",
     "  [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
     "  $OutputEncoding = [Console]::OutputEncoding",
+    "  if ($PSVersionTable.PSVersion.Major -lt 6) {",
+    "    $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'",
+    "    $PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8'",
+    "    $PSDefaultParameterValues['Add-Content:Encoding'] = 'utf8'",
+    "  }",
     "  if ($null -ne $PSStyle) { $PSStyle.OutputRendering = 'PlainText' }",
     "} catch {}",
     "$ErrorActionPreference = 'Continue'",
@@ -8019,13 +7983,13 @@ function buildPowerShellScriptRunner(content: string): string {
     "  } 2>&1 | ForEach-Object {",
     "    if ($_ -is [System.Management.Automation.ErrorRecord]) {",
     "      if ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') { $script:__ph_ps_err = $true }",
-    "      [Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
+    "      [Console]::Error.WriteLine($_.ToString())",
     "    } else {",
     "      $_",
     "    }",
     "  } | Out-Default",
     "} catch {",
-    "  [Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
+    "  [Console]::Error.WriteLine($_.ToString())",
     "  exit 1",
     "}",
     "if (-not $script:__ph_ok -and $global:LASTEXITCODE -is [int] -and $global:LASTEXITCODE -ne 0) { exit $global:LASTEXITCODE }",
@@ -9122,10 +9086,13 @@ function toolJobKill(args: Record<string, unknown>, context: ToolContext): ToolR
   if (before === undefined) throw new Error(`Unknown background job: ${jobId}.`);
   const killed = jobs.kill(jobId);
   const snapshot = jobs.get(jobId) ?? before;
+  const output = killed
+    ? `Termination requested for background job ${jobId} (exit not yet confirmed).`
+    : snapshot.status === "running"
+      ? `Termination already requested for background job ${jobId} (exit not yet confirmed).`
+      : `Background job ${jobId} is not running (status ${snapshot.status}).`;
   return {
-    output: killed
-      ? `Killed background job ${jobId}.`
-      : `Background job ${jobId} is not running (status ${snapshot.status}).`,
+    output,
     isError: false,
     rawOutput: { job_id: jobId, killed, status: snapshot.status },
   };

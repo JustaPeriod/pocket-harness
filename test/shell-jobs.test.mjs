@@ -122,7 +122,12 @@ test("foreground shell streams output chunks and background jobs can be listed, 
     assert.match(sleeperId, /^job_2$/u);
     const killed = await executeTool("job_kill", { job_id: sleeperId }, context);
     assert.equal(killed.isError, false);
-    assert.match(killed.output, /Killed background job job_2/);
+    assert.equal(killed.output, "Termination requested for background job job_2 (exit not yet confirmed).");
+    assert.equal(killed.rawOutput.status, "running");
+    const killedAgain = await executeTool("job_kill", { job_id: sleeperId }, context);
+    assert.equal(killedAgain.isError, false);
+    assert.equal(killedAgain.output, "Termination already requested for background job job_2 (exit not yet confirmed).");
+    assert.equal(killedAgain.rawOutput.killed, false);
     const killedStatus = await executeTool("job_wait", { job_id: sleeperId, timeout_ms: 5000 }, context);
     assert.match(killedStatus.output, /status: killed/);
 
@@ -457,6 +462,82 @@ test("foreground shell timeout fallback reports unconfirmed termination when a d
   }
 });
 
+test("background job_kill fallback reports unconfirmed termination instead of falsely marking killed", async () => {
+  const root = tempDir("bg-kill-unconfirmed-ws");
+  const dataDir = tempDir("bg-kill-unconfirmed-data");
+  const jobs = new ShellJobManager();
+  const pidFile = path.join(root, "descendant.pid");
+  const spawnerFile = path.join(root, "spawn-lingering-bg.mjs");
+  fs.writeFileSync(
+    spawnerFile,
+    [
+      'import { spawn } from "node:child_process";',
+      'import * as fs from "node:fs";',
+      'const child = spawn(process.execPath, ["-e", "console.log(\'BG_DESCENDANT_STARTED\'); setTimeout(() => {}, 15000);"], {',
+      `  cwd: ${JSON.stringify(os.tmpdir())},`,
+      "  detached: true,",
+      '  stdio: ["ignore", "inherit", "inherit"],',
+      "});",
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+      "child.unref();",
+      'console.log("PARENT_EXITED");',
+    ].join("\n"),
+    "utf8",
+  );
+  const shell = detectShell();
+  const cmd = shellCommand(
+    shell,
+    `& ${JSON.stringify(process.execPath).replaceAll('"', "'")} '${spawnerFile.replaceAll("'", "''")}'`,
+    `${JSON.stringify(process.execPath)} ${JSON.stringify(spawnerFile)}`,
+  );
+  try {
+    const context = {
+      workspace: new Workspace(root),
+      config: makeConfig(dataDir, { shellTimeoutMs: 5000 }),
+      signal: new AbortController().signal,
+      jobs,
+    };
+    const started = await executeTool("shell", { command: cmd, background: true }, context);
+    assert.equal(started.isError, false, started.output);
+    const jobId = started.rawOutput.job_id;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const snap = jobs.get(jobId);
+      if (fs.existsSync(pidFile) && snap?.stdout.includes("PARENT_EXITED")) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(fs.existsSync(pidFile), "expected lingering descendant to start");
+    // Give the short-lived spawner process a moment to exit so the detached descendant is orphaned.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    const killed = await executeTool("job_kill", { job_id: jobId }, context);
+    assert.equal(killed.isError, false);
+    assert.equal(killed.output, `Termination requested for background job ${jobId} (exit not yet confirmed).`);
+
+    const waited = await executeTool("job_wait", { job_id: jobId, timeout_ms: 5000 }, context);
+    assert.equal(waited.isError, false);
+    assert.equal(waited.rawOutput.status, "running");
+    assert.equal(waited.rawOutput.terminationUnconfirmed, true);
+    assert.match(waited.output, /status: running/);
+    assert.match(waited.output, /termination requested; exit not yet confirmed/i);
+    assert.equal(jobs.hasRunningJobs(), false);
+  } finally {
+    jobs.closeAll();
+    if (fs.existsSync(pidFile)) {
+      const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+    }
+    removeDir(root);
+    removeDir(dataDir);
+  }
+});
+
 test("PowerShell wrapper preserves native exit codes and distinguishes silenced from real PowerShell errors", async () => {
   const shell = detectShell();
   if (shell.kind !== "powershell") return;
@@ -503,6 +584,41 @@ test("PowerShell wrapper preserves native exit codes and distinguishes silenced 
     const utf8Out = await executeTool("shell", { command: "Write-Output 'café'" }, context);
     assert.equal(utf8Out.isError, false, utf8Out.output);
     assert.match(utf8Out.output, /café/);
+
+    // PowerShell file cmdlets default to UTF-8 so files round-trip cleanly through read_file/edit_file
+    const psWrite = await executeTool(
+      "shell",
+      {
+        command: [
+          "Set-Content -Path 'ps-set.txt' -Value \"Größe café €`nvalue = 1\"",
+          "\"Größe café €`nvalue = 1\" | Out-File -FilePath 'ps-out.txt'",
+          "Add-Content -Path 'ps-add.txt' -Value \"Größe café €`nvalue = 1\"",
+        ].join("; "),
+      },
+      context,
+    );
+    assert.equal(psWrite.isError, false, psWrite.output);
+    for (const file of ["ps-set.txt", "ps-out.txt", "ps-add.txt"]) {
+      const readPs = await executeTool("read_file", { path: file }, context);
+      assert.equal(readPs.isError, false, readPs.output);
+      assert.match(readPs.output, /Größe café €/);
+      assert.equal(readPs.rawOutput.encoding, undefined);
+      const editPs = await executeTool(
+        "edit_file",
+        { path: file, old_string: "value = 1", new_string: "value = 2" },
+        context,
+      );
+      assert.equal(editPs.isError, false, editPs.output);
+      const rereadPs = await executeTool("read_file", { path: file }, context);
+      assert.equal(rereadPs.isError, false, rereadPs.output);
+      assert.match(rereadPs.output, /Größe café €/);
+      assert.match(rereadPs.output, /value = 2/);
+    }
+
+    // PowerShell Write-Error still surfaces the error message via plain ToString()
+    const writeErr = await executeTool("shell", { command: "Write-Error 'plain error text'" }, context);
+    assert.equal(writeErr.isError, true);
+    assert.match(writeErr.output, /plain error text/);
   } finally {
     removeDir(root);
     removeDir(dataDir);
