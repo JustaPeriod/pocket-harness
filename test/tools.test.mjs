@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { buildSystemPrompt } from "../dist/prompt.js";
+import { isWindowsPythonStoreRedirector } from "../dist/shell.js";
 import {
   TOOL_DEFINITIONS,
   ToolInputError,
@@ -371,6 +372,29 @@ test("shell reports exit status, truncates output, times out, and aborts", async
     const empty = await executeTool("shell", { command: "" }, context);
     assert.equal(empty.isError, true);
     assert.match(empty.output, /cannot be empty/);
+
+    if (process.platform === "win32") {
+      const policyIndex = shell.argsPrefix.indexOf("-ExecutionPolicy");
+      const commandIndex = shell.argsPrefix.indexOf("-Command");
+      assert.ok(policyIndex >= 0 && shell.argsPrefix[policyIndex + 1] === "Bypass");
+      assert.ok(commandIndex > policyIndex + 1);
+      fs.writeFileSync(
+        path.join(root, "check-policy.ps1"),
+        'Write-Output "ps1-ok:$(Get-ExecutionPolicy -Scope Process)"\n',
+      );
+      const ps1 = await executeTool("shell", { command: ".\\check-policy.ps1" }, context);
+      assert.equal(ps1.isError, false, ps1.output);
+      assert.match(ps1.output, /ps1-ok:Bypass/);
+    }
+    assert.equal(
+      isWindowsPythonStoreRedirector("C:\\Program Files\\WindowsApps\\Microsoft.DesktopAppInstaller\\AppInstallerPythonRedirector.exe"),
+      true,
+    );
+    assert.equal(isWindowsPythonStoreRedirector("AppInstallerPythonRedirector.exe"), true);
+    assert.equal(
+      isWindowsPythonStoreRedirector("C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.7.1.0_x64\\pwsh.exe"),
+      false,
+    );
   } finally {
     removeDir(root);
     removeDir(dataDir);

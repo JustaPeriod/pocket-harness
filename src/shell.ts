@@ -28,15 +28,38 @@ export function resetScriptRuntimeCache(): void {
   detectedScriptRuntimes.clear();
 }
 
+export function isWindowsPythonStoreRedirector(target: string): boolean {
+  return /(^|[\\/])AppInstallerPythonRedirector\.exe$/iu.test(target);
+}
+
 function fileExists(candidate: string): boolean {
   try {
     return fs.statSync(candidate).isFile();
-  } catch {
+  } catch (error) {
+    // PowerShell 7.7 and Python install as packaged apps, which are on PATH as app execution
+    // aliases. Windows starts them normally, but stat fails with EACCES. The "get Python from the
+    // Store" stub is an alias too, and may be reached through a symlink.
+    if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EACCES") return false;
+    let current = candidate;
+    let resolvedAny = false;
+    for (let depth = 0; depth < 8; depth++) {
+      let target: string;
+      try {
+        target = fs.readlinkSync(current);
+      } catch {
+        return resolvedAny;
+      }
+      resolvedAny = true;
+      if (isWindowsPythonStoreRedirector(target)) return false;
+      const next = path.resolve(path.dirname(current), target);
+      if (next === current) return true;
+      current = next;
+    }
     return false;
   }
 }
 
-function isWindowsStoreStub(candidate: string): boolean {
+function isWindowsAppsPath(candidate: string): boolean {
   return process.platform === "win32" && /[\\/]Microsoft[\\/]WindowsApps[\\/]/iu.test(candidate);
 }
 
@@ -176,7 +199,8 @@ export function detectShell(): ShellInfo {
     const label = executable.toLowerCase().includes("pwsh") ? "PowerShell 7 (pwsh)" : "Windows PowerShell";
     detectedShell = {
       executable,
-      argsPrefix: ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"],
+      // Without Bypass, stock Windows refuses npm.ps1, npx.ps1 and every other .ps1 launcher.
+      argsPrefix: ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"],
       kind: "powershell",
       label,
     };
@@ -284,7 +308,7 @@ export function detectScriptRuntime(language: ScriptLanguage): ScriptRuntimeInfo
       break;
     }
     case "python": {
-      const found = findFirstOnPath(["python3", "python"], { skip: isWindowsStoreStub });
+      const found = findFirstOnPath(["python3", "python"]);
       if (found !== undefined) {
         runtime = makeScriptRuntime(
           "python",
@@ -296,7 +320,9 @@ export function detectScriptRuntime(language: ScriptLanguage): ScriptRuntimeInfo
         break;
       }
       if (process.platform === "win32") {
-        const pyLauncher = findOnPath("py", { skip: isWindowsStoreStub });
+        // Skip WindowsApps py.exe (Python Install Manager alias), which can exist without an
+        // installed Python runtime and trigger an unexpected download when invoked.
+        const pyLauncher = findOnPath("py", { skip: isWindowsAppsPath });
         if (pyLauncher !== undefined) {
           runtime = makeScriptRuntime(
             "python",
