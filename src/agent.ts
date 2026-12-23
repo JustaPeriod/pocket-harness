@@ -831,6 +831,9 @@ export class HarnessCore {
       hooks: [],
       pluginTools: [],
       extensionsLoaded: false,
+      // A new session cannot have saved subagents yet, so there is nothing to look up.
+      storedSubagentsLoaded: true,
+      storedSubagentSummaries: new Map(),
     };
     if (options?.persist !== false) {
       const saveStarted = performance.now();
@@ -1070,6 +1073,8 @@ export class HarnessCore {
       extensionsLoaded: false,
       config: structuredClone(this.configForSession(source)),
       configGeneration: source.configGeneration ?? this.configReloadGeneration,
+      storedSubagentsLoaded: true,
+      storedSubagentSummaries: new Map(),
       deleted: false,
     };
     if (options?.persist !== false) {
@@ -1450,6 +1455,7 @@ export class HarnessCore {
     if (userText.trim().length === 0 && !hasAttachments) {
       throw new HarnessError("Prompt is empty.");
     }
+    await this.loadStoredSubagents(session);
     await this.store.assertAttachmentCapacityAsync(session.id, session, [
       ...(prompt.parts ?? []),
       ...promptImages.map((image) => ({ type: "image" as const, ...image })),
@@ -4403,22 +4409,41 @@ export class HarnessCore {
     if (session.storedSubagentsLoaded === true && session.storedSubagentSummaries !== undefined) {
       return session.storedSubagentSummaries;
     }
-    const cache = new Map<string, SessionSummary>();
+    let summaries: SessionSummary[] = [];
     try {
-      for (const summary of this.store.list()) {
-        if (summary.subagentParentSessionId !== session.id) continue;
-        if (summary.subagentState?.undone === true && !session.undoneSubagentIds?.has(summary.id)) {
-          try {
-            this.store.delete(summary.id);
-          } catch {
-            // Best-effort cleanup of orphaned undone subagents from earlier processes.
-          }
-          continue;
-        }
-        cache.set(summary.id, summary);
-      }
+      summaries = this.store.list();
     } catch {
       // Ignore store listing failures; in-memory subagents remain authoritative.
+    }
+    return this.cacheStoredSubagents(session, summaries);
+  }
+
+  /** Does the lookup for a reopened session without blocking other sessions in this process. */
+  private async loadStoredSubagents(session: AgentSession): Promise<void> {
+    if (session.storedSubagentsLoaded === true) return;
+    try {
+      this.cacheStoredSubagents(session, await this.store.listAsync());
+    } catch {
+      // ensureStoredSubagentCache tries again when the list is needed.
+    }
+  }
+
+  private cacheStoredSubagents(
+    session: AgentSession,
+    summaries: readonly SessionSummary[],
+  ): Map<string, SessionSummary> {
+    const cache = new Map<string, SessionSummary>();
+    for (const summary of summaries) {
+      if (summary.subagentParentSessionId !== session.id) continue;
+      if (summary.subagentState?.undone === true && !session.undoneSubagentIds?.has(summary.id)) {
+        try {
+          this.store.delete(summary.id);
+        } catch {
+          // Best-effort cleanup of orphaned undone subagents from earlier processes.
+        }
+        continue;
+      }
+      cache.set(summary.id, summary);
     }
     session.storedSubagentSummaries = cache;
     session.storedSubagentsLoaded = true;
