@@ -1248,7 +1248,6 @@ test("cancelling a waiting prompt aborts unshared precomputed compaction and res
       const promise = new Promise((resolve) => { resolveSummary = resolve; });
       const inflight = {
         messages: [],
-        fingerprints: [],
         historySummary: undefined,
         controller,
         promise,

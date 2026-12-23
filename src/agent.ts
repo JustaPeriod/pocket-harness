@@ -147,14 +147,12 @@ const MIN_COMPACTION_OUTPUT_TOKENS = 64;
 
 export interface PrecomputedCompaction {
   messages: WireMessage[];
-  fingerprints: string[];
   historySummary: string | undefined;
   summary: string;
 }
 
 interface PrecomputeInFlight {
   messages: WireMessage[];
-  fingerprints: string[];
   historySummary: string | undefined;
   controller: AbortController;
   promise: Promise<string | undefined>;
@@ -708,10 +706,6 @@ function samplingContentToWire(content: unknown): WireContent {
   }
   if (typeof content.text === "string") return content.text;
   return null;
-}
-
-function messageFingerprint(message: WireMessage): string {
-  return NodeCrypto.createHash("sha256").update(JSON.stringify(message)).digest("hex");
 }
 
 function attachTrailingLiveStateFallback(
@@ -3777,18 +3771,16 @@ export class HarnessCore {
   private precomputeMatches(
     session: AgentSession,
     messages: readonly WireMessage[],
-    fingerprints: readonly string[],
     historySummary: string | undefined,
     requiredOlder?: readonly WireMessage[],
   ): boolean {
     if (session.historySummary !== historySummary) return false;
     if (messages.length === 0 || session.messages.length < messages.length) return false;
-    if (fingerprints.length !== messages.length) return false;
     if (requiredOlder !== undefined && requiredOlder.length !== messages.length) return false;
+    // Messages are replaced, never edited in place, so comparing the objects is enough.
     for (let index = 0; index < messages.length; index++) {
       if (session.messages[index] !== messages[index]) return false;
       if (requiredOlder !== undefined && requiredOlder[index] !== messages[index]) return false;
-      if (messageFingerprint(session.messages[index]!) !== fingerprints[index]) return false;
     }
     return true;
   }
@@ -3859,19 +3851,18 @@ export class HarnessCore {
     if (estimate < resolvePrecomputeTrigger(policy.windowSize, policy.threshold)) return;
     const { older } = this.olderCompletedTurns(session, policy.keepRecentTokens);
     if (older.length === 0) return;
-    const fingerprints = older.map(messageFingerprint);
     const historySummary = session.historySummary;
     const cached = session.precomputedCompaction;
     if (
       cached !== undefined &&
-      this.precomputeMatches(session, cached.messages, cached.fingerprints, cached.historySummary, older)
+      this.precomputeMatches(session, cached.messages, cached.historySummary, older)
     ) {
       return;
     }
     const inflight = session.precomputeInFlight;
     if (
       inflight !== undefined &&
-      this.precomputeMatches(session, inflight.messages, inflight.fingerprints, inflight.historySummary, older)
+      this.precomputeMatches(session, inflight.messages, inflight.historySummary, older)
     ) {
       return;
     }
@@ -3880,7 +3871,6 @@ export class HarnessCore {
     const snapshot = [...older];
     const state: PrecomputeInFlight = {
       messages: snapshot,
-      fingerprints,
       historySummary,
       controller,
       promise: Promise.resolve(undefined),
@@ -3901,7 +3891,6 @@ export class HarnessCore {
         if (session.precomputeInFlight === state && session.deleted !== true && !controller.signal.aborted) {
           session.precomputedCompaction = {
             messages: snapshot,
-            fingerprints,
             historySummary,
             summary,
           };
@@ -3933,14 +3922,14 @@ export class HarnessCore {
     const cached = session.precomputedCompaction;
     if (
       cached !== undefined &&
-      this.precomputeMatches(session, cached.messages, cached.fingerprints, cached.historySummary, older)
+      this.precomputeMatches(session, cached.messages, cached.historySummary, older)
     ) {
       summary = cached.summary;
     } else {
       const inflight = session.precomputeInFlight;
       if (
         inflight !== undefined &&
-        this.precomputeMatches(session, inflight.messages, inflight.fingerprints, inflight.historySummary, older)
+        this.precomputeMatches(session, inflight.messages, inflight.historySummary, older)
       ) {
         const precomputed = await this.awaitPrecompute(session, inflight, signal);
         if (precomputed !== undefined) summary = precomputed;
