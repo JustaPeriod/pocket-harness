@@ -31,13 +31,17 @@ export function resetScriptRuntimeCache(): void {
 function fileExists(candidate: string): boolean {
   try {
     return fs.statSync(candidate).isFile();
-  } catch {
-    return false;
+  } catch (error) {
+    // PowerShell 7.7 and Python install as packaged apps, which are on PATH as app execution
+    // aliases. Windows starts them normally, but stat fails with EACCES. The "get Python from the
+    // Store" stub is an alias too.
+    if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EACCES") return false;
+    try {
+      return !/[\\/]AppInstallerPythonRedirector\.exe$/iu.test(fs.readlinkSync(candidate));
+    } catch {
+      return false;
+    }
   }
-}
-
-function isWindowsStoreStub(candidate: string): boolean {
-  return process.platform === "win32" && /[\\/]Microsoft[\\/]WindowsApps[\\/]/iu.test(candidate);
 }
 
 function isWindowsSystem32Bash(candidate: string): boolean {
@@ -176,7 +180,8 @@ export function detectShell(): ShellInfo {
     const label = executable.toLowerCase().includes("pwsh") ? "PowerShell 7 (pwsh)" : "Windows PowerShell";
     detectedShell = {
       executable,
-      argsPrefix: ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"],
+      // Without Bypass, stock Windows refuses npm.ps1, npx.ps1 and every other .ps1 launcher.
+      argsPrefix: ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"],
       kind: "powershell",
       label,
     };
@@ -284,7 +289,7 @@ export function detectScriptRuntime(language: ScriptLanguage): ScriptRuntimeInfo
       break;
     }
     case "python": {
-      const found = findFirstOnPath(["python3", "python"], { skip: isWindowsStoreStub });
+      const found = findFirstOnPath(["python3", "python"]);
       if (found !== undefined) {
         runtime = makeScriptRuntime(
           "python",
@@ -296,7 +301,7 @@ export function detectScriptRuntime(language: ScriptLanguage): ScriptRuntimeInfo
         break;
       }
       if (process.platform === "win32") {
-        const pyLauncher = findOnPath("py", { skip: isWindowsStoreStub });
+        const pyLauncher = findOnPath("py");
         if (pyLauncher !== undefined) {
           runtime = makeScriptRuntime(
             "python",
