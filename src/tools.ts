@@ -7240,6 +7240,10 @@ function stripAnsi(text: string): string {
     .replace(TRAILING_INCOMPLETE_ANSI_RE, "")
     .replace(COMPLETE_STRING_SEQ_RE, "")
     .replace(/\x1b(?:[78]|[\x20-\x2f]+[\x30-\x7e])/gu, "");
+  // Node also recognizes U+009B as a CSI opener. Keep it as text even when ESC is present.
+  if (withoutStrings.includes("\x9b")) {
+    return withoutStrings.split("\x9b").map(stripVTControlCharacters).join("\x9b");
+  }
   return stripVTControlCharacters(withoutStrings);
 }
 
@@ -7300,7 +7304,6 @@ function wrapPowerShellCommand(command: string): string {
     "  $OutputEncoding = [Console]::OutputEncoding",
     "  if ($PSVersionTable.PSVersion.Major -lt 6) {",
     "    $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'",
-    "    $PSDefaultParameterValues['Add-Content:Encoding'] = 'utf8'",
     "  }",
     "  if ($null -ne $PSStyle) { $PSStyle.OutputRendering = 'PlainText' }",
     "} catch {}",
@@ -8097,7 +8100,6 @@ function buildPowerShellFileRunner(): string {
     "  $OutputEncoding = [Console]::OutputEncoding",
     "  if ($PSVersionTable.PSVersion.Major -lt 6) {",
     "    $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'",
-    "    $PSDefaultParameterValues['Add-Content:Encoding'] = 'utf8'",
     "  }",
     "  if ($null -ne $PSStyle) { $PSStyle.OutputRendering = 'PlainText' }",
     "} catch {}",
@@ -8134,7 +8136,6 @@ function buildPowerShellScriptRunner(content: string): string {
     "  $OutputEncoding = [Console]::OutputEncoding",
     "  if ($PSVersionTable.PSVersion.Major -lt 6) {",
     "    $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'",
-    "    $PSDefaultParameterValues['Add-Content:Encoding'] = 'utf8'",
     "  }",
     "  if ($null -ne $PSStyle) { $PSStyle.OutputRendering = 'PlainText' }",
     "} catch {}",
