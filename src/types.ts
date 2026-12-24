@@ -116,6 +116,7 @@ export interface ToolContext {
   workspace: Workspace;
   config: HarnessConfig;
   signal: AbortSignal;
+  supportsImages?: boolean;
   jobs?: ShellJobManager;
   shellOutputDirectory?: string;
   loadedSkills?: readonly { id: string; path: string }[];

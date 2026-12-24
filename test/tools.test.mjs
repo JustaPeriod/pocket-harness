@@ -401,6 +401,24 @@ test("shell reports exit status, truncates output, times out, and aborts", async
   }
 });
 
+test("Windows shell commands can run local batch files through cmd and npm", { skip: process.platform !== "win32" }, async () => {
+  const root = tempDir("shell-local-batch");
+  try {
+    fs.writeFileSync(path.join(root, "local-batch.cmd"), "@echo off\r\necho local cmd ran\r\n");
+    fs.writeFileSync(path.join(root, "local-batch.bat"), "@echo off\r\necho local bat ran\r\n");
+    fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ scripts: { check: "local-batch.bat" } }));
+    const context = contextFor(new Workspace(root), makeConfig(root));
+    const cmd = await executeTool("shell", { command: "cmd.exe /d /c local-batch.cmd" }, context);
+    assert.equal(cmd.isError, false, cmd.output);
+    assert.match(cmd.output, /local cmd ran/);
+    const npm = await executeTool("shell", { command: "npm.cmd run check" }, context);
+    assert.equal(npm.isError, false, npm.output);
+    assert.match(npm.output, /local bat ran/);
+  } finally {
+    removeDir(root);
+  }
+});
+
 test("read_file stops early on huge files, search_files guards against catastrophic regex, and writes leave no temp files", async () => {
   const root = tempDir("medium-tools");
   const dataDir = tempDir("medium-tools-data");

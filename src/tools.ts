@@ -2374,6 +2374,9 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     }
     const imageMime = detectImageMimeType(headSlice);
     if (imageMime !== undefined) {
+      if (context.supportsImages === false) {
+        throw new ToolInputError(`${display} is an image (${imageMime}). The current model does not support image input.`);
+      }
       if (outline || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined) {
         throw new ToolInputError(
           `${display} is an image (${imageMime}); "offset", "limit", "cursor", and "outline" are not supported for image files.`,
@@ -3044,14 +3047,23 @@ function traversalCursorQueryHash(queryKey: string): string {
   return NodeCrypto.createHash("sha256").update(queryKey).digest("hex").slice(0, 16);
 }
 
+type SearchFileVersion = [size: number, mtimeMs: number];
+
+function isSearchFileVersion(value: unknown): value is SearchFileVersion {
+  return Array.isArray(value) && value.length === 2 &&
+    Number.isSafeInteger(value[0]) && value[0] >= 0 && Number.isFinite(value[1]);
+}
+
 interface CappedFileResume {
   path: string;
   afterLine: number;
+  fileVersion?: SearchFileVersion;
 }
 
 interface DecodedTraversalCursor {
   after?: string;
   afterLine?: number;
+  fileVersion?: SearchFileVersion;
   rootIndex?: number;
   cappedFiles?: CappedFileResume[];
 }
@@ -3064,6 +3076,7 @@ function encodeTraversalCursor(
   afterLine?: number,
   cappedFiles?: readonly CappedFileResume[],
   rootIndex?: number,
+  fileVersion?: SearchFileVersion,
 ): string | undefined {
   const hasCapped = cappedFiles !== undefined && cappedFiles.length > 0;
   const hasRootIndex = rootIndex !== undefined && rootIndex > 0;
@@ -3076,11 +3089,16 @@ function encodeTraversalCursor(
     query: traversalCursorQueryHash(queryKey),
     ...(after === undefined ? {} : { after }),
     ...(afterLine === undefined ? {} : { afterLine }),
+    ...(fileVersion === undefined ? {} : { fileVersion }),
     ...(hasRootIndex ? { rootIndex } : {}),
     ...(hasCapped ? { cappedFiles } : {}),
   };
   const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  return encoded.length <= 4096 ? encoded : undefined;
+  return encoded.length <= traversalCursorMaxLength(tool) ? encoded : undefined;
+}
+
+function traversalCursorMaxLength(tool: "search_files" | "glob"): number {
+  return tool === "search_files" ? 8192 : 4096;
 }
 
 function decodeTraversalCursor(
@@ -3095,7 +3113,7 @@ function decodeTraversalCursor(
     );
   let value: unknown;
   try {
-    if (!/^[a-zA-Z0-9_-]{1,4096}$/u.test(raw)) throw new Error();
+    if (raw.length > traversalCursorMaxLength(tool) || !/^[a-zA-Z0-9_-]+$/u.test(raw)) throw new Error();
     value = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown;
   } catch {
     throw invalid();
@@ -3121,11 +3139,16 @@ function decodeTraversalCursor(
         rec.path.includes("\\") ||
         rec.path.split("/").some((seg) => seg.length === 0 || seg === "." || seg === "..") ||
         !Number.isSafeInteger(rec.afterLine) ||
-        (rec.afterLine as number) < 1
+        (rec.afterLine as number) < 1 ||
+        (rec.fileVersion !== undefined && !isSearchFileVersion(rec.fileVersion))
       ) {
         throw invalid();
       }
-      cappedFiles.push({ path: rec.path, afterLine: rec.afterLine as number });
+      cappedFiles.push({
+        path: rec.path,
+        afterLine: rec.afterLine as number,
+        ...(rec.fileVersion === undefined ? {} : { fileVersion: rec.fileVersion }),
+      });
     }
   }
   if (
@@ -3139,6 +3162,8 @@ function decodeTraversalCursor(
     (hasAfter && (typeof obj.after !== "string" || obj.after.length === 0 || obj.after.length > 4096)) ||
     (obj.afterLine !== undefined &&
       (!hasAfter || !Number.isSafeInteger(obj.afterLine) || (obj.afterLine as number) < 1)) ||
+    (obj.fileVersion !== undefined &&
+      (tool !== "search_files" || obj.afterLine === undefined || !isSearchFileVersion(obj.fileVersion))) ||
     (hasRootIndex && (tool !== "glob" || !Number.isSafeInteger(obj.rootIndex) || (obj.rootIndex as number) < 0))
   ) {
     throw invalid();
@@ -3156,6 +3181,7 @@ function decodeTraversalCursor(
   return {
     ...(typeof obj.after === "string" ? { after: obj.after } : {}),
     ...(typeof obj.afterLine === "number" ? { afterLine: obj.afterLine } : {}),
+    ...(obj.fileVersion === undefined ? {} : { fileVersion: obj.fileVersion }),
     ...(typeof obj.rootIndex === "number" ? { rootIndex: obj.rootIndex } : {}),
     ...(cappedFiles === undefined ? {} : { cappedFiles }),
   };
@@ -3600,16 +3626,17 @@ function canUseWholeFileRegexPrecheck(pattern: string): boolean {
 const SEARCH_CHUNK_LINES = 500;
 const SEARCH_MAX_CACHE_CHARS = 2 * 1024 * 1024;
 const SEARCH_MAX_CACHED_LINE_CHARS = 4_096;
-const SEARCH_WHOLE_FILE_PRECHECK_TIMEOUT_MS = 25;
+const SEARCH_WHOLE_FILE_PRECHECK_TIMEOUT_MS = 100;
+const SEARCH_WHOLE_FILE_PRECHECK_MAX_TIMEOUTS = 2;
 
 interface SearchLineMatcher {
   readonly literalSingleLine: boolean;
   readonly literalNeedleBuffer: Buffer | undefined;
   wholeFileMayMatch(
     text: string,
-    remainingBudgetMs: number,
+    remainingSearchMs: number,
     signal: AbortSignal,
-  ): { matched: boolean; lowerText?: string; remainingBudgetMs: number };
+  ): { matched: boolean; lowerText?: string };
   matchChunk(
     lines: readonly string[],
     lowerLines: readonly string[] | undefined,
@@ -3688,63 +3715,58 @@ function createSearchLineMatcher(
     lineMatchCacheChars += line.length;
   };
 
-  let wholeFilePrecheckDisabled = false;
+  let wholeFilePrecheckTimeouts = 0;
 
   return {
     literalSingleLine,
     literalNeedleBuffer,
     wholeFileMayMatch(
       text: string,
-      remainingBudgetMs: number,
+      remainingSearchMs: number,
       signal: AbortSignal,
-    ): { matched: boolean; lowerText?: string; remainingBudgetMs: number } {
+    ): { matched: boolean; lowerText?: string } {
       throwIfAborted(signal);
       if (literal) {
         if (caseSensitive) {
           if (literalNeedleBuffer === undefined && !text.includes(literalNeedle)) {
-            return { matched: false, remainingBudgetMs };
+            return { matched: false };
           }
-          return { matched: true, remainingBudgetMs };
+          return { matched: true };
         }
         const lowerText = text.toLowerCase();
         if (!lowerText.includes(literalNeedle)) {
-          return { matched: false, remainingBudgetMs };
+          return { matched: false };
         }
-        return { matched: true, lowerText, remainingBudgetMs };
+        return { matched: true, lowerText };
       }
       if (safeWholeFileRegex !== undefined) {
-        return { matched: safeWholeFileRegex.test(text), remainingBudgetMs };
+        return { matched: safeWholeFileRegex.test(text) };
       }
       if (
-        !wholeFilePrecheckDisabled &&
+        wholeFilePrecheckTimeouts < SEARCH_WHOLE_FILE_PRECHECK_MAX_TIMEOUTS &&
         searchWholeFileScript !== undefined &&
         searchContext !== undefined &&
-        remainingBudgetMs > 0
+        remainingSearchMs >= 1
       ) {
         searchContext.wholeText = text;
-        const precheckTimeout = Math.max(
-          1,
-          Math.min(SEARCH_WHOLE_FILE_PRECHECK_TIMEOUT_MS, Math.ceil(remainingBudgetMs)),
-        );
-        const started = Date.now();
+        const precheckTimeout = Math.min(SEARCH_WHOLE_FILE_PRECHECK_TIMEOUT_MS, Math.floor(remainingSearchMs));
         try {
           const matched = Boolean(
             searchWholeFileScript.runInContext(searchContext, { timeout: precheckTimeout }),
           );
-          return { matched, remainingBudgetMs: Math.max(0, remainingBudgetMs - (Date.now() - started)) };
+          return { matched };
         } catch (error) {
           if ((error as { code?: unknown } | undefined)?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
-            // Disable the whole-file pre-check for the remainder of this search so
-            // cross-newline backtracking cannot repeatedly consume the search budget.
-            wholeFilePrecheckDisabled = true;
-            return { matched: true, remainingBudgetMs: Math.max(0, remainingBudgetMs - (Date.now() - started)) };
+            // Bound the cost of repeated cross-line backtracking within one search.
+            wholeFilePrecheckTimeouts += 1;
+            return { matched: true };
           }
           throw error;
         } finally {
           searchContext.wholeText = "";
         }
       }
-      return { matched: true, remainingBudgetMs };
+      return { matched: true };
     },
     async matchChunk(
       lines: readonly string[],
@@ -3861,7 +3883,7 @@ function createSearchLineMatcher(
 }
 
 type PrefetchedSearchFile = (
-  | { kind: "ok"; filePath: string; buffer: Buffer }
+  | { kind: "ok"; filePath: string; buffer: Buffer; fileVersion: SearchFileVersion }
   | { kind: "skip" }
   | { kind: "oversized" }
   | { kind: "unreadable" }
@@ -3921,6 +3943,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       : undefined;
   const startAfter = decodedCursor?.after;
   const startAfterLine = decodedCursor?.afterLine;
+  const startFileVersion = decodedCursor?.fileVersion;
   const resumeCappedFiles = decodedCursor?.cappedFiles;
   const searchTimeBudgetMs = context.searchTimeBudgetMs ?? DEFAULT_SEARCH_TIME_BUDGET_MS;
   const maxVisitedFiles = context.searchMaxVisitedFiles ?? MAX_SEARCH_VISITED_FILES;
@@ -3932,9 +3955,9 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   const contentEntries: Array<
     SearchFileMatches & {
       walkRelativePath: string;
-      fromCappedResume?: boolean;
-      initialResumeAfterLine?: number;
+      initialResume?: CappedFileResume;
       cappedAfterLine?: number;
+      fileVersion: SearchFileVersion;
     }
   > = [];
   const matchedFiles: string[] = [];
@@ -3950,7 +3973,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   let skippedNoisy = 0;
   let includedFiles = 0;
   let searchedFiles = 0;
-  let partialBoundaryResume: { walkPath: string; afterLine: number } | undefined;
+  let partialBoundaryResume: CappedFileResume | undefined;
   let cappedBoundaryResume: CappedFileResume | undefined;
   const cappedFileResumes: CappedFileResume[] = [];
   const remainingCappedFromCursor: CappedFileResume[] = [];
@@ -3973,12 +3996,14 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     if (context.signal.aborted) return { kind: "skip", ...meta };
     if (skipNoisy && isNoisyFileName(filePath)) return { kind: "noisy", ...meta };
     let buffer: Buffer;
+    let fileVersion: SearchFileVersion;
     let handle: fs.promises.FileHandle | undefined;
     try {
       handle = await fs.promises.open(filePath, "r");
       const fileStat = await handle.stat();
       if (!fileStat.isFile()) return { kind: "skip", ...meta };
       if (fileStat.size > MAX_SEARCH_FILE_BYTES) return { kind: "oversized", ...meta };
+      fileVersion = [fileStat.size, fileStat.mtimeMs];
       buffer = await handle.readFile();
     } catch {
       return { kind: "unreadable", ...meta };
@@ -3993,7 +4018,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     }
     if (isBinary(buffer)) return { kind: "binary", ...meta };
     if (skipNoisy && isMinifiedContent(buffer)) return { kind: "noisy", ...meta };
-    return { kind: "ok", filePath, buffer, ...meta };
+    return { kind: "ok", filePath, buffer, fileVersion, ...meta };
   };
 
   let consumedVisitedFiles = 0;
@@ -4002,9 +4027,9 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
 
   const searchOneFile = async (
     item: PrefetchedSearchFile,
-    overrideStartLine?: number,
-    fromCappedResume = false,
+    cappedResume?: CappedFileResume,
   ): Promise<void> => {
+    const fromCappedResume = cappedResume !== undefined;
     if (resultLimitHit || probeInconclusive || searchTimedOut) return;
     throwIfAborted(context.signal);
     const markWalkProcessed = (): void => {
@@ -4039,7 +4064,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       markWalkProcessed();
       return;
     }
-    const { filePath, buffer } = item;
+    const { filePath, buffer, fileVersion } = item;
     searchedFiles += 1;
     if (literalNeedleBuffer !== undefined && buffer.indexOf(literalNeedleBuffer) < 0) {
       markWalkProcessed();
@@ -4051,8 +4076,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       return;
     }
     let remainingBudgetMs = SEARCH_FILE_TIMEOUT_MS;
-    const precheck = matcher.wholeFileMayMatch(text, remainingBudgetMs, context.signal);
-    remainingBudgetMs = precheck.remainingBudgetMs;
+    const precheck = matcher.wholeFileMayMatch(text, deadlineMs - performance.now(), context.signal);
     if (!precheck.matched) {
       markWalkProcessed();
       return;
@@ -4141,12 +4165,14 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       return;
     }
 
-    const fileStartLine =
-      overrideStartLine !== undefined
-        ? overrideStartLine
-        : startAfterLine !== undefined && item.walkRelativePath === startAfter
-          ? startAfterLine
-          : 0;
+    const atWalkBoundary = item.walkRelativePath === startAfter;
+    const resumeLineOffset = cappedResume?.afterLine ?? (atWalkBoundary ? startAfterLine : undefined);
+    const resumeVersion = cappedResume !== undefined
+      ? cappedResume.fileVersion
+      : atWalkBoundary ? startFileVersion : undefined;
+    const fileChanged = resumeVersion !== undefined &&
+      (resumeVersion[0] !== fileVersion[0] || resumeVersion[1] !== fileVersion[1]);
+    const fileStartLine = fileChanged ? 0 : (resumeLineOffset ?? 0);
     if (fileStartLine >= lines.length) {
       markWalkProcessed();
       return;
@@ -4205,7 +4231,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         ? resumeLine
         : undefined;
     if (cappedAfterLine !== undefined) {
-      cappedFileResumes.push({ path: item.walkRelativePath, afterLine: cappedAfterLine });
+      cappedFileResumes.push({ path: item.walkRelativePath, afterLine: cappedAfterLine, fileVersion });
     }
 
     if (fileSelectedIndices.length > 0) {
@@ -4233,8 +4259,8 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           enclosingByIndex,
         ),
         walkRelativePath: item.walkRelativePath,
-        ...(fromCappedResume ? { fromCappedResume: true } : {}),
-        ...(overrideStartLine === undefined ? {} : { initialResumeAfterLine: overrideStartLine }),
+        fileVersion,
+        ...(cappedResume === undefined ? {} : { initialResume: cappedResume }),
         ...(cappedAfterLine === undefined ? {} : { cappedAfterLine }),
       });
       markWalkProcessed();
@@ -4248,9 +4274,9 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       await probeFrom(resumeLine);
       if (resultLimitHit || probeInconclusive) {
         if (fromCappedResume) {
-          cappedBoundaryResume = { path: item.walkRelativePath, afterLine: resumeLine };
+          cappedBoundaryResume = { path: item.walkRelativePath, afterLine: resumeLine, fileVersion };
         } else {
-          partialBoundaryResume = { walkPath: item.walkRelativePath, afterLine: resumeLine };
+          partialBoundaryResume = { path: item.walkRelativePath, afterLine: resumeLine, fileVersion };
         }
       }
     }
@@ -4301,7 +4327,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       const prefetched = await readCandidateFile(resolvedFile, entry.path, 0, 0);
       const prevSelected = selectedCount;
       replayedCappedCount += 1;
-      await searchOneFile(prefetched, entry.afterLine, true);
+      await searchOneFile(prefetched, entry);
       if ((resultLimitHit || probeInconclusive) && selectedCount === prevSelected) {
         // This capped file was only probed because maxResults was already full; keep it for the next page.
         remainingCappedFromCursor.push(...resumeCappedFiles.slice(i));
@@ -4537,12 +4563,15 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   ]);
   let defaultAfter: string | undefined;
   let defaultAfterLine: number | undefined;
+  let defaultFileVersion: SearchFileVersion | undefined;
   if (partialBoundaryResume !== undefined) {
-    defaultAfter = partialBoundaryResume.walkPath;
+    defaultAfter = partialBoundaryResume.path;
     defaultAfterLine = partialBoundaryResume.afterLine;
+    defaultFileVersion = partialBoundaryResume.fileVersion;
   } else if (!mainWalkStarted && startAfter !== undefined) {
     defaultAfter = startAfter;
     defaultAfterLine = startAfterLine;
+    defaultFileVersion = startFileVersion;
   } else if (stat.isDirectory() && (walkTruncated || resultLimitHit || probeInconclusive)) {
     defaultAfter =
       resultLimitHit || probeInconclusive || hasUnconsumedPrefetch
@@ -4550,6 +4579,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         : (walkState.lastRelativePath ?? lastProcessedWalkPath ?? startAfter);
     if (defaultAfter === startAfter && lastProcessedWalkPath === undefined) {
       defaultAfterLine = startAfterLine;
+      defaultFileVersion = startFileVersion;
     }
   }
   const defaultContinuationCursor =
@@ -4561,6 +4591,8 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           defaultAfter,
           defaultAfterLine,
           defaultPendingCapped.length > 0 ? defaultPendingCapped : undefined,
+          undefined,
+          defaultFileVersion,
         )
       : undefined;
 
@@ -4772,7 +4804,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         for (let ei = 0; ei < lastEntryIdx; ei++) {
           const e = contentEntries[ei]!;
           if (e.cappedAfterLine !== undefined) {
-            carriedCapped.push({ path: e.walkRelativePath, afterLine: e.cappedAfterLine });
+            carriedCapped.push({ path: e.walkRelativePath, afterLine: e.cappedAfterLine, fileVersion: e.fileVersion });
           }
         }
       }
@@ -4786,20 +4818,20 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         if (lastMatchLine !== undefined) boundaryAfterLine = lastMatchLine + 1;
       } else if (lastEntry?.cappedAfterLine !== undefined) {
         boundaryAfterLine = lastEntry.cappedAfterLine;
-      } else if (partialBoundaryResume !== undefined && partialBoundaryResume.walkPath === lastWalkPath) {
+      } else if (partialBoundaryResume !== undefined && partialBoundaryResume.path === lastWalkPath) {
         boundaryAfterLine = partialBoundaryResume.afterLine;
       }
 
-      if (lastEntry?.fromCappedResume === true) {
+      if (lastEntry?.initialResume !== undefined) {
         const nextCapped: CappedFileResume[] = [...carriedCapped];
         if (boundaryAfterLine !== undefined) {
-          nextCapped.push({ path: lastWalkPath, afterLine: boundaryAfterLine });
+          nextCapped.push({ path: lastWalkPath, afterLine: boundaryAfterLine, fileVersion: lastEntry.fileVersion });
         }
         if (lastEntryIdx !== undefined) {
           for (let ei = lastEntryIdx + 1; ei < contentEntries.length; ei++) {
             const e = contentEntries[ei]!;
-            if (e.fromCappedResume && e.initialResumeAfterLine !== undefined) {
-              nextCapped.push({ path: e.walkRelativePath, afterLine: e.initialResumeAfterLine });
+            if (e.initialResume !== undefined) {
+              nextCapped.push(e.initialResume);
             }
           }
         }
@@ -4812,6 +4844,8 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           startAfter,
           startAfterLine,
           deduped.length > 0 ? deduped : undefined,
+          undefined,
+          startFileVersion,
         );
       }
 
@@ -4824,6 +4858,8 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           lastWalkPath,
           boundaryAfterLine,
           deduped.length > 0 ? deduped : undefined,
+          undefined,
+          lastEntry?.fileVersion,
         );
       }
       if (!stat.isDirectory()) return undefined;
@@ -7252,6 +7288,7 @@ function createAnsiStreamStripper(): {
 
 function buildShellChildEnv(extraEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return mergeChildEnv(buildChildEnv(process.env), {
+    ...(process.platform === "win32" ? { NoDefaultCurrentDirectoryInExePath: undefined } : {}),
     ...extraEnv,
     FORCE_COLOR: undefined,
     CLICOLOR_FORCE: undefined,

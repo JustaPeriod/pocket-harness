@@ -811,7 +811,7 @@ export function repairWireMessages(messages: readonly WireMessage[]): {
       out.push({
         role: "tool",
         tool_call_id: id,
-        content: "Error: Tool execution did not complete before the session was interrupted.",
+        content: "Error: The tool result was not saved before the session was interrupted. The tool may have taken effect. Check the current state before retrying.",
       });
       repaired = true;
     }
@@ -1858,15 +1858,15 @@ export class HarnessCore {
     const priorJobs = session.waitForTurnWork ? new Set(session.shellJobs.list().map((job) => job.id)) : undefined;
     const turnSubagents = new Set<string>();
     this.turnSubagentsBySignal.set(signal, turnSubagents);
-    const cancelledSubagents: ManagedSubagent[] = [];
+    const cancelledSubagents: string[] = [];
     const cancellationSaves: Promise<void>[] = [];
     let cancellationNotice: Promise<void> | undefined;
+    let stopNotice: string | undefined;
     const emitStopNotice = async () => {
       const runningJobs = (session.shellJobs?.list() ?? []).filter((job) => job.status === "running");
       const parts: string[] = [];
       if (cancelledSubagents.length > 0) {
-        const names = cancelledSubagents.map((entry) => `${entry.session.id} (${entry.title})`);
-        parts.push(`Cancelled subagents started by this turn: ${names.join(", ")}.`);
+        parts.push(`Cancelled subagents started by this turn: ${cancelledSubagents.join(", ")}.`);
       }
       if (runningJobs.length > 0) {
         const jobList = runningJobs.map((job) => {
@@ -1877,8 +1877,9 @@ export class HarnessCore {
         parts.push(`Background shell jobs still running: ${jobList}.`);
       }
       if (parts.length > 0) {
+        stopNotice = parts.join("\n");
         try {
-          await host.emit({ type: "message_delta", messageId: newId("msg"), text: parts.join("\n") });
+          await host.emit({ type: "message_delta", messageId: newId("msg"), text: stopNotice });
         } catch {
           // The client may already have disconnected.
         }
@@ -1897,7 +1898,7 @@ export class HarnessCore {
         entry.controller = undefined;
         session.activeSubagents?.delete(entry.session);
         this.cancelBackgroundWork(entry.session);
-        cancelledSubagents.push(entry);
+        cancelledSubagents.push(`${entry.session.id} (${entry.title})`);
         this.resolveSubagentWaiters(entry);
         cancellationSaves.push(this.persistSubagentState(session, entry));
       }
@@ -2540,7 +2541,7 @@ export class HarnessCore {
                   ? ` ${error.message}`
                   : "";
               return {
-                output: `Error: Cancelled by the user before this tool completed.${detail}`,
+                output: `Error: The user stopped the turn before a tool result was available.${detail} The tool may have taken effect. Check the current state before retrying.`,
                 images: [],
                 cancelled: true,
               };
@@ -2715,6 +2716,9 @@ export class HarnessCore {
         this.turnSubagentsBySignal.delete(signal);
         if (stopReason === "cancelled" || signal.aborted) {
           stopTurnWork();
+          if (stopNotice !== undefined && !session.deleted) {
+            session.messages.push({ role: "assistant", content: `Status when the user stopped the turn.\n${stopNotice}` });
+          }
           await Promise.all(cancellationSaves);
           await cancellationNotice;
         }
@@ -6731,9 +6735,11 @@ export class HarnessCore {
       }
       if (edit !== undefined) await edit.commit();
       const usesSavedShellOutput = descriptor.name === "shell" || descriptor.name === "run_snippet" || descriptor.name === "shell_output";
+      const requestConfig = this.sessionConfig(session);
       let result = edit?.result ?? await executeTool(descriptor.name, executionArgs, {
         workspace: session.workspace,
         config: this.configForSession(session),
+        supportsImages: modelSupportsImages(requestConfig, sentRequestModel(requestConfig)),
         signal,
         jobs: session.shellJobs,
         shellOutputDirectory: usesSavedShellOutput ? this.store.shellOutputDirectory(session.id) : undefined,

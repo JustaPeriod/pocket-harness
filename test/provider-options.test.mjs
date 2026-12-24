@@ -313,6 +313,40 @@ test("a text-only model rejects new images and can continue a session with earli
   }
 });
 
+test("read_file returns a text error for a PNG when the active model is text-only", async () => {
+  const workspace = tempDir("image-tool-ws");
+  const dataDir = tempDir("image-tool-data");
+  const server = await startRecordingServer(({ body }, response) => {
+    if (body.messages.at(-1).content !== "Read the PNG") {
+      sendChatOk(response);
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ delta: { tool_calls: [{
+      index: 0, id: "read_png", type: "function",
+      function: { name: "read_file", arguments: '{"path":"shot.png"}' },
+    }] }, finish_reason: "tool_calls" }] }));
+    response.end("data: [DONE]\n\n");
+  });
+  try {
+    fs.writeFileSync(path.join(workspace, "shot.png"), Buffer.from("89504e470d0a1a0a00000000", "hex"));
+    const core = new HarnessCore(makeConfig(server.baseUrl, dataDir, {
+      model: "text", modelCatalog: { text: { supportsImages: false } },
+    }), new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = await core.newSession(workspace);
+    const outcome = await core.prompt(session, { text: "Read the PNG" }, makeHost([]), new AbortController().signal);
+    assert.equal(outcome, "end_turn");
+    const followup = server.requests[1].body.messages;
+    assert.match(followup.find((message) => message.tool_call_id === "read_png").content, /does not support image input/);
+    assert.doesNotMatch(JSON.stringify(followup), /image_url|An image was omitted/);
+    assert.ok(session.messages.every((message) => !Array.isArray(message.content)));
+  } finally {
+    await server.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
 test("per-call token usage includes measured cache and reasoning details", async () => {
   assert.deepEqual(toTokenUsage({ promptTokens: 100, completionTokens: 20, totalTokens: 999, cachedPromptTokens: 60, cacheCreationTokens: 5, reasoningTokens: 7 }), {
     totalTokens: 120, inputTokens: 100, outputTokens: 20, cachedReadTokens: 60, cachedWriteTokens: 5, thoughtTokens: 7,
