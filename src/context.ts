@@ -270,6 +270,9 @@ export function estimateMessageTokens(message: WireMessage, tokenScale = 1): num
   if (message.reasoning_items !== undefined) {
     chars += JSON.stringify(message.reasoning_items).length;
   }
+  if (message.chatContinuation !== undefined) {
+    chars += JSON.stringify(message.chatContinuation).length;
+  }
   return Math.ceil((chars / 4) * scale) + attachmentTokens + 4;
 }
 

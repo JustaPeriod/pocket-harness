@@ -4,6 +4,7 @@ import * as path from "node:path";
 
 import type {
   ApiStyle,
+  ChatModelCompatibility,
   HarnessConfig,
   ReasoningEffort,
   SavedModelCost,
@@ -11,6 +12,7 @@ import type {
 } from "./config.js";
 import { REASONING_EFFORTS, parseModelReasoningEffort } from "./config.js";
 import { providerRequestHeaders, providerUrl } from "./llm.js";
+import { modelReasoningOptions } from "./providerProfile.js";
 
 export interface CatalogModel {
   id: string;
@@ -27,6 +29,7 @@ export interface CatalogModel {
   inputModalities?: string[];
   outputModalities?: string[];
   supportsImages?: boolean;
+  chatCompatibility?: ChatModelCompatibility;
   cost?: SavedModelCost;
 }
 
@@ -49,7 +52,7 @@ function supportsApi(record: Record<string, unknown>, apiStyle: ApiStyle): boole
 }
 
 function positiveInteger(value: unknown): number | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1) return undefined;
   return Math.floor(value);
 }
 
@@ -74,7 +77,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function parseSupportedEfforts(record: Record<string, unknown>): ReasoningEffort[] | undefined {
   const containers: Array<Record<string, unknown>> = [record];
-  for (const key of ["thinking", "reasoning", "capabilities", "compat", "limits"]) {
+  for (const key of ["thinking", "reasoning", "effort", "capabilities", "compat", "limits"]) {
     const nested = record[key];
     if (isRecord(nested)) containers.push(nested);
   }
@@ -87,6 +90,7 @@ function parseSupportedEfforts(record: Record<string, unknown>): ReasoningEffort
     "efforts",
     "supported_effort_levels",
     "thinking_efforts",
+    "supported_levels",
     "levels",
   ];
   for (const container of containers) {
@@ -134,16 +138,13 @@ function parseModel(entry: unknown, apiStyle: ApiStyle = "chat"): CatalogModel |
   if (id === undefined || !supportsApi(record, apiStyle)) return undefined;
   const name =
     typeof record.name === "string" && record.name.trim().length > 0 ? record.name.trim() : id;
-  const rawContext =
-    typeof record.context_length === "number"
-      ? record.context_length
-      : typeof record.context_window === "number"
-        ? record.context_window
-        : undefined;
+  const meta = isRecord(record.meta) ? record.meta : undefined;
   const contextLength =
-    rawContext !== undefined && Number.isFinite(rawContext) && rawContext > 0
-      ? Math.floor(rawContext)
-      : undefined;
+    positiveInteger(record.context_length) ??
+    positiveInteger(record.context_window) ??
+    positiveInteger(record.max_model_len) ??
+    positiveInteger(meta?.n_ctx) ??
+    positiveInteger(record.max_context_length);
   const limits =
     record.limits !== null && typeof record.limits === "object"
       ? (record.limits as Record<string, unknown>)
@@ -162,12 +163,20 @@ function parseModel(entry: unknown, apiStyle: ApiStyle = "chat"): CatalogModel |
     positiveInteger(limits?.max_output_tokens) ??
     positiveInteger(topProvider?.max_completion_tokens);
   const supportedEfforts = parseSupportedEfforts(record);
+  const architecture = isRecord(record.architecture) ? record.architecture : undefined;
+  const modalities = isRecord(record.modalities) ? record.modalities : undefined;
+  const input = modalities?.input ?? record.input_modalities ?? architecture?.input_modalities;
+  const supportsImages = typeof record.supports_images === "boolean" ? record.supports_images
+    : Array.isArray(input) && input.length > 0 && input.every((value) => typeof value === "string")
+      ? input.some((value: string) => value === "image" || value.startsWith("image/"))
+      : undefined;
   return {
     id,
     name,
     ...(contextLength === undefined ? {} : { contextLength }),
     ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
     ...(supportedEfforts === undefined ? {} : { supportedEfforts }),
+    ...(supportsImages === undefined ? {} : { supportsImages }),
   };
 }
 
@@ -184,6 +193,9 @@ export interface ModelMetadataTarget {
   model: string;
   contextWindow?: number;
   maxOutputTokens?: number;
+  supportsImages?: boolean;
+  supportedEfforts?: readonly ReasoningEffort[];
+  reasoningEffort?: ReasoningEffort | "default";
 }
 
 export function applyModelMetadata(
@@ -200,6 +212,12 @@ export function applyModelMetadata(
     target.contextWindow = undefined;
   }
   target.maxOutputTokens = model?.maxOutputTokens;
+  target.supportsImages = model?.supportsImages;
+  target.supportedEfforts = model?.supportedEfforts;
+  if (target.reasoningEffort !== undefined && target.reasoningEffort !== "default" &&
+      !modelReasoningOptions(config, target.model, model).includes(target.reasoningEffort)) {
+    target.reasoningEffort = "default";
+  }
 }
 
 export interface CatalogLoadOptions {
@@ -236,6 +254,7 @@ function sanitizeCachedModel(raw: unknown): CatalogModel | undefined {
     ...(contextLength === undefined ? {} : { contextLength }),
     ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
     ...(supportedEfforts === undefined ? {} : { supportedEfforts }),
+    ...(typeof raw.supportsImages === "boolean" ? { supportsImages: raw.supportsImages } : {}),
   };
 }
 
@@ -319,7 +338,7 @@ export class ModelCatalog implements CatalogLookup {
     const supportsImages =
       saved.supportsImages ??
       model.supportsImages ??
-      (inputModalities ? inputModalities.includes("image") : undefined);
+      (inputModalities ? inputModalities.some((modality) => modality === "image" || modality.startsWith("image/")) : undefined);
     const cost = saved.cost ?? model.cost;
     return {
       id: model.id,
@@ -336,6 +355,7 @@ export class ModelCatalog implements CatalogLookup {
       ...(inputModalities === undefined ? {} : { inputModalities }),
       ...(outputModalities === undefined ? {} : { outputModalities }),
       ...(supportsImages === undefined ? {} : { supportsImages }),
+      ...(saved.chatCompatibility === undefined ? {} : { chatCompatibility: saved.chatCompatibility }),
       ...(cost === undefined ? {} : { cost }),
     };
   }

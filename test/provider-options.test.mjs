@@ -9,6 +9,7 @@ import { HarnessCore } from "../dist/agent.js";
 import { ModelCatalog } from "../dist/catalog.js";
 import { LlmError, extractMaxOutputLimit, isContextOverflowError, isExplicitPreviousResponseIdError, isOutputLimitError, isPreviousResponseIdError, normalizeAudioMime, normalizeMimeType, streamChatCompletion, toTokenUsage } from "../dist/llm.js";
 import { SessionStore } from "../dist/sessionStore.js";
+import { toolCallsToWire } from "../dist/llm.js";
 
 function tempDir(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `pocket-harness-${name}-`));
@@ -127,6 +128,190 @@ function sendResponsesJson(response, payload) {
   response.writeHead(200, { "Content-Type": "application/json" });
   response.end(JSON.stringify(payload));
 }
+
+function mockProviderTransport(t, baseUrl, server) {
+  const originalFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (input, options) => {
+    const url = String(input);
+    return originalFetch(url.startsWith(baseUrl) ? server.baseUrl + url.slice(baseUrl.length) : input, options);
+  });
+}
+
+test("DeepSeek replays a plain reply after session reload and remembers explicit Off", async (t) => {
+  const workspace = tempDir("deepseek-ws");
+  const dataDir = tempDir("deepseek-data");
+  const baseUrl = "https://api.deepseek.com/v1";
+  let calls = 0;
+  const server = await startRecordingServer(({ body }, response) => {
+    calls++;
+    if (calls === 1) {
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(sse({ choices: [{ delta: { reasoning_content: "Reasoning\n" } }] }));
+      response.write(sse({ choices: [{ delta: { reasoning_content: " with spaces " } }] }));
+      response.write(sse({ choices: [{ delta: { content: "First answer" }, finish_reason: "stop" }] }));
+      response.end("data: [DONE]\n\n");
+      return;
+    }
+    const prior = body.messages.find((message) => message.content === "First answer");
+    if (calls === 2 && prior?.reasoning_content !== "Reasoning\n with spaces ") {
+      response.writeHead(400).end("missing prior reasoning_content");
+      return;
+    }
+    sendChatOk(response);
+  });
+  mockProviderTransport(t, baseUrl, server);
+  try {
+    const config = makeConfig(baseUrl, dataDir, {
+      model: "deepseek-v4-pro", reasoningEffort: undefined,
+      modelCatalog: { "deepseek-v4-pro": { supportedEfforts: ["low", "high", "max"] } },
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = await core.newSession(workspace);
+    const host = makeHost([]);
+    const signal = new AbortController().signal;
+    await core.prompt(session, { text: "First" }, host, signal);
+    assert.ok(server.requests[0].body.tools.length > 0);
+    assert.equal(server.requests[0].body.thinking, undefined);
+    const reloaded = await core.loadSessionAsync(session.id);
+    assert.equal(await core.prompt(reloaded, { text: "Second" }, host, signal), "end_turn");
+    assert.equal(server.requests[1].body.thinking, undefined);
+    reloaded.reasoningEffort = "off";
+    await core.persistSessionAsync(reloaded);
+    const offSession = await core.loadSessionAsync(session.id);
+    await core.prompt(offSession, { text: "Third" }, host, signal);
+    assert.deepEqual(server.requests[2].body.thinking, { type: "disabled" });
+    const defaultSession = await core.newSession(workspace);
+    defaultSession.messages = [
+      { role: "user", content: "Earlier question" },
+      { role: "assistant", content: "Earlier answer" },
+    ];
+    await core.prompt(defaultSession, { text: "/compact" }, host, signal);
+    assert.equal(defaultSession.historySummary, "ok");
+    assert.equal(server.requests[3].body.thinking, undefined);
+    assert.equal(typeof server.requests[3].body.max_tokens, "number");
+    const legacy = await core.store.loadAsync(defaultSession.id);
+    legacy.reasoningEffort = "off";
+    await core.store.saveAsync(legacy);
+    const legacySession = await core.loadSessionAsync(defaultSession.id);
+    await core.prompt(legacySession, { text: "Resume a pre-upgrade session" }, host, signal);
+    assert.equal(server.requests[4].body.thinking, undefined);
+  } finally {
+    await server.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("Gemini preserves sparse parallel tool signatures without leaking them to another endpoint", async (t) => {
+  const baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai";
+  const signature = (value) => ({ google: { thought_signature: value } });
+  let calls = 0;
+  const server = await startRecordingServer(({ body }, response) => {
+    if (++calls === 1) {
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(sse({ choices: [{ delta: { extra_content: signature("message-signature"), tool_calls: [
+        { index: 0, id: "call_a", function: { name: "read", arguments: "{" } },
+        { index: 1, id: "call_b", function: { name: "list", arguments: "{}" } },
+      ] } }] }));
+      response.write(sse({ choices: [{ delta: { tool_calls: [
+        { index: 0, function: { arguments: "}" }, extra_content: signature("signed-first-call") },
+      ] }, finish_reason: "tool_calls" }] }));
+      response.end("data: [DONE]\n\n");
+      return;
+    }
+    if (calls === 2 && body.messages[1].tool_calls[0].extra_content?.google.thought_signature !== "signed-first-call") {
+      response.writeHead(400).end("missing tool signature");
+      return;
+    }
+    sendChatOk(response);
+  });
+  mockProviderTransport(t, baseUrl, server);
+  try {
+    const config = makeConfig(baseUrl, ".", { model: "gemini-3-flash-preview" });
+    const history = [{ role: "user", content: "Call both tools" }];
+    const signal = new AbortController().signal;
+    const tools = ["read", "list"].map((name) => ({
+      type: "function", function: { name, parameters: { type: "object" } },
+    }));
+    const first = await streamChatCompletion(config, history, tools, signal, () => {});
+    history.push({ role: "assistant", content: null, tool_calls: toolCallsToWire(first.toolCalls), chatContinuation: first.chatContinuation });
+    history.push({ role: "tool", content: "found", tool_call_id: "call_a" }, { role: "tool", content: "listed", tool_call_id: "call_b" });
+    await streamChatCompletion(config, history, tools, signal, () => {});
+    const assistant = server.requests[1].body.messages[1];
+    assert.deepEqual(assistant.extra_content, signature("message-signature"));
+    assert.deepEqual(assistant.tool_calls.map(({ id, extra_content }) => [id, extra_content]), [
+      ["call_a", signature("signed-first-call")], ["call_b", undefined],
+    ]);
+    assert.equal(server.requests[1].body.reasoning_effort, undefined);
+    await streamChatCompletion({ ...config, baseUrl: server.baseUrl }, history, tools, signal, () => {});
+    assert.equal(server.requests[2].body.messages[1].extra_content, undefined);
+    assert.equal(server.requests[2].body.messages[1].tool_calls[0].extra_content, undefined);
+    assert.equal(server.requests[2].body.messages[1].tool_calls[0].googleThoughtSignature, undefined);
+  } finally {
+    await server.close();
+  }
+});
+
+test("OpenRouter enables Claude caching and preserves request overrides", async (t) => {
+  const baseUrl = "https://openrouter.ai/api/v1";
+  const server = await startRecordingServer((_, response) => sendChatOk(response));
+  mockProviderTransport(t, baseUrl, server);
+  try {
+    const model = "anthropic/claude-opus-4.6";
+    const config = makeConfig(baseUrl, ".", {
+      model, maxTokens: 512, modelCatalog: { [model]: { supportedEfforts: ["low", "high"] } },
+    });
+    const send = (cfg) => streamChatCompletion(cfg, [{ role: "user", content: "Hi" }], [], new AbortController().signal, () => {});
+    await send(config);
+    await send({ ...config, extraBody: { cache_control: null }, modelCatalog: { [model]: { maxTokensField: "max_tokens" } } });
+    await send({ ...config, model: "google/gemini-3-flash-preview" });
+    await send({ ...config, model: "~anthropic/claude-opus-latest" });
+    assert.deepEqual(server.requests[0].body.cache_control, { type: "ephemeral" });
+    assert.deepEqual(server.requests[0].body.reasoning, { effort: "none" });
+    assert.equal(server.requests[0].body.max_completion_tokens, 512);
+    assert.equal(server.requests[0].body.max_tokens, undefined);
+    assert.equal(server.requests[1].body.cache_control, null);
+    assert.equal(server.requests[1].body.max_tokens, 512);
+    assert.equal(server.requests[1].body.max_completion_tokens, undefined);
+    assert.equal(server.requests[2].body.cache_control, undefined);
+    assert.deepEqual(server.requests[3].body.cache_control, { type: "ephemeral" });
+  } finally {
+    await server.close();
+  }
+});
+
+test("a text-only model rejects new images and can continue a session with earlier images", async () => {
+  const workspace = tempDir("image-compat-ws");
+  const dataDir = tempDir("image-compat-data");
+  const server = await startRecordingServer((_, response) => sendChatOk(response));
+  try {
+    const config = makeConfig(server.baseUrl, dataDir, {
+      model: "vision", modelCatalog: { vision: { supportsImages: true }, text: { supportsImages: false } },
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = await core.newSession(workspace);
+    const events = [];
+    const host = makeHost(events);
+    const signal = new AbortController().signal;
+    const image = { mimeType: "image/png", data: "aGk=" };
+    await core.prompt(session, { text: "Remember this image", images: [image] }, host, signal);
+    core.setSessionModel(session, "text");
+    const count = session.messages.length;
+    await assert.rejects(core.prompt(session, { text: "Another image", images: [image] }, host, signal), /does not support image input/);
+    assert.equal(session.messages.length, count);
+    assert.equal(server.requests.length, 1);
+    await core.prompt(session, { text: "Continue with text" }, host, signal);
+    assert.match(JSON.stringify(server.requests[0].body.messages), /image_url/);
+    assert.doesNotMatch(JSON.stringify(server.requests[1].body.messages), /image_url|Another image/);
+    assert.match(JSON.stringify(server.requests[1].body.messages), /An image was omitted/);
+    assert.ok(session.transcript.some((entry) => entry.parts?.some((part) => part.type === "image")));
+    assert.ok(events.some((event) => event.type === "message_delta" && event.text.includes("Earlier images will be omitted")));
+  } finally {
+    await server.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
 
 test("per-call token usage includes measured cache and reasoning details", async () => {
   assert.deepEqual(toTokenUsage({ promptTokens: 100, completionTokens: 20, totalTokens: 999, cachedPromptTokens: 60, cacheCreationTokens: 5, reasoningTokens: 7 }), {

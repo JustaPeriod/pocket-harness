@@ -3,7 +3,9 @@ import * as NodeCrypto from "node:crypto";
 import { abortError } from "./abort.js";
 import { shouldUseResponsesChaining, type HarnessConfig } from "./config.js";
 import { writeSessionsLog, writeTokenLog } from "./debugLog.js";
+import { applyThinkingOptions, modelSupportsImages, providerEndpoint, providerProfile } from "./providerProfile.js";
 import type {
+  ChatContinuation,
   ToolDefinition,
   TokenUsage,
   WireContentPart,
@@ -293,6 +295,7 @@ export interface LlmToolCall {
   id: string;
   name: string;
   arguments: string;
+  googleThoughtSignature?: string;
 }
 
 export interface LlmUsage {
@@ -317,6 +320,7 @@ export interface LlmResult {
   model?: string;
   responseId?: string;
   outputItems?: unknown[];
+  chatContinuation?: ChatContinuation;
 }
 
 export interface LlmDelta {
@@ -328,6 +332,7 @@ interface PartialToolCall {
   id: string;
   name: string;
   arguments: string;
+  googleThoughtSignature?: string;
 }
 
 interface RetryGuard {
@@ -344,6 +349,7 @@ interface StreamAccumulator {
   model?: string;
   responseId?: string;
   outputItems?: unknown[];
+  chatContinuation?: ChatContinuation;
   totalAccumulatedChars?: number;
 }
 
@@ -555,6 +561,7 @@ async function applyToolCallDeltas(
   accumulator: StreamAccumulator,
   rawToolCalls: unknown,
   retryGuard?: RetryGuard,
+  thoughtSignatures = false,
 ): Promise<void> {
   if (!Array.isArray(rawToolCalls)) return;
   for (let position = 0; position < rawToolCalls.length; position++) {
@@ -567,6 +574,9 @@ async function applyToolCallDeltas(
         ? record.index
         : position;
     const entry = getOrCreateCallEntry(accumulator, index);
+    if (thoughtSignatures) {
+      entry.googleThoughtSignature = captureGoogleThoughtSignature(accumulator, record, entry.googleThoughtSignature);
+    }
     if (typeof record.id === "string" && record.id.length > 0) {
       if (record.id.length > entry.id.length) {
         recordAccumulatedChars(accumulator, record.id.length - entry.id.length);
@@ -585,6 +595,58 @@ async function applyToolCallDeltas(
         entry.arguments += fnRecord.arguments;
       }
     }
+  }
+}
+
+function captureGoogleThoughtSignature(
+  accumulator: StreamAccumulator,
+  record: Record<string, unknown>,
+  current?: string,
+): string | undefined {
+  const extra = record.extra_content;
+  const google = isRecord(extra) ? extra.google : undefined;
+  const signature = isRecord(google) ? google.thought_signature : undefined;
+  if (typeof signature !== "string" || signature === current) return current;
+  recordAccumulatedChars(accumulator, signature.length);
+  return signature;
+}
+
+function captureChatContinuation(
+  accumulator: StreamAccumulator,
+  record: Record<string, unknown>,
+  profile: ReturnType<typeof providerProfile>,
+  streaming: boolean,
+): void {
+  const continuation = accumulator.chatContinuation;
+  if (continuation === undefined) return;
+  if (profile.thoughtSignatures) {
+    continuation.googleThoughtSignature = captureGoogleThoughtSignature(accumulator, record, continuation.googleThoughtSignature);
+  }
+  if (profile.reasoningField === "reasoning_content" && typeof record.reasoning_content === "string") {
+    continuation.reasoningContent = (continuation.reasoningContent ?? "") + record.reasoning_content;
+  }
+  if (profile.reasoningField !== "reasoning_details" || !Array.isArray(record.reasoning_details)) return;
+  const details = record.reasoning_details.filter(isRecord);
+  for (const detail of details) recordAccumulatedChars(accumulator, JSON.stringify(detail).length);
+  if (!streaming) {
+    continuation.reasoningDetails = details;
+    return;
+  }
+  const saved = (continuation.reasoningDetails ??= []);
+  for (const detail of details) {
+    const index = detail.index;
+    const previous = typeof index === "number" ? saved.find((entry) => entry.index === index) : undefined;
+    if (previous === undefined) {
+      saved.push({ ...detail });
+      continue;
+    }
+    const merged = { ...previous, ...detail };
+    for (const field of ["text", "summary", "data"] as const) {
+      if (typeof previous[field] === "string" && typeof detail[field] === "string") {
+        merged[field] = previous[field] + detail[field];
+      }
+    }
+    Object.assign(previous, merged);
   }
 }
 
@@ -632,6 +694,7 @@ async function processChatStreamPayload(
   accumulator: StreamAccumulator,
   onDelta: (delta: LlmDelta) => void | Promise<void>,
   retryGuard?: RetryGuard,
+  profile?: ReturnType<typeof providerProfile>,
 ): Promise<void> {
   if (payload === null || typeof payload !== "object") return;
   const record = payload as Record<string, unknown>;
@@ -671,6 +734,7 @@ async function processChatStreamPayload(
   const delta = choiceRecord.delta;
   if (delta !== null && typeof delta === "object") {
     const deltaRecord = delta as Record<string, unknown>;
+    if (profile !== undefined) captureChatContinuation(accumulator, deltaRecord, profile, true);
     const reasoning =
       typeof deltaRecord.reasoning_content === "string"
         ? deltaRecord.reasoning_content
@@ -688,12 +752,13 @@ async function processChatStreamPayload(
       accumulator.content += text;
       await onDelta({ type: "text", text });
     }
-    await applyToolCallDeltas(accumulator, deltaRecord.tool_calls, retryGuard);
+    await applyToolCallDeltas(accumulator, deltaRecord.tool_calls, retryGuard, profile?.thoughtSignatures);
     return;
   }
   const message = choiceRecord.message;
   if (message !== null && typeof message === "object") {
     const messageRecord = message as Record<string, unknown>;
+    if (profile !== undefined) captureChatContinuation(accumulator, messageRecord, profile, false);
     const reasoning =
       typeof messageRecord.reasoning_content === "string"
         ? messageRecord.reasoning_content
@@ -711,7 +776,7 @@ async function processChatStreamPayload(
       accumulator.content += text;
       await onDelta({ type: "text", text });
     }
-    await applyToolCallDeltas(accumulator, messageRecord.tool_calls, retryGuard);
+    await applyToolCallDeltas(accumulator, messageRecord.tool_calls, retryGuard, profile?.thoughtSignatures);
   }
 }
 
@@ -726,6 +791,7 @@ function finalizeResult(accumulator: StreamAccumulator): LlmResult {
       id: call.id || `call_${NodeCrypto.randomUUID().slice(0, 8)}_${index}`,
       name,
       arguments: call.arguments,
+      ...(call.googleThoughtSignature === undefined ? {} : { googleThoughtSignature: call.googleThoughtSignature }),
     };
   });
   const refusal = accumulator.refusal !== undefined && accumulator.refusal.trim().length > 0
@@ -734,6 +800,11 @@ function finalizeResult(accumulator: StreamAccumulator): LlmResult {
   const content = accumulator.content.length > 0
     ? accumulator.content
     : refusal ?? "";
+  const continuation = accumulator.chatContinuation;
+  const hasContinuation = continuation !== undefined && (
+    continuation.reasoningContent !== undefined || continuation.googleThoughtSignature !== undefined ||
+    (continuation.reasoningDetails?.length ?? 0) > 0 || toolCalls.some((call) => call.googleThoughtSignature !== undefined)
+  );
   return {
     content,
     toolCalls,
@@ -744,6 +815,7 @@ function finalizeResult(accumulator: StreamAccumulator): LlmResult {
     ...(accumulator.model === undefined ? {} : { model: accumulator.model }),
     ...(accumulator.responseId === undefined ? {} : { responseId: accumulator.responseId }),
     ...(accumulator.outputItems === undefined ? {} : { outputItems: accumulator.outputItems }),
+    ...(hasContinuation ? { chatContinuation: continuation } : {}),
   };
 }
 
@@ -1500,10 +1572,19 @@ function buildChatBody(
   messages: WireMessage[],
   tools: ToolDefinition[],
 ): Record<string, unknown> {
+  const model = sentRequestModel(config);
+  const profile = providerProfile(config, model);
+  const endpoint = providerEndpoint(config.baseUrl);
+  const thinkingOverride = config.extraBody?.thinking;
+  const deepseekThinkingWithTools = profile.thinking === "deepseek" && tools.length > 0 &&
+    (isRecord(thinkingOverride) && typeof thinkingOverride.type === "string"
+      ? thinkingOverride.type === "enabled" : config.reasoningEffort !== "off");
   const chatMessages: Array<Record<string, unknown>> = [];
   for (const message of messages) {
-    // Reasoning items are replayed only by the Responses API.
-    if (message.role === "assistant" && !message.tool_calls?.length && !hasVisibleWireContent(message.content)) {
+    const continuation = message.chatContinuation;
+    const replay = message.role === "assistant" && continuation?.endpoint === endpoint && continuation.model === model
+      ? continuation : undefined;
+    if (message.role === "assistant" && replay === undefined && !message.tool_calls?.length && !hasVisibleWireContent(message.content)) {
       continue;
     }
     const entry: Record<string, unknown> = {
@@ -1512,7 +1593,23 @@ function buildChatBody(
         ? chatContentForModel(message.content)
         : message.content,
     };
-    if (message.tool_calls !== undefined) entry.tool_calls = message.tool_calls;
+    if (profile.reasoningField === "reasoning_content" && message.role === "assistant") {
+      if (replay?.reasoningContent !== undefined || deepseekThinkingWithTools) {
+        entry.reasoning_content = replay?.reasoningContent ?? "";
+      }
+    }
+    if (profile.reasoningField === "reasoning_details" && replay?.reasoningDetails?.length) {
+      entry.reasoning_details = replay.reasoningDetails;
+    }
+    if (profile.thoughtSignatures && replay?.googleThoughtSignature !== undefined) {
+      entry.extra_content = { google: { thought_signature: replay.googleThoughtSignature } };
+    }
+    if (message.tool_calls !== undefined) {
+      entry.tool_calls = message.tool_calls.map(({ googleThoughtSignature, ...call }) =>
+        profile.thoughtSignatures && replay !== undefined && googleThoughtSignature !== undefined
+          ? { ...call, extra_content: { google: { thought_signature: googleThoughtSignature } } }
+          : call);
+    }
     if (message.tool_call_id !== undefined) entry.tool_call_id = message.tool_call_id;
     chatMessages.push(entry);
   }
@@ -1525,15 +1622,11 @@ function buildChatBody(
     body.tools = tools;
     body.tool_choice = "auto";
   }
-  if (config.reasoningEffort !== undefined && config.reasoningEffort !== "off") {
-    body.reasoning_effort = config.reasoningEffort;
-  }
+  applyThinkingOptions(body, config, model, profile);
   if (config.maxTokens !== undefined) {
-    const field =
-      config.modelCatalog?.[config.model]?.maxTokensField ??
-      "max_tokens";
-    body[field] = config.maxTokens;
+    body[profile.maxTokensField ?? "max_tokens"] = config.maxTokens;
   }
+  if (profile.cacheControl) body.cache_control = { type: "ephemeral" };
   if (config.temperature !== undefined) body.temperature = config.temperature;
   if (config.includeStreamUsage !== false) body.stream_options = { include_usage: true };
   applyProviderFields(body, config);
@@ -1560,7 +1653,13 @@ async function runChatOnce(
       idle,
     );
     idle.touch();
-    const accumulator: StreamAccumulator = { content: "", calls: new Map(), finishReason: null };
+    const model = sentRequestModel(config);
+    const profile = providerProfile(config, model);
+    const accumulator: StreamAccumulator = {
+      content: "", calls: new Map(), finishReason: null,
+      ...(profile.reasoningField || profile.thoughtSignatures
+        ? { chatContinuation: { endpoint: providerEndpoint(config.baseUrl), model } } : {}),
+    };
     const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
     if (!contentType.includes("text/event-stream")) {
       try {
@@ -1573,7 +1672,7 @@ async function runChatOnce(
           MAX_NON_STREAM_BODY_CHARS,
         );
         const payload = parseJsonPayload(text);
-        await processChatStreamPayload(payload, accumulator, onDelta, retryGuard);
+        await processChatStreamPayload(payload, accumulator, onDelta, retryGuard, profile);
         return finalizeResult(accumulator);
       } catch (error) {
         if (signal.aborted) throw abortError();
@@ -1597,7 +1696,7 @@ async function runChatOnce(
         } catch (error) {
           throw new LlmError(`Model stream sent invalid JSON: ${errorMessage(error)}`);
         }
-        await processChatStreamPayload(payload, accumulator, onDelta, retryGuard);
+        await processChatStreamPayload(payload, accumulator, onDelta, retryGuard, profile);
       },
       idle,
     );
@@ -1717,9 +1816,8 @@ function buildResponsesBody(
     }));
     body.tool_choice = "auto";
   }
-  if (config.reasoningEffort !== undefined && config.reasoningEffort !== "off") {
-    body.reasoning = { effort: config.reasoningEffort, summary: "auto" };
-  }
+  const model = sentRequestModel(config);
+  applyThinkingOptions(body, config, model, providerProfile(config, model));
   if (config.replayReasoningItems !== false && config.includeEncryptedReasoning === true) {
     body.include = ["reasoning.encrypted_content"];
   }
@@ -2227,6 +2325,16 @@ export async function streamChatCompletion(
   signal: AbortSignal,
   onDelta: (delta: LlmDelta) => void | Promise<void>,
 ): Promise<LlmResult> {
+  const requestMessages = modelSupportsImages(config, sentRequestModel(config)) === false
+    ? messages.map((message) => Array.isArray(message.content) && message.content.some((part) => part.type === "image")
+      ? {
+          ...message,
+          content: message.content.map((part): WireContentPart => part.type === "image"
+            ? { type: "text", text: "[An image was omitted because the selected model does not support image input.]" }
+            : part),
+        }
+      : message)
+    : messages;
   const style = config.apiStyle ?? "chat";
   const retries = config.requestRetries ?? 0;
   const baseDelay = config.requestRetryDelayMs ?? 500;
@@ -2238,8 +2346,8 @@ export async function streamChatCompletion(
     };
     try {
       return style === "responses"
-        ? await runResponsesOnce(config, messages, tools, signal, wrappedOnDelta, retryGuard)
-        : await runChatOnce(config, messages, tools, signal, wrappedOnDelta, retryGuard);
+        ? await runResponsesOnce(config, requestMessages, tools, signal, wrappedOnDelta, retryGuard)
+        : await runChatOnce(config, requestMessages, tools, signal, wrappedOnDelta, retryGuard);
     } catch (error) {
       if (signal.aborted) throw abortError();
       if (attempt >= retries || retryGuard.unsafe || !isRetryableError(error)) throw error;
@@ -2328,5 +2436,6 @@ export function toolCallsToWire(
     id: call.id,
     type: "function",
     function: { name: call.name, arguments: call.arguments },
+    ...(call.googleThoughtSignature === undefined ? {} : { googleThoughtSignature: call.googleThoughtSignature }),
   }));
 }

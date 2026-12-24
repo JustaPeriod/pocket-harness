@@ -2,6 +2,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
 
 import { abortError, isAbortError, throwIfAborted } from "./abort.js";
+import { modelSupportsImages } from "./providerProfile.js";
 import { APP_TITLE } from "./version.js";
 import { STARTUP_CATALOG_GRACE_MS, type CatalogLookup, type CatalogModel } from "./catalog.js";
 import {
@@ -188,7 +189,7 @@ interface AutomaticCompactionAttempt {
   messages: readonly WireMessage[];
   historySummary: string | undefined;
   model: string;
-  effort: ReasoningEffort;
+  effort: ReasoningEffort | "default";
   config: HarnessConfig;
   failures: number;
   mediaFailure?: MediaCompactionError;
@@ -280,7 +281,7 @@ export interface AgentSession {
   archived?: boolean;
   clientSystemPrompt?: ClientSystemPrompt;
   model: string;
-  reasoningEffort: ReasoningEffort;
+  reasoningEffort: ReasoningEffort | "default";
   fullAccess?: boolean;
   planMode?: boolean;
   waitForTurnWork?: boolean;
@@ -288,6 +289,8 @@ export interface AgentSession {
   efficientModeInjected?: boolean;
   contextWindow?: number;
   maxOutputTokens?: number;
+  supportsImages?: boolean;
+  supportedEfforts?: readonly ReasoningEffort[];
   compactionOutputCap?: { model: string; tokens: number };
   historySummary?: string;
   lastCompaction?: CompactionMetadata;
@@ -680,7 +683,7 @@ function toStoredSession(session: AgentSession): StoredSession {
       ? {}
       : { clientSystemPrompt: session.clientSystemPrompt }),
     model: session.model,
-    reasoningEffort: session.reasoningEffort,
+    reasoningEffort: session.reasoningEffort === "off" ? "disabled" : session.reasoningEffort,
     ...(session.planMode ? { planMode: true } : {}),
     ...(session.fullAccess === undefined ? {} : { fullAccess: session.fullAccess }),
     ...(session.efficientMode === undefined ? {} : { efficientMode: session.efficientMode }),
@@ -832,6 +835,7 @@ export function repairWireMessages(messages: readonly WireMessage[]): {
       invalidKeys.push("skillOutputLength");
     }
     if (msg.reasoning_items !== undefined && !Array.isArray(msg.reasoning_items)) invalidKeys.push("reasoning_items");
+    if (msg.role !== "assistant" && msg.chatContinuation !== undefined) invalidKeys.push("chatContinuation");
     if (msg.role !== "assistant" && msg.tool_calls !== undefined) invalidKeys.push("tool_calls");
     if (msg.role !== "tool" && msg.tool_call_id !== undefined) invalidKeys.push("tool_call_id");
     if (invalidKeys.length > 0) {
@@ -895,6 +899,7 @@ export function repairWireMessages(messages: readonly WireMessage[]): {
           validCalls.push({
             id,
             type: "function",
+            ...(typeof tc.googleThoughtSignature === "string" ? { googleThoughtSignature: tc.googleThoughtSignature } : {}),
             function: {
               name,
               arguments: argsValid ? rawArgs : "{}",
@@ -905,7 +910,7 @@ export function repairWireMessages(messages: readonly WireMessage[]): {
         }
       }
 
-      const hasReasoning = Array.isArray(msg.reasoning_items) && msg.reasoning_items.length > 0;
+      const hasReasoning = msg.chatContinuation !== undefined || (Array.isArray(msg.reasoning_items) && msg.reasoning_items.length > 0);
       const hasContent = hasVisibleWireContent(msg.content);
 
       if (validCalls.length === 0 && !hasContent && !hasReasoning) {
@@ -963,7 +968,7 @@ export class HarnessCore {
     historySummary: string | undefined;
     config: HarnessConfig;
     model: string;
-    effort: ReasoningEffort;
+    effort: ReasoningEffort | "default";
   }>();
   private readonly turnSubagentsBySignal = new WeakMap<AbortSignal, Set<string>>();
   private readonly skillFileCache = new Map<string, CachedSkillFile>();
@@ -1034,7 +1039,7 @@ export class HarnessCore {
       ...(disabledTools === undefined ? {} : { disabledTools }),
       ...(options?.subagentParentSessionId === undefined ? {} : { subagentParentSessionId: options.subagentParentSessionId }),
       model: effectiveConfig.model,
-      reasoningEffort: effectiveConfig.reasoningEffort ?? "off",
+      reasoningEffort: effectiveConfig.reasoningEffort ?? "default",
       config: structuredClone(effectiveConfig),
       configGeneration: options?.configGeneration ?? this.configReloadGeneration,
       fullAccess,
@@ -1124,8 +1129,12 @@ export class HarnessCore {
         ? { clientSystemPrompt: undefined }
         : { clientSystemPrompt: effectiveSystemPrompt }),
       model: stored.model ?? effectiveConfig.model,
-      reasoningEffort:
-        parseReasoningEffort(stored.reasoningEffort) ?? effectiveConfig.reasoningEffort ?? "off",
+      // An old "off" omitted the setting on the wire. Only newly saved "disabled" is explicit.
+      reasoningEffort: stored.reasoningEffort === "default" || stored.reasoningEffort === "off"
+        ? "default"
+        : stored.reasoningEffort === "disabled"
+          ? "off"
+          : parseReasoningEffort(stored.reasoningEffort) ?? effectiveConfig.reasoningEffort ?? "default",
       config: structuredClone(effectiveConfig),
       configGeneration: options?.configGeneration ?? this.configReloadGeneration,
       fullAccess,
@@ -1242,6 +1251,8 @@ export class HarnessCore {
       ...(source.title === undefined ? {} : { title: source.title }),
       model: source.model,
       reasoningEffort: source.reasoningEffort,
+      supportsImages: source.supportsImages,
+      supportedEfforts: source.supportedEfforts,
       fullAccess,
       planMode: source.planMode === true,
       ...(efficientModeOverride === undefined ? {} : { efficientMode: efficientModeOverride }),
@@ -1355,6 +1366,8 @@ export class HarnessCore {
   setSessionModel(session: AgentSession, model: string): void {
     if (session.model === model) return;
     session.model = model;
+    session.supportsImages = undefined;
+    session.supportedEfforts = undefined;
     session.compactionOutputCap = undefined;
     session.providerPromptTokens = undefined;
     session.providerPromptMessageCount = undefined;
@@ -1642,6 +1655,12 @@ export class HarnessCore {
     if (userText.trim().length === 0 && !hasAttachments) {
       throw new HarnessError("Prompt is empty.");
     }
+    const activeRequestConfig = this.sessionConfig(session);
+    const activeModel = sentRequestModel(activeRequestConfig);
+    const textOnly = modelSupportsImages(activeRequestConfig, activeModel) === false;
+    if (textOnly && (promptImages.length > 0 || prompt.parts?.some((part) => part.type === "image"))) {
+      throw new HarnessError(`Model "${activeModel}" does not support image input. Remove the image or choose a model that supports images.`);
+    }
     this.repairSessionHistory(session);
     await this.store.assertAttachmentCapacityAsync(session.id, session, [
       ...(prompt.parts ?? []),
@@ -1798,6 +1817,14 @@ export class HarnessCore {
             ]
           : undefined;
     const userEntry = transcriptEntry("user", userText, effectiveParts);
+    if (textOnly && session.messages.some((message) =>
+      Array.isArray(message.content) && message.content.some((part) => part.type === "image"))) {
+      await host.emit({
+        type: "message_delta",
+        messageId: newId("msg"),
+        text: `Earlier images will be omitted from requests to "${activeModel}" because it does not support image input.`,
+      });
+    }
     session.transcript.push(userEntry);
     session.messages.push({
       role: "user",
@@ -2269,6 +2296,9 @@ export class HarnessCore {
         if (result.toolCalls.length > 0 && !incompleteToolCalls) {
           assistantMessage.tool_calls = toolCallsToWire(result.toolCalls);
         }
+        if (!incompleteToolCalls && result.chatContinuation !== undefined) {
+          assistantMessage.chatContinuation = result.chatContinuation;
+        }
         if (!incompleteToolCalls && sessionCfg.replayReasoningItems !== false && Array.isArray(result.outputItems)) {
           const reasoningItems = result.outputItems.filter(
             (item) => isPlainRecord(item) && item.type === "reasoning",
@@ -2698,7 +2728,9 @@ export class HarnessCore {
     return {
       ...this.configForSession(session),
       model: session.model,
-      reasoningEffort: session.reasoningEffort,
+      reasoningEffort: session.reasoningEffort === "default" ? undefined : session.reasoningEffort,
+      requestSupportsImages: session.supportsImages,
+      requestSupportedEfforts: session.supportedEfforts,
       sessionId: session.id,
     };
   }
@@ -3082,11 +3114,11 @@ export class HarnessCore {
           sessionCfg,
           catalogModel,
         );
-        const effort = resolveCompactionEffort({
-          setting: sessionCfg.compactionEffort,
-          sessionThinkingLevel: session.reasoningEffort,
-          supportedEfforts,
-        });
+        const sessionEffort = session.reasoningEffort === "default" ? undefined : session.reasoningEffort;
+        const setting = sessionCfg.compactionEffort ?? "inherit";
+        const effort = setting === "inherit" && sessionEffort === undefined
+          ? undefined
+          : resolveCompactionEffort({ setting, sessionThinkingLevel: sessionEffort, supportedEfforts });
         const candidateWindowSize =
           catalogModel?.contextLength !== undefined && catalogModel.contextLength > 0
             ? catalogModel.contextLength
@@ -3147,6 +3179,8 @@ export class HarnessCore {
                 ...requestConfig,
                 model: candidate,
                 reasoningEffort: effort,
+                requestSupportsImages: catalogModel?.supportsImages,
+                requestSupportedEfforts: catalogModel?.supportedEfforts,
                 maxTokens: outputLimit,
                 sendPromptCacheKey: false,
               };
@@ -5080,6 +5114,8 @@ export class HarnessCore {
     }
     child.model = session.model;
     child.reasoningEffort = session.reasoningEffort;
+    child.supportsImages = session.supportsImages;
+    child.supportedEfforts = session.supportedEfforts;
     child.config = structuredClone(this.configForSession(session));
     if (session.configGeneration !== undefined) child.configGeneration = session.configGeneration;
     if (session.contextWindow !== undefined) child.contextWindow = session.contextWindow;

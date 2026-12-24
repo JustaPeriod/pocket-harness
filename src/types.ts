@@ -9,6 +9,15 @@ export interface WireToolCall {
     name: string;
     arguments: string;
   };
+  googleThoughtSignature?: string;
+}
+
+export interface ChatContinuation {
+  endpoint: string;
+  model: string;
+  reasoningContent?: string;
+  reasoningDetails?: Record<string, unknown>[];
+  googleThoughtSignature?: string;
 }
 
 export interface WireImage {
@@ -38,6 +47,7 @@ export interface WireMessage {
   tool_calls?: WireToolCall[];
   tool_call_id?: string;
   reasoning_items?: unknown[];
+  chatContinuation?: ChatContinuation;
 }
 
 export interface ClientSystemPrompt {

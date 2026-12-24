@@ -638,6 +638,54 @@ test("config UI loads and filters models.dev provider catalog and falls back gra
   }
 });
 
+test("config UI imports endpoint-scoped models.dev compatibility when a v2 shard is available", async (t) => {
+  const dirs = makeTempDirs();
+  const baseUrl = "https://api.deepseek.com";
+  const originalFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (input, options) => {
+    const url = String(input);
+    if (url === "https://models.dev/api.json") {
+      return Promise.resolve(Response.json({ deepseek: {
+        id: "deepseek", name: "DeepSeek", api: baseUrl, models: {
+          demo: { reasoning: true, reasoning_options: [{ type: "toggle" }, { type: "effort", values: ["high"] }] },
+          unmatched: { reasoning: true, reasoning_options: [{ type: "toggle" }, { type: "budget_tokens" }] },
+        },
+      }, openrouter: {
+        id: "openrouter", name: "OpenRouter", api: "https://openrouter.ai/api/v1",
+        models: { "qwen/qwen3-14b": { reasoning: true, reasoning_options: [{ type: "toggle" }] } },
+      } }));
+    }
+    if (url.endsWith("/providers/deepseek.json")) {
+      const endpoint = (base_url) => ({
+        "chat-completions": { base_url, compatibility: { reasoning_field: "reasoning_content", max_tokens_field: "max_tokens" } },
+      });
+      return Promise.resolve(Response.json({ models: {
+        demo: { api: endpoint(baseUrl) },
+        unmatched: { api: endpoint("https://different.example") },
+      } }));
+    }
+    if (url.startsWith("https://models.dev/experimental/")) return Promise.reject(new Error("shard unavailable"));
+    return originalFetch(input, options);
+  });
+  const server = await startConfigUiServer({ projectDir: dirs.projectDir, userDir: dirs.userDir, env: {} });
+  try {
+    const result = await apiFetch(server, "/api/providers");
+    assert.equal(result.body.source, "models.dev");
+    const models = result.body.providers.find((provider) => provider.id === "deepseek").models;
+    assert.deepEqual(models[0].supportedEfforts, ["off", "high"]);
+    assert.deepEqual(models[0].chatCompatibility, {
+      baseUrl, reasoningField: "reasoning_content", maxTokensField: "max_tokens",
+    });
+    assert.equal(models[1].chatCompatibility, undefined);
+    assert.deepEqual(models[1].supportedEfforts, ["off", "low", "high", "max"]);
+    const router = result.body.providers.find((provider) => provider.id === "openrouter");
+    assert.deepEqual(router.models[0].supportedEfforts, ["off"]);
+  } finally {
+    await server.close();
+    dirs.cleanup();
+  }
+});
+
 test("config UI enriches live provider models with models.dev details without overwriting provider values", async () => {
   const dirs = makeTempDirs();
   const catalogServer = http.createServer((req, res) => {

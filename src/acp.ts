@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 
 import { HarnessCore, HarnessError, type AgentSession } from "./agent.js";
 import { ModelCatalog, STARTUP_CATALOG_GRACE_MS, applyModelMetadata, type CatalogModel } from "./catalog.js";
+import { modelReasoningOptions } from "./providerProfile.js";
 import {
   REASONING_EFFORTS,
   parseReasoningEffort,
@@ -810,9 +811,20 @@ function modelSelectOptions(
 interface PendingConfigChanges {
   planMode?: boolean;
   model?: string;
-  reasoningEffort?: ReasoningEffort;
+  reasoningEffort?: ReasoningEffort | "default";
   fullAccess?: boolean;
   models: readonly CatalogModel[];
+}
+
+function availableReasoningEfforts(
+  models: readonly CatalogModel[],
+  session: AgentSession,
+  model: string,
+): readonly ReasoningEffort[] {
+  const metadata = models.find((entry) => entry.id === model);
+  const sessionConfig = session.config;
+  if (sessionConfig === undefined) return metadata?.supportedEfforts ?? REASONING_EFFORTS;
+  return modelReasoningOptions(sessionConfig, model, metadata);
 }
 
 function configOptionsForSession(
@@ -822,6 +834,7 @@ function configOptionsForSession(
 ): acp.SessionConfigOption[] {
   const effectiveModel = pending?.model ?? session.model;
   const effectiveEffort = pending?.reasoningEffort ?? session.reasoningEffort;
+  const effortOptions = availableReasoningEfforts(models, session, effectiveModel);
   const effectiveFullAccess = pending?.fullAccess ?? (session.fullAccess === true);
   const configOptions: acp.SessionConfigOption[] = [];
   const modelOptions = modelSelectOptions(models, effectiveModel);
@@ -840,11 +853,11 @@ function configOptionsForSession(
     name: "Reasoning effort",
     category: "thought_level",
     type: "select",
-    currentValue: effectiveEffort,
-    options: REASONING_EFFORTS.map((effort) => ({
-      value: effort,
-      name: EFFORT_LABELS[effort],
-    })),
+    currentValue: effectiveEffort !== "default" && effortOptions.includes(effectiveEffort) ? effectiveEffort : "default",
+    options: [
+      { value: "default", name: "Provider default" },
+      ...effortOptions.map((effort) => ({ value: effort, name: EFFORT_LABELS[effort] })),
+    ],
   });
   configOptions.push({
     id: "access_mode",
@@ -1935,7 +1948,7 @@ export function createAcpApp(
       const existingPending = pendingConfigChanges.get(sessionId);
       const currentModel = existingPending?.model ?? session.model;
       let nextModel: string | undefined;
-      let nextEffort: ReasoningEffort | undefined;
+      let nextEffort: ReasoningEffort | "default" | undefined;
       let nextFullAccess: boolean | undefined;
       let nextPlanMode: boolean | undefined;
       if (configId === "model") {
@@ -1953,6 +1966,11 @@ export function createAcpApp(
           );
         }
         nextModel = value;
+        const currentEffort = existingPending?.reasoningEffort ?? session.reasoningEffort;
+        if (value !== currentModel && currentEffort !== "default" &&
+            !availableReasoningEfforts(models, session, value).includes(currentEffort)) {
+          nextEffort = "default";
+        }
       } else if (configId === "reasoning_effort") {
         if (typeof value !== "string") {
           throw acp.RequestError.invalidParams(
@@ -1960,10 +1978,11 @@ export function createAcpApp(
             "Reasoning effort must be a string.",
           );
         }
-        const effort = parseReasoningEffort(value);
-        if (effort === undefined) {
+        const effort = value === "default" ? value : parseReasoningEffort(value);
+        const allowed = availableReasoningEfforts(models, session, currentModel);
+        if (effort === undefined || (effort !== "default" && !allowed.includes(effort))) {
           throw acp.RequestError.invalidParams(
-            { configId, value, allowedValues: [...REASONING_EFFORTS] },
+            { configId, value, allowedValues: ["default", ...allowed] },
             `Unsupported reasoning effort: ${value}`,
           );
         }
@@ -2003,7 +2022,8 @@ export function createAcpApp(
       if (nextModel !== undefined) {
         core.setSessionModel(session, nextModel);
         applyModelMetadata(session, session.config ?? config, models);
-      } else if (nextEffort !== undefined) {
+      }
+      if (nextEffort !== undefined) {
         session.reasoningEffort = nextEffort;
       } else if (nextPlanMode !== undefined) {
         session.planMode = nextPlanMode;
@@ -2067,7 +2087,9 @@ export function createAcpApp(
               applyModelMetadata(target, target.config ?? config, latestModels);
             }
             if (pending?.reasoningEffort !== undefined) {
-              target.reasoningEffort = pending.reasoningEffort;
+              const effort = pending.reasoningEffort;
+              target.reasoningEffort = effort === "default" || availableReasoningEfforts(latestModels, target, target.model).includes(effort)
+                ? effort : "default";
               changed = true;
             }
             if (pending?.planMode !== undefined) {

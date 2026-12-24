@@ -380,13 +380,24 @@ function isValidWireMessage(value: unknown): value is WireMessage {
   if (message.skillOutputLength !== undefined && (!Number.isSafeInteger(message.skillOutputLength) || (message.skillOutputLength as number) < 0)) return false;
   if (message.tool_call_id !== undefined && typeof message.tool_call_id !== "string") return false;
   if (message.reasoning_items !== undefined && !Array.isArray(message.reasoning_items)) return false;
+  if (message.chatContinuation !== undefined) {
+    const metadata = message.chatContinuation;
+    if (message.role !== "assistant" || metadata === null || typeof metadata !== "object" || Array.isArray(metadata)) return false;
+    const entry = metadata as Record<string, unknown>;
+    if (typeof entry.endpoint !== "string" || typeof entry.model !== "string" ||
+        (entry.reasoningContent !== undefined && typeof entry.reasoningContent !== "string") ||
+        (entry.googleThoughtSignature !== undefined && typeof entry.googleThoughtSignature !== "string") ||
+        (entry.reasoningDetails !== undefined && (!Array.isArray(entry.reasoningDetails) ||
+          !entry.reasoningDetails.every((detail: unknown) => detail !== null && typeof detail === "object" && !Array.isArray(detail))))) return false;
+  }
   if (message.tool_calls !== undefined && (!Array.isArray(message.tool_calls) || !message.tool_calls.every((call: unknown) => {
     if (call === null || typeof call !== "object" || Array.isArray(call)) return false;
     const entry = call as Record<string, unknown>;
     if (typeof entry.id !== "string" || entry.type !== "function" || entry.function === null ||
         typeof entry.function !== "object" || Array.isArray(entry.function)) return false;
     const fn = entry.function as Record<string, unknown>;
-    return typeof fn.name === "string" && typeof fn.arguments === "string";
+    return typeof fn.name === "string" && typeof fn.arguments === "string" &&
+      (entry.googleThoughtSignature === undefined || typeof entry.googleThoughtSignature === "string");
   }))) return false;
   return true;
 }

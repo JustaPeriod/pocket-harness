@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { HarnessCore } from "../dist/agent.js";
-import { ModelCatalog } from "../dist/catalog.js";
+import { applyModelMetadata, ModelCatalog } from "../dist/catalog.js";
 import { LlmError, extractMaxOutputLimit, isContextOverflowError, isOutputLimitError } from "../dist/llm.js";
 import { SessionStore } from "../dist/sessionStore.js";
 
@@ -60,6 +60,10 @@ test("catalog parsing reads optional max output limits from several shapes", asy
             compat: { supportsReasoningEffort: false },
             supported_endpoints: ["/chat/completions"],
           },
+          { id: "vllm", context_length: -1, max_model_len: 16384, modalities: { input: ["text", "image/png"] } },
+          { id: "llama", meta: { n_ctx: 4096 }, supports_images: false },
+          { id: "mistral", max_context_length: 32768 },
+          { id: "deepseek", input_modalities: ["text"], effort: { supported_levels: ["low", "high", "max"] } },
         ],
       }),
     );
@@ -85,6 +89,19 @@ test("catalog parsing reads optional max output limits from several shapes", asy
     assert.equal(byId.get("configured-model").contextLength, 131072);
     assert.deepEqual(byId.get("efforts-model").supportedEfforts, ["low", "high", "max"]);
     assert.deepEqual(byId.get("no-reasoning-model").supportedEfforts, ["off"]);
+    assert.equal(byId.get("vllm").contextLength, 16384);
+    assert.equal(byId.get("vllm").supportsImages, true);
+    assert.equal(byId.get("llama").contextLength, 4096);
+    assert.equal(byId.get("llama").supportsImages, false);
+    assert.equal(byId.get("mistral").contextLength, 32768);
+    assert.equal(byId.get("deepseek").supportsImages, false);
+    assert.deepEqual(byId.get("deepseek").supportedEfforts, ["low", "high", "max"]);
+    const resumed = { model: "efforts-model", reasoningEffort: "xhigh" };
+    applyModelMetadata(resumed, config, models);
+    assert.equal(resumed.reasoningEffort, "default");
+    resumed.model = "configured-model";
+    applyModelMetadata(resumed, config, models);
+    assert.equal(resumed.reasoningEffort, "default");
   } finally {
     for (const socket of sockets) socket.destroy();
     await new Promise((resolve) => server.close(resolve));

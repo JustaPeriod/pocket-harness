@@ -3507,6 +3507,9 @@ export function renderHtml(token: string): string {
     if (modelObj.maxTokensField === "max_tokens" || modelObj.maxTokensField === "max_completion_tokens") {
       meta.maxTokensField = modelObj.maxTokensField;
     }
+    if (modelObj.chatCompatibility && typeof modelObj.chatCompatibility === "object") {
+      meta.chatCompatibility = modelObj.chatCompatibility;
+    }
     if (modelObj.cost && typeof modelObj.cost === "object" && Object.keys(modelObj.cost).length > 0) {
       meta.cost = modelObj.cost;
     }

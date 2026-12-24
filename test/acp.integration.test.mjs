@@ -1819,7 +1819,7 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
     assert.equal(effortOption.currentValue, "high");
     assert.deepEqual(
       effortOption.options.map((option) => option.value),
-      ["off", "low", "medium", "high", "xhigh", "max"],
+      ["default", "low", "medium", "high", "xhigh", "max"],
     );
 
     const switchedModel = await client.request("session/set_config_option", {
@@ -2021,14 +2021,14 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
       ),
     );
 
-    const offEffort = await secondClient.request("session/set_config_option", {
+    const defaultEffort = await secondClient.request("session/set_config_option", {
       sessionId: newSession.sessionId,
       configId: "reasoning_effort",
-      value: "off",
+      value: "default",
     });
     assert.equal(
-      offEffort.configOptions.find((option) => option.id === "reasoning_effort").currentValue,
-      "off",
+      defaultEffort.configOptions.find((option) => option.id === "reasoning_effort").currentValue,
+      "default",
     );
 
     const afterLoadStart = secondClient.notifications.length;
@@ -3317,7 +3317,7 @@ test("ACP defers session config changes made during an active turn until the nex
       response.writeHead(200, { "Content-Type": "application/json" });
       response.end(JSON.stringify({
         data: [
-          { id: "model-a", name: "Model A", context_length: 65536, supported_endpoints: ["/chat/completions"] },
+          { id: "model-a", name: "Model A", context_length: 65536, supported_endpoints: ["/chat/completions"], supported_efforts: ["low"] },
           { id: "model-b", name: "Model B", context_length: 131072, supported_endpoints: ["/chat/completions"] },
         ],
       }));
@@ -3389,6 +3389,11 @@ test("ACP defers session config changes made during an active turn until the nex
     const saved = await new SessionStore(dataDir).loadAsync(sessionId);
     assert.equal(saved.model, "model-b");
     assert.equal(saved.reasoningEffort, "high");
+    await client.request("session/set_config_option", { sessionId, configId: "model", value: "model-a" });
+    const reselected = await client.request("session/set_config_option", { sessionId, configId: "model", value: "model-b" });
+    assert.equal(reselected.configOptions.find((entry) => entry.id === "reasoning_effort").currentValue, "default");
+    const updated = await new SessionStore(dataDir).loadAsync(sessionId);
+    assert.equal(updated.reasoningEffort, "default");
   } finally {
     await client.close();
     for (const socket of sockets) socket.destroy();

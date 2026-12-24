@@ -48,6 +48,26 @@ export function parseCompactionEffortSetting(value: unknown): CompactionEffortSe
 export type ApiStyle = "chat" | "responses";
 export type ChatMaxTokensField = "max_tokens" | "max_completion_tokens";
 
+export interface ChatModelCompatibility {
+  baseUrl: string;
+  reasoningField?: "reasoning_content" | "reasoning_details";
+  maxTokensField?: ChatMaxTokensField;
+  explicitCache?: boolean;
+}
+
+export function parseChatModelCompatibility(value: unknown): ChatModelCompatibility | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const entry = value as Record<string, unknown>;
+  if (typeof entry.baseUrl !== "string" || entry.baseUrl.length === 0) return undefined;
+  const { reasoningField, maxTokensField, explicitCache } = entry;
+  return {
+    baseUrl: entry.baseUrl,
+    ...(reasoningField === "reasoning_content" || reasoningField === "reasoning_details" ? { reasoningField } : {}),
+    ...(maxTokensField === "max_tokens" || maxTokensField === "max_completion_tokens" ? { maxTokensField } : {}),
+    ...(typeof explicitCache === "boolean" ? { explicitCache } : {}),
+  };
+}
+
 export function parseApiStyle(value: unknown): ApiStyle | undefined {
   if (typeof value !== "string") return undefined;
   const normalized = value.trim().toLowerCase();
@@ -78,6 +98,7 @@ export interface SavedModelMetadata {
   outputModalities?: string[];
   supportsImages?: boolean;
   maxTokensField?: ChatMaxTokensField;
+  chatCompatibility?: ChatModelCompatibility;
   cost?: SavedModelCost;
 }
 
@@ -118,6 +139,9 @@ export interface HarnessConfig {
   debug: boolean;
   sessionsLog: boolean;
   sessionId?: string;
+  /** Capability of the configured request model when discovered from its live catalog. */
+  requestSupportsImages?: boolean;
+  requestSupportedEfforts?: readonly ReasoningEffort[];
   logSessionId?: string;
   previousResponseId?: string;
   sendPromptCacheKey?: boolean;
@@ -476,11 +500,13 @@ function pickModelCatalog(
     if (typeof rec.supportsImages === "boolean") {
       meta.supportsImages = rec.supportsImages;
     } else if (meta.inputModalities) {
-      meta.supportsImages = meta.inputModalities.includes("image");
+      meta.supportsImages = meta.inputModalities.some((modality) => modality === "image" || modality.startsWith("image/"));
     }
     if (rec.maxTokensField === "max_tokens" || rec.maxTokensField === "max_completion_tokens") {
       meta.maxTokensField = rec.maxTokensField;
     }
+    const chatCompatibility = parseChatModelCompatibility(rec.chatCompatibility);
+    if (chatCompatibility !== undefined) meta.chatCompatibility = chatCompatibility;
     if (rec.cost !== null && typeof rec.cost === "object" && !Array.isArray(rec.cost)) {
       const c = rec.cost as Record<string, unknown>;
       const cost: SavedModelCost = {};
