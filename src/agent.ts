@@ -147,6 +147,7 @@ class MediaCompactionError extends Error {
 }
 
 const MAX_COMPACTION_OUTPUT_RETRIES = 2;
+const MAX_AUTOMATIC_COMPACTION_FAILURES = 2;
 const LIVE_OUTPUT_CHARS = 8_000;
 /** Far above what a command normally prints between two updates; bounds one that floods its output. */
 const LIVE_OUTPUT_DELTA_CHARS = 64_000;
@@ -174,6 +175,16 @@ interface PrecomputeInFlight {
   controller: AbortController;
   promise: Promise<string | undefined>;
   waiters: number;
+}
+
+interface AutomaticCompactionAttempt {
+  messages: readonly WireMessage[];
+  historySummary: string | undefined;
+  model: string;
+  effort: ReasoningEffort;
+  config: HarnessConfig;
+  failures: number;
+  mediaFailure?: MediaCompactionError;
 }
 
 export interface SessionCheckpoint {
@@ -273,6 +284,7 @@ export interface AgentSession {
   tokenEstimateRatio?: number;
   precomputedCompaction?: PrecomputedCompaction;
   precomputeInFlight?: PrecomputeInFlight;
+  automaticCompactionAttempts?: Map<number, AutomaticCompactionAttempt>;
   messages: WireMessage[];
   archivedMessages: WireMessage[];
   transcript: TranscriptEntry[];
@@ -2932,7 +2944,7 @@ export class HarnessCore {
       session.providerPromptMessageCount === undefined ||
       session.providerPromptMessageCount > session.messages.length
     ) {
-      return this.localContextTokens(session, tools);
+      return this.estimatedContextTokens(session, tools);
     }
     const tokenScale = session.tokenEstimateRatio ?? 1;
     let extra = 0;
@@ -2940,6 +2952,10 @@ export class HarnessCore {
       extra += estimateMessageTokens(session.messages[index]!, tokenScale);
     }
     return session.providerPromptTokens + extra;
+  }
+
+  private estimatedContextTokens(session: AgentSession, tools: readonly ToolDefinition[]): number {
+    return this.localContextTokens(session, tools) * Math.max(1, session.tokenEstimateRatio ?? 1);
   }
 
   private archivedMessageLimit(session?: AgentSession): number {
@@ -2971,7 +2987,12 @@ export class HarnessCore {
     signal: AbortSignal,
     requestConfig: HarnessConfig,
     instructions?: string,
-    options: { silent?: boolean; historySummary?: string } = {},
+    options: {
+      silent?: boolean;
+      historySummary?: string;
+      retryShorterTranscript?: boolean;
+      automaticAttempt?: AutomaticCompactionAttempt;
+    } = {},
   ): Promise<string> {
     const silent = options.silent === true;
     const priorSummary = Object.hasOwn(options, "historySummary")
@@ -3057,6 +3078,7 @@ export class HarnessCore {
         for (const [passIndex, attachment] of passes.entries()) {
           let attempt = 0;
           let transcriptTokenLimit: number | undefined;
+          let transcriptOverflow: unknown;
           while (true) {
             const transcript = selectCompactionTranscript(
               messagesToCompact,
@@ -3075,6 +3097,9 @@ export class HarnessCore {
                 throw new LlmError("The conversation is too large to summarize safely with this model.", {
                   code: "compaction_transcript_unavailable",
                 });
+              }
+              if (attachments.length === 0 && transcript.level === "omitted" && transcriptOverflow !== undefined) {
+                throw transcriptOverflow;
               }
               const compactionConfig: HarnessConfig = {
                 ...requestConfig,
@@ -3170,7 +3195,9 @@ export class HarnessCore {
               break;
             } catch (error) {
               if (signal.aborted) throw error;
-              if (attachments.length > 0 && isContextOverflowError(error) && transcript.level !== "omitted") {
+              if ((attachments.length > 0 || options.retryShorterTranscript === true) &&
+                  isContextOverflowError(error) && transcript.level !== "omitted") {
+                transcriptOverflow = error;
                 transcriptTokenLimit = Math.max(0, estimateTokens(transcript.text) - 1);
                 host.debug?.(`Compaction exceeded the context limit; retrying with a shorter transcript.`);
                 continue;
@@ -3239,6 +3266,17 @@ export class HarnessCore {
         }
         throw abortError();
       }
+      const mediaFailure = attachments.length > 0 ? new MediaCompactionError(error) : undefined;
+      if (options.automaticAttempt !== undefined &&
+          ((error instanceof LlmError && (error.code === "compaction_summary_truncated" ||
+            error.code === "compaction_transcript_unavailable")) ||
+            isContextOverflowError(error) || isOutputLimitError(error))) {
+        options.automaticAttempt.failures += 1;
+        options.automaticAttempt.mediaFailure = mediaFailure;
+        if (options.automaticAttempt.failures === MAX_AUTOMATIC_COMPACTION_FAILURES) {
+          host.debug?.("Skipping automatic compaction retries for this transcript after repeated context or output limit failures.");
+        }
+      }
       const message = errorMessage(error);
       if (!silent) {
         try {
@@ -3248,8 +3286,7 @@ export class HarnessCore {
           throw emitError;
         }
       }
-      if (attachments.length > 0) throw new MediaCompactionError(error);
-      throw error;
+      throw mediaFailure ?? error;
     }
   }
 
@@ -3298,6 +3335,7 @@ export class HarnessCore {
         signal,
         requestConfig,
         instructions,
+        { retryShorterTranscript: true },
       );
       throwIfAborted(signal);
       session.historySummary = summary;
@@ -3305,7 +3343,7 @@ export class HarnessCore {
       session.messages = kept;
       this.recordCompaction(session, "manual", toSummarize.length, kept);
       this.clearProviderMeasurement(session);
-      const usedAfterCompact = Math.max(0, Math.round(this.localContextTokens(session, tools)));
+      const usedAfterCompact = Math.max(0, Math.round(this.estimatedContextTokens(session, tools)));
       session.contextUsedTokens = usedAfterCompact;
       try {
         await this.persistSessionAsync(session, host);
@@ -3345,6 +3383,7 @@ export class HarnessCore {
   ): boolean {
     const protectTokens = options.protectTokens ?? PRUNE_PROTECT_TOKENS;
     const minSavings = options.minSavingsTokens ?? PRUNE_MIN_SAVING_TOKENS;
+    const tokenScale = Math.max(1, session.tokenEstimateRatio ?? 1);
     const protectedSkillCallIds = new Set<string>();
     for (const message of session.messages) {
       if (message.role !== "assistant" || message.tool_calls === undefined) continue;
@@ -3364,7 +3403,7 @@ export class HarnessCore {
         continue;
       }
       const content = wireContentText(message.content);
-      const tokens = estimateTokens(content);
+      const tokens = Math.ceil(estimateTokens(content) * tokenScale);
       if (protectedTokens < protectTokens) {
         protectedTokens += tokens;
         continue;
@@ -3378,7 +3417,7 @@ export class HarnessCore {
       session.providerPromptTokens !== undefined &&
       session.providerPromptMessageCount !== undefined &&
       session.providerPromptMessageCount <= session.messages.length;
-    let localEstimate = usingProviderEstimate ? this.localContextTokens(session, tools) : estimate;
+    let localEstimate = usingProviderEstimate ? this.estimatedContextTokens(session, tools) : estimate;
     for (const candidate of candidates) {
       if (estimate <= threshold) break;
       const message = candidate.message;
@@ -3386,9 +3425,9 @@ export class HarnessCore {
       if (isPrunedToolOutput(content)) {
         continue;
       }
-      const tokens = estimateTokens(content);
+      const tokens = Math.ceil(estimateTokens(content) * tokenScale);
       const placeholder = `[Earlier tool output omitted to fit context. Original length: ${content.length} chars (~${tokens} tokens).]`;
-      const saving = tokens - estimateTokens(placeholder);
+      const saving = tokens - Math.ceil(estimateTokens(placeholder) * tokenScale);
       if (saving < minSavings) continue;
       this.appendArchivedMessages(session, [message]);
       const { loadedInstructionPaths: _loadedInstructionPaths, skillOutputLength: _skillOutputLength, ...prunedMessage } = message;
@@ -4165,6 +4204,30 @@ export class HarnessCore {
     return true;
   }
 
+  private automaticCompactionAttempt(session: AgentSession, older: readonly WireMessage[]): AutomaticCompactionAttempt {
+    const attempts = (session.automaticCompactionAttempts ??= new Map());
+    const historySummary = session.historySummary;
+    const config = this.configForSession(session);
+    const existing = attempts.get(older.length);
+    if (existing !== undefined && existing.config === config && existing.model === session.model &&
+        existing.effort === session.reasoningEffort &&
+        this.precomputeMatches(session, existing.messages, existing.historySummary, older)) {
+      return existing;
+    }
+    const attempt: AutomaticCompactionAttempt = {
+      messages: older,
+      historySummary,
+      model: session.model,
+      effort: session.reasoningEffort,
+      config,
+      failures: 0,
+    };
+    attempts.set(older.length, attempt);
+    // Overflow recovery can try both the normal prefix and all completed turns.
+    if (attempts.size > 2) attempts.delete(attempts.keys().next().value!);
+    return attempt;
+  }
+
   private awaitPrecompute(
     session: AgentSession,
     inflight: PrecomputeInFlight,
@@ -4246,6 +4309,8 @@ export class HarnessCore {
     ) {
       return;
     }
+    const attempt = this.automaticCompactionAttempt(session, older);
+    if (attempt.failures >= MAX_AUTOMATIC_COMPACTION_FAILURES) return;
     this.resetPrecompute(session, true);
     const controller = new AbortController();
     const snapshot = [...older];
@@ -4266,7 +4331,7 @@ export class HarnessCore {
           controller.signal,
           requestConfig,
           undefined,
-          { silent: true, historySummary },
+          { silent: true, historySummary, automaticAttempt: attempt },
         );
         if (session.precomputeInFlight === state && session.deleted !== true && !controller.signal.aborted) {
           session.precomputedCompaction = {
@@ -4316,8 +4381,14 @@ export class HarnessCore {
       }
     }
     if (summary === undefined) {
+      const attempt = this.automaticCompactionAttempt(session, older);
+      if (attempt.failures >= MAX_AUTOMATIC_COMPACTION_FAILURES) {
+        // Keep media compaction fail-closed so recovery cannot prune attachment context.
+        if (attempt.mediaFailure !== undefined) throw attempt.mediaFailure;
+        return false;
+      }
       this.resetPrecompute(session, true);
-      summary = await this.runCompaction(session, older, host, signal, requestConfig);
+      summary = await this.runCompaction(session, older, host, signal, requestConfig, undefined, { automaticAttempt: attempt });
     } else {
       this.resetPrecompute(session, true);
       const compactionId = newId("compact");
@@ -4377,7 +4448,7 @@ export class HarnessCore {
       throw error;
     }
     let pruned = false;
-    if (this.localContextTokens(session, tools) > policy.threshold) {
+    if (this.currentContextTokens(session, tools) > policy.threshold) {
       const protectTokens = Math.min(
         PRUNE_PROTECT_TOKENS,
         Math.max(1_000, Math.floor(policy.windowSize * 0.05)),
@@ -4393,7 +4464,7 @@ export class HarnessCore {
     let usedAfterAutoCompact: number | undefined;
     if (compacted || pruned) {
       this.clearProviderMeasurement(session);
-      usedAfterAutoCompact = Math.max(0, Math.round(this.localContextTokens(session, tools)));
+      usedAfterAutoCompact = Math.max(0, Math.round(this.estimatedContextTokens(session, tools)));
       session.contextUsedTokens = usedAfterAutoCompact;
       try {
         await this.persistSessionAsync(session, host);
@@ -4445,7 +4516,7 @@ export class HarnessCore {
     }
 
     if (signal.aborted) await abortRecovery(abortError());
-    if (!changed || this.localContextTokens(session, tools) > targetTokens) {
+    if (!changed || this.estimatedContextTokens(session, tools) > targetTokens) {
       const protectTokens = Math.min(
         PRUNE_PROTECT_TOKENS,
         Math.max(1_000, Math.floor(policy.windowSize * 0.03)),
@@ -4463,7 +4534,7 @@ export class HarnessCore {
       }
     }
 
-    if (!changed || this.localContextTokens(session, tools) > targetTokens) {
+    if (!changed || this.estimatedContextTokens(session, tools) > targetTokens) {
       try {
         const compacted = await this.compactOlderCompletedTurns(
           session,
@@ -4482,7 +4553,7 @@ export class HarnessCore {
     }
 
     if (signal.aborted) await abortRecovery(abortError());
-    if (!changed || this.localContextTokens(session, tools) > targetTokens) {
+    if (!changed || this.estimatedContextTokens(session, tools) > targetTokens) {
       const lastUserIndex = session.messages.findLastIndex(
         (message) => message.role === "user" && message.origin !== "tool",
       );
@@ -4515,7 +4586,7 @@ export class HarnessCore {
     let usedAfterRecovery: number | undefined;
     if (changed) {
       this.clearProviderMeasurement(session);
-      usedAfterRecovery = Math.max(0, Math.round(this.localContextTokens(session, tools)));
+      usedAfterRecovery = Math.max(0, Math.round(this.estimatedContextTokens(session, tools)));
       session.contextUsedTokens = usedAfterRecovery;
       try {
         await this.persistSessionAsync(session, host);
@@ -4529,7 +4600,7 @@ export class HarnessCore {
       await this.emitUsage(host, session, usedAfterRecovery!);
       if (!signal.aborted) this.maybeSchedulePrecompute(session, host, requestConfig, tools);
     }
-    return changed && this.localContextTokens(session, tools) < policy.windowSize;
+    return changed && this.estimatedContextTokens(session, tools) < policy.windowSize;
   }
 
   private async requestToolPermission(

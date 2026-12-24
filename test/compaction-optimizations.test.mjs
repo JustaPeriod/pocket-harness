@@ -28,15 +28,6 @@ function lastUserText(body) {
   return "";
 }
 
-function hasToolResultAfterLastUser(body) {
-  for (let index = body.messages.length - 1; index >= 0; index--) {
-    const message = body.messages[index];
-    if (message.role === "user") return false;
-    if (message.role === "tool") return true;
-  }
-  return false;
-}
-
 function makeConfig(baseUrl, dataDir, overrides = {}) {
   return {
     baseUrl,
@@ -548,19 +539,21 @@ test("media compaction cancellation respects the commit boundary across compacti
   }
 });
 
-test("media compaction retries context overflow with a shorter transcript and preserves the prior summary", async () => {
+test("manual compaction retries context overflow for text and media without losing history on failure", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-context-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-context-data-"));
   const calls = [];
   const sockets = new Set();
   let alwaysOverflow = false;
   let overflowText = false;
+  let overflowOnMarker = false;
   const server = http.createServer(async (request, response) => {
     const body = await readRequestBody(request);
     calls.push(body);
     const content = body.messages.at(-1).content;
     const media = Array.isArray(content);
-    if ((!media && overflowText) || (media && (alwaysOverflow || content[0].text.includes("OVERFLOWING_MIDDLE")))) {
+    if ((!media && (overflowText || (overflowOnMarker && content.includes("OVERFLOWING_MIDDLE")))) ||
+        (media && (alwaysOverflow || content[0].text.includes("OVERFLOWING_MIDDLE")))) {
       response.writeHead(400, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ error: { code: "context_length_exceeded", message: "maximum context length exceeded" } }));
       return;
@@ -608,6 +601,87 @@ test("media compaction retries context overflow with a shorter transcript and pr
     await assert.rejects(core.prompt(failingTextSession, { text: "/compact" }, host, signal), /too large to summarize safely/);
     assert.deepEqual(failingTextSession.messages, original);
     assert.equal(failingTextSession.historySummary, undefined);
+
+    const textSession = await core.newSession(workspace);
+    const textHistory = [{ role: "user", content: "My goal" }, ...original.slice(1)];
+    textSession.messages = structuredClone(textHistory);
+    overflowText = false;
+    overflowOnMarker = true;
+    calls.length = 0;
+    assert.equal(await core.prompt(textSession, { text: "/compact" }, host, signal), "end_turn");
+    assert.equal(calls.length, 2);
+    assert.match(calls[0].messages.at(-1).content, /OVERFLOWING_MIDDLE/);
+    assert.doesNotMatch(calls[1].messages.at(-1).content, /OVERFLOWING_MIDDLE/);
+    assert.match(calls[1].messages.at(-1).content, /My goal/);
+    assert.match(textSession.historySummary, /BASE SUMMARY/);
+
+    const fullSession = await core.newSession(workspace);
+    fullSession.messages = structuredClone(textHistory);
+    overflowText = true;
+    calls.length = 0;
+    await assert.rejects(core.prompt(fullSession, { text: "/compact" }, host, signal), /context length exceeded/);
+    assert.ok(calls.length > 1);
+    assert.ok(calls.every((call) => !call.messages.at(-1).content.includes("Earlier conversation omitted")));
+    assert.deepEqual(fullSession.messages, textHistory);
+    assert.equal(fullSession.historySummary, undefined);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("continue recovers from context overflow using the token ratio learned from the provider", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-overflow-ratio-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-overflow-ratio-data-"));
+  const continueCalls = [];
+  const sockets = new Set();
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    const seed = lastUserText(body) === "Seed";
+    if (body.tools !== undefined && !seed) continueCalls.push(body);
+    const hasPrunedOutput = body.messages.some((message) =>
+      message.role === "tool" && message.content.startsWith("[Earlier tool output omitted"));
+    if (!seed && !hasPrunedOutput) {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { code: "context_length_exceeded", message: "maximum context length exceeded" } }));
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ delta: { content: seed ? "Seeded" : "Recovered" }, finish_reason: "stop" }] }));
+    if (seed) response.write(sse({ choices: [], usage: { prompt_tokens: 40_000, completion_tokens: 1 } }));
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, {
+      contextWindow: 50_000, autoCompact: false, keepRecentTokens: 45_000, requestRetries: 0,
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = await core.newSession(workspace);
+    const host = { emit: async () => {}, requestPermission: async () => "allow" };
+    const signal = new AbortController().signal;
+    assert.equal(await core.prompt(session, { text: "Seed" }, host, signal), "end_turn");
+    assert.ok(session.tokenEstimateRatio > 1);
+    session.messages.push({ role: "user", content: "Read these logs" });
+    const toolOutputs = ["older log\n", "middle log\n", "latest log\n"].map((line) => line.repeat(1_250));
+    for (const [index, content] of toolOutputs.entries()) {
+      const id = `call_log_${index}`;
+      session.messages.push(
+        { role: "assistant", content: null, tool_calls: [{ id, type: "function", function: { name: "read_file", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: id, content },
+      );
+    }
+    session.messages.push({ role: "assistant", content: "Read the logs" });
+
+    assert.equal(await core.prompt(session, { text: "Continue" }, host, signal), "end_turn");
+    assert.equal(continueCalls.length, 2);
+    assert.ok(continueCalls[0].messages.some((message) => message.content === toolOutputs[1]));
+    assert.ok(continueCalls[1].messages.some((message) => message.role === "tool" && message.content.startsWith("[Earlier tool output omitted")));
+    assert.ok(continueCalls[1].messages.some((message) => message.content === toolOutputs[2]));
+    assert.ok(session.archivedMessages.some((message) => message.content === toolOutputs[1]));
   } finally {
     for (const socket of sockets) socket.destroy();
     await new Promise((resolve) => server.close(resolve));
@@ -674,7 +748,7 @@ test("automatic compaction keeps the active request when a tool returns an image
   }
 });
 
-async function startPrecomputeModel() {
+async function startPrecomputeModel({ truncateSummaries = false, toolSteps = 1 } = {}) {
   const sockets = new Set();
   const mainCalls = [];
   const summarizerCalls = [];
@@ -686,7 +760,7 @@ async function startPrecomputeModel() {
       response.write(
         sse({ choices: [{ index: 0, delta: { content: "PRECOMPUTED SUMMARY" } }] }),
       );
-      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: truncateSummaries ? "length" : "stop" }] }));
       response.write(
         sse({ choices: [], usage: { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25 } }),
       );
@@ -705,7 +779,9 @@ async function startPrecomputeModel() {
       response.end("data: [DONE]\n\n");
       return;
     }
-    if (!hasToolResultAfterLastUser(body)) {
+    const lastUserIndex = body.messages.findLastIndex((message) => message.role === "user");
+    const completedTools = body.messages.slice(lastUserIndex + 1).filter((message) => message.role === "tool").length;
+    if (completedTools < toolSteps) {
       response.write(
         sse({
           choices: [
@@ -715,7 +791,7 @@ async function startPrecomputeModel() {
                 tool_calls: [
                   {
                     index: 0,
-                    id: "call_read_big",
+                  id: completedTools === 0 ? "call_read_big" : `call_read_big_${completedTools}`,
                     type: "function",
                     function: {
                       name: "read_file",
@@ -812,6 +888,82 @@ test("background summary precompute runs below the threshold and is applied with
     );
     assert.ok(completedToolCall);
     assert.ok(growEvents.indexOf(compactionStarts[0]) > growEvents.indexOf(completedToolCall));
+  } finally {
+    await model.close();
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("background and foreground share a retry limit for an unchanged truncated summary", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-compact-retry-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-compact-retry-data-"));
+  const model = await startPrecomputeModel({ truncateSummaries: true, toolSteps: 5 });
+  try {
+    fs.writeFileSync(path.join(workspace, "big.txt"), "a".repeat(4_000));
+    const config = makeConfig(model.baseUrl, dataDir, { keepRecentTokens: 0, requestRetries: 0 });
+    const core = new HarnessCore(config, new SessionStore(dataDir));
+    const session = await core.newSession(workspace);
+    const events = [];
+    const debug = [];
+    const host = {
+      emit: async (event) => { events.push(event); },
+      requestPermission: async () => "allow",
+      debug: (message) => { debug.push(message); },
+    };
+    const signal = new AbortController().signal;
+    assert.equal(await core.prompt(session, { text: "Seed" }, host, signal), "end_turn");
+    assert.equal(await core.prompt(session, { text: "Grow" }, host, signal), "end_turn");
+    assert.equal(model.mainCalls.filter((call) => lastUserText(call) === "Grow").length, 6);
+    assert.equal(model.summarizerCalls.length, 2);
+    assert.deepEqual(model.summarizerCalls[0], model.summarizerCalls[1]);
+    assert.ok(debug.some((message) => message.includes("Background compaction precompute failed")));
+    assert.equal(events.filter((event) => event.type === "compaction_failed").length, 1);
+    assert.equal(session.historySummary, undefined);
+
+    await assert.rejects(core.prompt(session, { text: "/compact" }, host, signal), /summary was truncated/);
+    assert.equal(model.summarizerCalls.length, 3);
+  } finally {
+    await model.close();
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("the shared retry limit stops repeating a media summary and preserves its attachments", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-retry-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-retry-data-"));
+  const model = await startPrecomputeModel({ truncateSummaries: true });
+  try {
+    const config = makeConfig(model.baseUrl, dataDir, { keepRecentTokens: 0, requestRetries: 0 });
+    const core = new HarnessCore(config, new SessionStore(dataDir));
+    const session = await core.newSession(workspace);
+    session.messages.push(
+      { role: "user", content: [{ type: "text", text: "Review my report" },
+        { type: "file", mimeType: "application/pdf", filename: "report.pdf", uri: "file:///report.pdf", data: "AQID" }] },
+      { role: "assistant", content: "The report is ready." },
+      { role: "user", content: "Continue" },
+    );
+    const original = structuredClone(session.messages);
+    session.providerPromptTokens = 46_000;
+    session.providerPromptMessageCount = session.messages.length;
+    const host = { emit: async () => {}, requestPermission: async () => "allow" };
+    const signal = new AbortController().signal;
+
+    core.maybeSchedulePrecompute(session, host, config, []);
+    assert.ok(session.precomputeInFlight);
+    await session.precomputeInFlight.promise;
+    assert.equal(model.summarizerCalls.length, 1);
+    await assert.rejects(core.compactOlderCompletedTurns(session, 0, host, signal, config), /summary was truncated/);
+    assert.equal(model.summarizerCalls.length, 2);
+
+    core.maybeSchedulePrecompute(session, host, config, []);
+    assert.equal(session.precomputeInFlight, undefined);
+    await assert.rejects(core.compactOlderCompletedTurns(session, 0, host, signal, config), { name: "MediaCompactionError" });
+    assert.equal(model.summarizerCalls.length, 2);
+    assert.deepEqual(session.messages, original);
+    assert.deepEqual(session.archivedMessages, []);
+    assert.equal(session.historySummary, undefined);
   } finally {
     await model.close();
     fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
