@@ -1,12 +1,14 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import { homedir } from "node:os";
 import * as NodePath from "node:path";
 import { Readable, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 
 import { HarnessCore, HarnessError, type AgentSession } from "./agent.js";
 import { ModelCatalog, STARTUP_CATALOG_GRACE_MS, applyModelMetadata, type CatalogModel } from "./catalog.js";
+import { modelReasoningOptions } from "./providerProfile.js";
 import {
   REASONING_EFFORTS,
   parseReasoningEffort,
@@ -474,6 +476,7 @@ export function makeAcpHost(
             kind: event.kind,
             status: "pending",
             rawInput: event.rawInput,
+            ...(event.content === undefined ? {} : { content: asToolContent(event.content) }),
             ...(event.locations === undefined ? {} : { locations: asLocations(event.locations) }),
           });
           return;
@@ -604,6 +607,7 @@ export function makeAcpHost(
               kind: request.kind,
               status: "pending",
               rawInput: request.rawInput,
+              ...(request.content === undefined ? {} : { content: asToolContent(request.content) }),
               ...(request.locations === undefined
                 ? {}
                 : { locations: asLocations(request.locations) }),
@@ -805,10 +809,22 @@ function modelSelectOptions(
 }
 
 interface PendingConfigChanges {
+  planMode?: boolean;
   model?: string;
-  reasoningEffort?: ReasoningEffort;
+  reasoningEffort?: ReasoningEffort | "default";
   fullAccess?: boolean;
   models: readonly CatalogModel[];
+}
+
+function availableReasoningEfforts(
+  models: readonly CatalogModel[],
+  session: AgentSession,
+  model: string,
+): readonly ReasoningEffort[] {
+  const metadata = models.find((entry) => entry.id === model);
+  const sessionConfig = session.config;
+  if (sessionConfig === undefined) return metadata?.supportedEfforts ?? REASONING_EFFORTS;
+  return modelReasoningOptions(sessionConfig, model, metadata);
 }
 
 function configOptionsForSession(
@@ -818,6 +834,7 @@ function configOptionsForSession(
 ): acp.SessionConfigOption[] {
   const effectiveModel = pending?.model ?? session.model;
   const effectiveEffort = pending?.reasoningEffort ?? session.reasoningEffort;
+  const effortOptions = availableReasoningEfforts(models, session, effectiveModel);
   const effectiveFullAccess = pending?.fullAccess ?? (session.fullAccess === true);
   const configOptions: acp.SessionConfigOption[] = [];
   const modelOptions = modelSelectOptions(models, effectiveModel);
@@ -836,11 +853,11 @@ function configOptionsForSession(
     name: "Reasoning effort",
     category: "thought_level",
     type: "select",
-    currentValue: effectiveEffort,
-    options: REASONING_EFFORTS.map((effort) => ({
-      value: effort,
-      name: EFFORT_LABELS[effort],
-    })),
+    currentValue: effectiveEffort !== "default" && effortOptions.includes(effectiveEffort) ? effectiveEffort : "default",
+    options: [
+      { value: "default", name: "Provider default" },
+      ...effortOptions.map((effort) => ({ value: effort, name: EFFORT_LABELS[effort] })),
+    ],
   });
   configOptions.push({
     id: "access_mode",
@@ -851,6 +868,17 @@ function configOptionsForSession(
     options: [
       { value: "default", name: "Workspace (ask permission)" },
       { value: "full_access", name: "Full access" },
+    ],
+  });
+  configOptions.push({
+    id: "collaboration_mode",
+    category: "collaboration_mode",
+    name: "Interaction mode",
+    type: "select",
+    currentValue: (pending?.planMode ?? session.planMode) ? "plan" : "build",
+    options: [
+      { value: "build", name: "Build" },
+      { value: "plan", name: "Plan (read only)" },
     ],
   });
   return configOptions;
@@ -1263,13 +1291,18 @@ export function createAcpApp(
     });
   };
 
-  const pendingMcpRetries = new WeakMap<AgentSession, McpServerSpec[]>();
+  const mcpConnections = new Map<string, AbortController>();
+  const mcpNotices = new WeakMap<AgentSession, Map<McpServerSpec, string>>();
+
+  const closeMcp = (id: string): void => {
+    mcpConnections.get(id)?.abort();
+    mcpConnections.delete(id);
+    mcpManager.closeSession(id);
+  };
 
   const buildMcpConnectOptions = (
     session: AgentSession,
     client: acp.AgentContext,
-    onFailure: (name: string, index?: number) => void,
-    timeoutMs?: number,
   ) => {
     const roots: McpRoot[] = session.workspace.roots.map((root) => ({
       uri: pathToFileURL(root).href,
@@ -1279,14 +1312,12 @@ export function createAcpApp(
       elicitation: clientSupportsElicitationForm,
       elicitationUrl: clientSupportsElicitationUrl,
       roots,
-      ...(timeoutMs === undefined ? {} : { timeoutMs }),
       acpTransport: {
         request: (method: string, params: unknown, signal: AbortSignal) =>
           measureAcp(config, `MCP request session=${session.id} method=${method}`, () => client.request(method, params, { cancellationSignal: signal, stopWaitingOnCancel: true })),
         notify: (method: string, params: unknown) => client.notify(method, params),
         allowLegacyT3: clientIsLegacyT3,
       },
-      onConnectionFailure: onFailure,
       sampling: (request: Parameters<typeof core.sampleMcp>[1], signal: AbortSignal, callerSessionId?: string) => {
         const activePrompt = activePrompts.get(session.id);
         return core.sampleMcp(session, request, signal, async (result, meta) => {
@@ -1317,71 +1348,78 @@ export function createAcpApp(
     session: AgentSession,
     rawServers: readonly acp.McpServer[] | null | undefined,
     client: acp.AgentContext,
-    connectionId = session.id,
   ): Promise<void> => {
     const servers = mcpServerSpecs(rawServers);
-    const failedIndices = new Set<number>();
-    session.mcpTools = await mcpManager.connectSession(
-      connectionId,
-      servers,
-      session.workspace.cwd,
-      buildMcpConnectOptions(session, client, (_name, index) => {
-        if (index !== undefined) failedIndices.add(index);
-      }),
-    );
-    const failedSpecs = servers.filter((_spec, index) => failedIndices.has(index));
-    if (failedSpecs.length > 0) {
-      pendingMcpRetries.set(session, failedSpecs);
-      debugLog(
-        config,
-        `MCP server(s) unavailable for session ${session.id}: ${failedSpecs.map((spec) => spec.name).join(", ")}. Continuing with healthy servers.`,
-      );
-    } else {
-      pendingMcpRetries.delete(session);
-    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    const notices = new Map<McpServerSpec, string>();
+    mcpNotices.set(session, notices);
+    const options = buildMcpConnectOptions(session, client);
+    // Register the session before launching independent handshakes. Closing or
+    // replacing it aborts unfinished handshakes as well as scheduled retries.
+    closeMcp(session.id);
+    mcpConnections.set(session.id, controller);
+    await mcpManager.connectSession(session.id, [], session.workspace.cwd, options);
+    if (signal.aborted || servers.length === 0) return;
+
+    const connect = async (spec: McpServerSpec, attempt = 0): Promise<void> => {
+      if (signal.aborted) return;
+      let failure: string | undefined;
+      try {
+        const bindings = await mcpManager.connectAdditionalServers(
+          session.id, [spec], session.workspace.cwd, {
+            ...options,
+            timeoutMs: attempt === 0 ? 30_000 : 3_000,
+            onConnectionFailure: (_name, _index, reason) => { failure = reason; },
+          }, signal,
+        );
+        if (signal.aborted || bindings === undefined) return;
+        if (failure === undefined) {
+          notices.delete(spec);
+          options.onToolsChanged(bindings);
+          return;
+        }
+      } catch (error) {
+        if (signal.aborted) return;
+        failure = errorMessage(error);
+      }
+      if (attempt === 0) {
+        const notice = `MCP notice: Could not connect to ${spec.name}: ${failure}. Retrying in the background.\n\n`;
+        if (activePrompts.get(session.id)?.session === session) {
+          void sendMcpNotice(session, client, notice);
+        } else {
+          notices.set(spec, notice);
+        }
+      }
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", cancel);
+        void connect(spec, attempt + 1);
+      }, Math.min(60_000, 5_000 * 2 ** attempt));
+      timer.unref();
+      const cancel = () => clearTimeout(timer);
+      signal.addEventListener("abort", cancel, { once: true });
+    };
+
+    // Give local tools a short startup window for the first model request.
+    // Prompts never wait for handshakes or retries.
+    await Promise.race([
+      Promise.all(servers.map((spec) => connect(spec))),
+      new Promise<void>((resolve) => setTimeout(resolve, 300).unref()),
+    ]);
   };
 
-  const retryMissingMcpForSession = async (
-    session: AgentSession,
-    client: acp.AgentContext,
-    signal: AbortSignal,
-  ): Promise<void> => {
-    const failedSpecs = pendingMcpRetries.get(session);
-    if (failedSpecs === undefined || failedSpecs.length === 0) return;
-    const stillFailedIndices = new Set<number>();
-    const updatedBindings = await mcpManager.connectAdditionalServers(
-      session.id,
-      failedSpecs,
-      session.workspace.cwd,
-      buildMcpConnectOptions(session, client, (_name, index) => {
-        if (index !== undefined) stillFailedIndices.add(index);
-      }, 3_000),
-      signal,
-    );
-    if (signal.aborted) return;
-    if (updatedBindings !== undefined) {
-      session.mcpTools = updatedBindings;
-      core.rebindPluginTools(session);
-    }
-    const stillFailedSpecs = failedSpecs.filter((_spec, index) => stillFailedIndices.has(index));
-    if (stillFailedSpecs.length > 0) {
-      pendingMcpRetries.set(session, stillFailedSpecs);
-      const names = [...new Set(stillFailedSpecs.map((spec) => spec.name))];
-      const noticeId = `mcp_notice_${NodeCrypto.randomUUID()}`;
-      const noticeText = `MCP notice: Could not connect to ${names.join(", ")}. Continuing without their tools.\n\n`;
+  const sendMcpNotice = async (session: AgentSession, client: acp.AgentContext, text: string): Promise<void> => {
+    try {
       await client.notify("session/update", {
         sessionId: session.id,
         update: {
           sessionUpdate: "agent_message_chunk",
-          messageId: noticeId,
-          content: {
-            type: "text",
-            text: noticeText,
-          },
+          messageId: `mcp_notice_${NodeCrypto.randomUUID()}`,
+          content: { type: "text", text },
         },
       });
-    } else {
-      pendingMcpRetries.delete(session);
+    } catch (error) {
+      debugLog(config, `Could not send MCP notice: ${errorMessage(error)}`);
     }
   };
 
@@ -1454,7 +1492,7 @@ export function createAcpApp(
     sessions.delete(sessionId);
     mcpActiveSessions.delete(sessionId);
     cursorDeliveries.delete(sessionId);
-    mcpManager.closeSession(sessionId);
+    closeMcp(sessionId);
     store.releaseSessionSnapshots(sessionId);
     return wasVisible;
   };
@@ -1496,15 +1534,8 @@ export function createAcpApp(
   };
 
   const replaceSession = async (session: AgentSession, servers: readonly acp.McpServer[] | null | undefined, client: acp.AgentContext): Promise<void> => {
-    const stagedId = `staged:${NodeCrypto.randomUUID()}`;
-    try {
-      await connectMcpForSession(session, servers, client, stagedId);
-      await core.persistSessionAsync(session);
-      mcpManager.replaceSession(stagedId, session.id);
-    } catch (error) {
-      mcpManager.closeSession(stagedId);
-      throw error;
-    }
+    await core.persistSessionAsync(session);
+    await connectMcpForSession(session, servers, client);
     const existing = sessions.get(session.id);
     if (existing !== undefined) core.cancelBackgroundWork(existing);
     const wasVisible = cancelSuggestions(session.id);
@@ -1699,7 +1730,7 @@ export function createAcpApp(
         }
       } catch (error) {
         void modelsPromise.catch(() => []);
-        mcpManager.closeSession(session.id);
+        closeMcp(session.id);
         await store.deleteAsync(session.id);
         throw toInternalError(error);
       }
@@ -1917,8 +1948,9 @@ export function createAcpApp(
       const existingPending = pendingConfigChanges.get(sessionId);
       const currentModel = existingPending?.model ?? session.model;
       let nextModel: string | undefined;
-      let nextEffort: ReasoningEffort | undefined;
+      let nextEffort: ReasoningEffort | "default" | undefined;
       let nextFullAccess: boolean | undefined;
+      let nextPlanMode: boolean | undefined;
       if (configId === "model") {
         if (typeof value !== "string" || value.trim().length === 0) {
           throw acp.RequestError.invalidParams(
@@ -1934,6 +1966,11 @@ export function createAcpApp(
           );
         }
         nextModel = value;
+        const currentEffort = existingPending?.reasoningEffort ?? session.reasoningEffort;
+        if (value !== currentModel && currentEffort !== "default" &&
+            !availableReasoningEfforts(models, session, value).includes(currentEffort)) {
+          nextEffort = "default";
+        }
       } else if (configId === "reasoning_effort") {
         if (typeof value !== "string") {
           throw acp.RequestError.invalidParams(
@@ -1941,14 +1978,20 @@ export function createAcpApp(
             "Reasoning effort must be a string.",
           );
         }
-        const effort = parseReasoningEffort(value);
-        if (effort === undefined) {
+        const effort = value === "default" ? value : parseReasoningEffort(value);
+        const allowed = availableReasoningEfforts(models, session, currentModel);
+        if (effort === undefined || (effort !== "default" && !allowed.includes(effort))) {
           throw acp.RequestError.invalidParams(
-            { configId, value, allowedValues: [...REASONING_EFFORTS] },
+            { configId, value, allowedValues: ["default", ...allowed] },
             `Unsupported reasoning effort: ${value}`,
           );
         }
         nextEffort = effort;
+      } else if (configId === "collaboration_mode") {
+        if (value !== "build" && value !== "plan") {
+          throw acp.RequestError.invalidParams({ configId, value }, "Expected build or plan.");
+        }
+        nextPlanMode = value === "plan";
       } else if (configId === "access_mode") {
         if (value !== "default" && value !== "full_access") {
           throw acp.RequestError.invalidParams(
@@ -1969,6 +2012,7 @@ export function createAcpApp(
           models,
           ...(nextModel === undefined ? {} : { model: nextModel }),
           ...(nextEffort === undefined ? {} : { reasoningEffort: nextEffort }),
+          ...(nextPlanMode === undefined ? {} : { planMode: nextPlanMode }),
           ...(nextFullAccess === undefined ? {} : { fullAccess: nextFullAccess }),
         };
         pendingConfigChanges.set(sessionId, pending);
@@ -1978,8 +2022,11 @@ export function createAcpApp(
       if (nextModel !== undefined) {
         core.setSessionModel(session, nextModel);
         applyModelMetadata(session, session.config ?? config, models);
-      } else if (nextEffort !== undefined) {
+      }
+      if (nextEffort !== undefined) {
         session.reasoningEffort = nextEffort;
+      } else if (nextPlanMode !== undefined) {
+        session.planMode = nextPlanMode;
       } else if (nextFullAccess !== undefined) {
         core.setSessionFullAccess(session, nextFullAccess);
       }
@@ -2040,7 +2087,13 @@ export function createAcpApp(
               applyModelMetadata(target, target.config ?? config, latestModels);
             }
             if (pending?.reasoningEffort !== undefined) {
-              target.reasoningEffort = pending.reasoningEffort;
+              const effort = pending.reasoningEffort;
+              target.reasoningEffort = effort === "default" || availableReasoningEfforts(latestModels, target, target.model).includes(effort)
+                ? effort : "default";
+              changed = true;
+            }
+            if (pending?.planMode !== undefined) {
+              target.planMode = pending.planMode;
               changed = true;
             }
             if (pending?.fullAccess !== undefined) {
@@ -2092,6 +2145,11 @@ export function createAcpApp(
           });
         }
         content = promptToContent(prompt, (session.config ?? config).apiStyle);
+        // T3 can prepend app context and append runtime instructions as separate blocks.
+        if (clientIsLegacyT3) {
+          const request = prompt.find((block) => block.type === "text" && block.text.trimStart().startsWith("<t3_code_instructions>"));
+          if (request?.type === "text") content.wrappedRequestText = request.text;
+        }
       } catch (error) {
         context.signal.removeEventListener("abort", abortFromRequest);
         if (startingPrompts.get(sessionId) === controller) {
@@ -2128,7 +2186,17 @@ export function createAcpApp(
             onTurnUsage: recordTurnUsage,
           }, session);
         timingHost = host;
-        await retryMissingMcpForSession(session, context.client, controller.signal);
+        session.waitForTurnWork = true;
+        if (clientIsLegacyT3) {
+          const home = process.env.T3CODE_HOME?.trim() || NodePath.join(homedir(), ".t3");
+          session.workspace.t3AttachmentsDir = NodePath.resolve(home, "userdata", "attachments");
+        }
+        const notices = mcpNotices.get(session);
+        if (notices !== undefined && notices.size > 0) {
+          const text = [...notices.values()].join("");
+          notices.clear();
+          await sendMcpNotice(session, context.client, text);
+        }
         if (controller.signal.aborted) {
           promptActive = false;
           const usage = toPromptResponseUsage(turnUsage);
@@ -2260,7 +2328,7 @@ export function createAcpApp(
       sessions.delete(sessionId);
       mcpActiveSessions.delete(sessionId);
       cursorDeliveries.delete(sessionId);
-      mcpManager.closeSession(sessionId);
+      closeMcp(sessionId);
       try {
         await store.deleteSubagentSessionsAsync(sessionId);
         await store.deleteAsync(sessionId);
@@ -2542,7 +2610,7 @@ export function createAcpApp(
         }
       } catch (error) {
         void modelsPromise.catch(() => []);
-        mcpManager.closeSession(forked.id);
+        closeMcp(forked.id);
         await store.deleteAsync(forked.id);
         throw error;
       }
@@ -2576,6 +2644,7 @@ export function createAcpApp(
       sessionModels.clear();
       cursorDeliveries.clear();
       mcpActiveSessions.clear();
+      for (const id of mcpConnections.keys()) closeMcp(id);
       mcpManager.closeAll();
     },
   };

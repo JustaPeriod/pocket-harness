@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import vm from "node:vm";
 
 import {
   DEFAULT_SEARCH_TIME_BUDGET_MS,
@@ -1617,6 +1618,39 @@ test("glob supports directory matching (type), modification time filtering/sorti
   }
 });
 
+test("search_files restarts edited files when resuming either kind of line cursor", async () => {
+  const root = tempDir("search-cursor-edited");
+  try {
+    const context = makeContext(root);
+    const file = "matches.txt";
+    const body = Array.from({ length: 40 }, (_, index) => `match_${index}\n`).join("");
+    for (const args of [{ path: file, max_results: 15 }, { path: ".", max_results: 50 }]) {
+      writeFile(root, file, body);
+      const query = { pattern: "match_", literal: true, context_lines: 0, ...args };
+      const first = await executeTool("search_files", query, context);
+      assert.ok(first.rawOutput.cursor);
+      const filePath = path.join(root, file);
+      const { mtime } = fs.statSync(filePath);
+      // Keep the file size unchanged and make the mtime change independent of clock resolution.
+      writeFile(root, file, body.replace("match_0", "match_A"));
+      fs.utimesSync(filePath, mtime, new Date(mtime.getTime() + 2000));
+      const second = await executeTool("search_files", { ...query, cursor: first.rawOutput.cursor }, context);
+      assert.equal(second.isError, false, second.output);
+      assert.match(second.output, /^1: match_A$/m);
+    }
+
+    writeFile(root, file, body);
+    const query = { pattern: "match_", path: file, literal: true, max_results: 15, context_lines: 0 };
+    const first = await executeTool("search_files", query, context);
+    writeFile(root, file, body.split("\n").slice(15).join("\n"));
+    const second = await executeTool("search_files", { ...query, cursor: first.rawOutput.cursor }, context);
+    assert.match(second.output, /^1: match_15$/m);
+    assert.equal(second.rawOutput.matches, 15);
+  } finally {
+    removeDir(root);
+  }
+});
+
 test("search_files whole-file regex pre-check handles quantifiers, anchors, CRLF, and disables pre-check for negative lookarounds", async () => {
   const root = tempDir("search-regex-precheck");
   try {
@@ -1676,7 +1710,7 @@ test("search_files whole-file regex pre-check handles quantifiers, anchors, CRLF
     assert.equal(escapedLookahead.isError, false);
     assert.equal(escapedLookahead.rawOutput.matches, 1);
 
-    // Cross-line backtracking regex disables whole-file pre-check after one fast timeout and scans cleanly.
+    // Repeated whole-file timeouts still allow the line-by-line scan to finish.
     const btDir = tempDir("search-crossline-bt");
     try {
       const wsBody = `${" \n".repeat(40)}x\n`;
@@ -1696,6 +1730,40 @@ test("search_files whole-file regex pre-check handles quantifiers, anchors, CRLF
     } finally {
       removeDir(btDir);
     }
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("search_files retries the whole-file precheck after a timeout and preserves the line scan budget", async (t) => {
+  const root = tempDir("search-precheck-budget");
+  try {
+    writeFile(root, "a.txt", "first Z\n");
+    writeFile(root, "b.txt", "second Z\n");
+    const precheckTimeouts = [];
+    const lineTimeouts = [];
+    let elapsed = 0;
+    const now = Date.now;
+    t.mock.method(Date, "now", () => now() + elapsed);
+    const runInContext = vm.Script.prototype.runInContext;
+    t.mock.method(vm.Script.prototype, "runInContext", function (context, options) {
+      if (context.wholeText) {
+        precheckTimeouts.push(options.timeout);
+        if (precheckTimeouts.length === 1) {
+          elapsed += options.timeout;
+          throw Object.assign(new Error("Simulated VM timeout"), { code: "ERR_SCRIPT_EXECUTION_TIMEOUT" });
+        }
+      } else if (context.lineIds?.length > 0) {
+        lineTimeouts.push(options.timeout);
+      }
+      return runInContext.call(this, context, options);
+    });
+    const res = await executeTool("search_files", { pattern: "(\\s+)+Z$", context_lines: 0 }, makeContext(root));
+    assert.equal(res.isError, false, res.output);
+    assert.equal(res.rawOutput.matches, 2);
+    assert.equal(precheckTimeouts.length, 2);
+    assert.ok(precheckTimeouts[0] > 25);
+    assert.deepEqual(lineTimeouts, [500, 500]);
   } finally {
     removeDir(root);
   }

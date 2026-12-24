@@ -1,4 +1,5 @@
 import type { CatalogModel } from "./catalog.js";
+import { modelReasoningEfforts } from "./providerProfile.js";
 import type {
   CompactionEffortSetting,
   HarnessConfig,
@@ -72,11 +73,11 @@ export function resolveCompactionEffort(input: {
 }
 
 export function supportedEffortsForModel(
-  _modelId: string,
-  _config: HarnessConfig,
+  modelId: string,
+  config: HarnessConfig,
   catalogModel: CatalogModel | undefined,
 ): readonly ReasoningEffort[] | undefined {
-  return catalogModel?.supportedEfforts;
+  return modelReasoningEfforts(config, modelId, catalogModel);
 }
 
 function expandModelRefs(

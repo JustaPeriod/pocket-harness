@@ -401,6 +401,24 @@ test("shell reports exit status, truncates output, times out, and aborts", async
   }
 });
 
+test("Windows shell commands can run local batch files through cmd and npm", { skip: process.platform !== "win32" }, async () => {
+  const root = tempDir("shell-local-batch");
+  try {
+    fs.writeFileSync(path.join(root, "local-cmd.cmd"), "@echo off\r\necho local cmd ran\r\n");
+    fs.writeFileSync(path.join(root, "local-batch.bat"), "@echo off\r\necho local bat ran\r\n");
+    fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ scripts: { check: "local-batch" } }));
+    const context = contextFor(new Workspace(root), makeConfig(root));
+    const cmd = await executeTool("shell", { command: "cmd.exe /d /c local-cmd" }, context);
+    assert.equal(cmd.isError, false, cmd.output);
+    assert.match(cmd.output, /local cmd ran/);
+    const npm = await executeTool("shell", { command: "npm.cmd run check" }, context);
+    assert.equal(npm.isError, false, npm.output);
+    assert.match(npm.output, /local bat ran/);
+  } finally {
+    removeDir(root);
+  }
+});
+
 test("read_file stops early on huge files, search_files guards against catastrophic regex, and writes leave no temp files", async () => {
   const root = tempDir("medium-tools");
   const dataDir = tempDir("medium-tools-data");
@@ -538,6 +556,7 @@ test("run_snippet runs multi-line scripts outside the workspace, enforces permis
     // Long scripts must not be truncated in approval rawInput
     const longScript = `// ${"x".repeat(12_000)}\nconsole.log("end");`;
     const longDescriptor = describeToolCall("run_snippet", { language: "node", content: longScript }, workspace);
+    assert.equal(longDescriptor.rawInput.command, longScript);
     assert.equal(longDescriptor.rawInput.content.length, longScript.length);
     assert.ok(longDescriptor.rawInput.content.endsWith('console.log("end");'));
 
@@ -750,12 +769,11 @@ test("run_snippet runs multi-line scripts outside the workspace, enforces permis
     assert.equal(dirPathResult.isError, true);
     assert.match(dirPathResult.output, /not a regular file/);
 
-    // Saved PowerShell file supports top-level syntax, $PSScriptRoot, UTF-8 output, and failure propagation
+    // Windows PowerShell 5.1 needs a BOM to read non-ASCII UTF-8 source.
     if (detectScriptRuntime("powershell") !== undefined) {
       fs.writeFileSync(
         path.join(scriptsDir, "check.ps1"),
-        // Windows PowerShell 5.1 reads a script as UTF-8 only if it starts with a byte-order mark.
-        "\ufeff" + [
+        "\uFEFF" + [
           "using namespace System.Text",
           "$sb = [StringBuilder]::new()",
           "[void]$sb.Append('root:')",
@@ -1058,5 +1076,37 @@ test("read_file opens local PNG, JPEG, GIF, and WebP images as image attachments
   } finally {
     removeDir(root);
     removeDir(dataDir);
+  }
+});
+
+test("only read_file can cross the workspace boundary into T3 attachments", async () => {
+  const root = tempDir("t3-files");
+  try {
+    const cwd = path.join(root, "project");
+    const attachments = path.join(root, "attachments");
+    const sibling = attachments + "-other";
+    for (const dir of [cwd, attachments, sibling]) fs.mkdirSync(dir);
+    const workspace = new Workspace(cwd);
+    const file = path.join(attachments, "log.csv");
+    fs.writeFileSync(file, "item,amount");
+    fs.writeFileSync(path.join(sibling, "private"), "secret");
+    assert.throws(() => describeToolCall("read_file", { path: file }, workspace), WorkspaceError);
+    workspace.t3AttachmentsDir = fs.realpathSync.native(attachments);
+    const context = { workspace, config: makeConfig(root), signal: new AbortController().signal };
+    assert.match((await executeTool("read_file", { path: file }, context)).output, /item,amount/);
+    for (const name of ["list_dir", "write_file", "run_snippet"]) {
+      const args = { path: name === "list_dir" ? attachments : file };
+      if (name === "write_file") args.content = "overwritten";
+      if (name === "run_snippet") args.language = "node";
+      assert.throws(() => describeToolCall(name, args, workspace), WorkspaceError);
+    }
+    fs.symlinkSync(sibling, path.join(attachments, "escape"), process.platform === "win32" ? "junction" : "dir");
+    for (const target of [path.join(sibling, "private"), attachments + "/../attachments-other/private", path.join(attachments, "escape", "private")]) {
+      const result = await executeTool("read_file", { path: target }, context);
+      assert.equal(result.isError, true);
+      assert.doesNotMatch(result.output, /secret/);
+    }
+  } finally {
+    removeDir(root);
   }
 });

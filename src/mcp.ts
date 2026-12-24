@@ -101,7 +101,7 @@ export interface McpConnectionOptions {
 
 export interface McpConnectOptions extends McpConnectionOptions {
   onToolsChanged?: (bindings: McpToolBinding[]) => void;
-  onConnectionFailure?: (name: string, index?: number) => void;
+  onConnectionFailure?: (name: string, index: number, reason: string) => void;
   timeoutMs?: number;
 }
 
@@ -2393,7 +2393,7 @@ export class McpManager {
       try {
         entries.push({ entry: { connection: createConnection(spec, cwd, this.log, options), tools: [] }, index });
       } catch (error) {
-        options.onConnectionFailure?.(spec.name, index);
+        options.onConnectionFailure?.(spec.name, index, errorMessage(error));
         this.log?.(
           `Could not connect MCP server "${spec.name}": ${errorMessage(error)}`,
         );
@@ -2429,7 +2429,7 @@ export class McpManager {
           return true;
         } catch (error) {
           entry.connection.close();
-          options.onConnectionFailure?.(entry.connection.name, index);
+          options.onConnectionFailure?.(entry.connection.name, index, errorMessage(error));
           this.log?.(
             `Could not connect MCP server "${entry.connection.name}": ${errorMessage(error)}`,
           );
@@ -2476,7 +2476,7 @@ export class McpManager {
         });
         entries.push(record);
       } catch (error) {
-        options.onConnectionFailure?.(spec.name, index);
+        options.onConnectionFailure?.(spec.name, index, errorMessage(error));
         this.log?.(
           `Could not connect MCP server "${spec.name}": ${errorMessage(error)}`,
         );
@@ -2522,7 +2522,8 @@ export class McpManager {
             return true;
           } catch (error) {
             entry.connection.close();
-            options.onConnectionFailure?.(entry.connection.name, index);
+            options.onConnectionFailure?.(entry.connection.name, index,
+              attemptSignal.aborted ? `Connection timed out after ${retryTimeoutMs} ms.` : errorMessage(error));
             this.log?.(
               `Could not connect MCP server "${entry.connection.name}": ${errorMessage(error)}`,
             );

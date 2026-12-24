@@ -4,6 +4,7 @@ import * as path from "node:path";
 
 import type { CompactionMetadata, LoadedSkillRef } from "./context.js";
 import { acquireBakeryLock } from "./fileLock.js";
+import { SHELL_OUTPUT_COMPLETE_FILE, SHELL_OUTPUT_ID, SHELL_OUTPUT_TRUNCATION_FILES } from "./shellOutput.js";
 import type { AgentEvent, ClientSystemPrompt, PlanItem, TokenUsage, WireContentPart, WireImage, WireMessage } from "./types.js";
 
 export interface TranscriptEntry {
@@ -52,6 +53,7 @@ export interface StoredSession {
   model?: string;
   reasoningEffort?: string;
   fullAccess?: boolean;
+  planMode?: boolean;
   efficientMode?: boolean;
   historySummary?: string;
   lastCompaction?: CompactionMetadata;
@@ -373,17 +375,29 @@ function isValidWireMessage(value: unknown): value is WireMessage {
     })) return false;
   }
   if (message.origin !== undefined && message.origin !== "tool") return false;
+  if (message.activeTurnSummary !== undefined && (message.activeTurnSummary !== true || message.role !== "assistant")) return false;
   if (message.loadedInstructionPaths !== undefined && (!Array.isArray(message.loadedInstructionPaths) || !message.loadedInstructionPaths.every((entry: unknown) => typeof entry === "string"))) return false;
   if (message.skillOutputLength !== undefined && (!Number.isSafeInteger(message.skillOutputLength) || (message.skillOutputLength as number) < 0)) return false;
   if (message.tool_call_id !== undefined && typeof message.tool_call_id !== "string") return false;
   if (message.reasoning_items !== undefined && !Array.isArray(message.reasoning_items)) return false;
+  if (message.chatContinuation !== undefined) {
+    const metadata = message.chatContinuation;
+    if (message.role !== "assistant" || metadata === null || typeof metadata !== "object" || Array.isArray(metadata)) return false;
+    const entry = metadata as Record<string, unknown>;
+    if (typeof entry.endpoint !== "string" || typeof entry.model !== "string" ||
+        (entry.reasoningContent !== undefined && typeof entry.reasoningContent !== "string") ||
+        (entry.googleThoughtSignature !== undefined && typeof entry.googleThoughtSignature !== "string") ||
+        (entry.reasoningDetails !== undefined && (!Array.isArray(entry.reasoningDetails) ||
+          !entry.reasoningDetails.every((detail: unknown) => detail !== null && typeof detail === "object" && !Array.isArray(detail))))) return false;
+  }
   if (message.tool_calls !== undefined && (!Array.isArray(message.tool_calls) || !message.tool_calls.every((call: unknown) => {
     if (call === null || typeof call !== "object" || Array.isArray(call)) return false;
     const entry = call as Record<string, unknown>;
     if (typeof entry.id !== "string" || entry.type !== "function" || entry.function === null ||
         typeof entry.function !== "object" || Array.isArray(entry.function)) return false;
     const fn = entry.function as Record<string, unknown>;
-    return typeof fn.name === "string" && typeof fn.arguments === "string";
+    return typeof fn.name === "string" && typeof fn.arguments === "string" &&
+      (entry.googleThoughtSignature === undefined || typeof entry.googleThoughtSignature === "string");
   }))) return false;
   return true;
 }
@@ -521,6 +535,7 @@ function parseStoredSession(value: unknown): StoredSession {
     ...(typeof record.reasoningEffort === "string"
       ? { reasoningEffort: record.reasoningEffort }
       : {}),
+    ...(record.planMode === true ? { planMode: true } : {}),
     ...(typeof record.fullAccess === "boolean" ? { fullAccess: record.fullAccess } : {}),
     ...(typeof record.efficientMode === "boolean" ? { efficientMode: record.efficientMode } : {}),
     ...(typeof record.historySummary === "string" && record.historySummary.trim().length > 0
@@ -665,6 +680,7 @@ function metaFromSession(session: StoredSession): Record<string, unknown> {
   if (session.clientSystemPrompt !== undefined) meta.clientSystemPrompt = session.clientSystemPrompt;
   if (session.model !== undefined) meta.model = session.model;
   if (session.reasoningEffort !== undefined) meta.reasoningEffort = session.reasoningEffort;
+  if (session.planMode) meta.planMode = true;
   if (session.fullAccess !== undefined) meta.fullAccess = session.fullAccess;
   if (session.efficientMode !== undefined) meta.efficientMode = session.efficientMode;
   if (session.historySummary !== undefined) meta.historySummary = session.historySummary;
@@ -1489,6 +1505,49 @@ export class SessionStore {
     return path.join(this.sessionsDir, `${id}.attachments`);
   }
 
+  shellOutputDirectory(id: string): string {
+    if (!SESSION_ID_PATTERN.test(id)) throw new Error("Invalid session id.");
+    return path.join(this.sessionsDir, `${id}.shell-output`);
+  }
+
+  async copyShellOutputAsync(sourceId: string, targetId: string): Promise<void> {
+    const source = this.shellOutputDirectory(sourceId);
+    const target = this.shellOutputDirectory(targetId);
+    let captures: fs.Dirent[];
+    try {
+      if (!(await fs.promises.lstat(source)).isDirectory()) return;
+      captures = await fs.promises.readdir(source, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    try {
+      for (const capture of captures) {
+        if (!capture.isDirectory() || !SHELL_OUTPUT_ID.test(capture.name)) continue;
+        const from = path.join(source, capture.name);
+        const files = await fs.promises.readdir(from, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return [];
+          throw error;
+        });
+        if (!files.some((file) => file.isFile() && file.name === SHELL_OUTPUT_COMPLETE_FILE)) continue;
+        const to = path.join(target, capture.name);
+        await fs.promises.mkdir(to, { recursive: true, mode: 0o700 });
+        for (const file of files) {
+          if (!file.isFile() || (file.name !== "stdout.log" && file.name !== "stderr.log" &&
+            file.name !== SHELL_OUTPUT_TRUNCATION_FILES.stdout && file.name !== SHELL_OUTPUT_TRUNCATION_FILES.stderr)) continue;
+          const fromFile = path.join(from, file.name);
+          const toFile = path.join(to, file.name);
+          try { await fs.promises.link(fromFile, toFile); }
+          catch { await fs.promises.copyFile(fromFile, toFile, fs.constants.COPYFILE_EXCL); }
+        }
+        await fs.promises.writeFile(path.join(to, SHELL_OUTPUT_COMPLETE_FILE), "", { flag: "wx", mode: 0o600 });
+      }
+    } catch (error) {
+      await fs.promises.rm(target, { recursive: true, force: true }).catch(() => {});
+      throw error;
+    }
+  }
+
   private async attachmentInventoryAsync(id: string): Promise<Map<string, number>> {
     const dir = this.attachmentDir(id);
     let names: string[];
@@ -2278,6 +2337,7 @@ export class SessionStore {
           fs.promises.rm(path.join(this.sessionsDir, `${id}.cursors`), { recursive: true, force: true }),
           fs.promises.rm(this.cursorChunkDir(id), { recursive: true, force: true }),
           fs.promises.rm(this.attachmentDir(id), { recursive: true, force: true }),
+          fs.promises.rm(this.shellOutputDirectory(id), { recursive: true, force: true }),
         ]);
         this.cache.delete(id);
         this.largeStrings.clear();

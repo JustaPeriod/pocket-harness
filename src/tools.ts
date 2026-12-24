@@ -7,6 +7,7 @@ import https from "node:https";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { StringDecoder } from "node:string_decoder";
 import { stripVTControlCharacters } from "node:util";
 import * as vm from "node:vm";
@@ -38,6 +39,16 @@ import {
   windowsSystem32Path,
   type ScriptLanguage,
 } from "./shell.js";
+import {
+  readShellOutput,
+  SHELL_OUTPUT_ID,
+  SHELL_OUTPUT_LIMIT_MIB,
+  SHELL_OUTPUT_PAGE_MAX_LINES,
+  SHELL_OUTPUT_QUERY_MAX_CHARS,
+  SHELL_PREVIEW_STREAM_CHARS,
+  ShellOutputCapture,
+  type ShellOutputRequest,
+} from "./shellOutput.js";
 export { detectShell, detectScriptRuntime, listAvailableScriptLanguages };
 import type {
   ToolContext,
@@ -71,7 +82,7 @@ const SEARCH_FILE_TIMEOUT_MS = 500;
 const MAX_LINE_COUNT_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_READ_SCAN_BYTES = 8 * 1024 * 1024;
 const MAX_READ_IMAGE_BYTES = 20 * 1024 * 1024;
-const MAX_DIFF_CHARS = 200_000;
+const MAX_DIFF_CHARS = 2_000_000;
 const MAX_EDIT_FILE_BYTES = 20_000_000;
 const MAX_SCRIPT_CONTENT_CHARS = 512_000;
 const MAX_FOREGROUND_TIMEOUT_MS = 1_800_000;
@@ -507,6 +518,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
             description:
               "Timeout in milliseconds. Foreground commands default to the harness shell timeout (min 1000, max 1800000). Background jobs have no timeout by default (0 disables timeout; max 86400000).",
           },
+          persistent: {
+            type: "boolean",
+            description: "Only for background servers and watchers that should run indefinitely. Do not wait for them at turn end.",
+          },
           background: {
             type: "boolean",
             description:
@@ -550,6 +565,26 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
         },
         required: ["language"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "shell_output",
+      description: "Read or search stdout or stderr from a saved shell output ID. Long lines and multiple matches can be paged using the returned start_line and start_column.",
+      parameters: {
+        type: "object",
+        properties: {
+          output_id: { type: "string", description: "ID from the shell result." },
+          stream: { type: "string", enum: ["stdout", "stderr"], description: "Output stream. Defaults to stdout." },
+          start_line: { type: "integer", minimum: 1, description: "Start at this line number. Defaults to 1." },
+          start_column: { type: "integer", minimum: 1, description: "Start at this character position within start_line. Defaults to 1." },
+          limit: { type: "integer", minimum: 1, maximum: SHELL_OUTPUT_PAGE_MAX_LINES, description: "Maximum returned excerpts. Defaults to 40." },
+          query: { type: "string", maxLength: SHELL_OUTPUT_QUERY_MAX_CHARS, description: "Optional case-sensitive literal to match within a line." },
+        },
+        required: ["output_id"],
         additionalProperties: false,
       },
     },
@@ -869,9 +904,24 @@ function textContent(text: string): ToolContent[] {
   return [{ type: "content", content: { type: "text", text: truncateMiddle(text, MAX_ACP_TEXT_CHARS) } }];
 }
 
-function makeDiffContent(filePath: string, oldText: string | null, newText: string): ToolContent[] | undefined {
-  const combined = (oldText?.length ?? 0) + newText.length;
-  if (combined > MAX_DIFF_CHARS) return undefined;
+function makeDiffContent(filePath: string, oldText: string | null, newText: string, unavailable = false): ToolContent[] {
+  // ACP diff blocks represent whole files. Excerpts would silently shift line
+  // numbers and could hide changes when the client computes its own patch.
+  if (unavailable) {
+    return textContent("Overwrite without diff: " + filePath +
+      " already exists but its original contents are binary, unreadable or too large to preview.\nNew content:\n" +
+      truncateMiddle(newText, 24_000));
+  }
+  if ((oldText?.length ?? 0) + newText.length > MAX_DIFF_CHARS) {
+    const before = oldText ?? "";
+    let start = 0;
+    while (start < Math.min(before.length, newText.length) && before[start] === newText[start]) start++;
+    const offset = Math.max(0, start - 500);
+    const line = before.slice(0, start).split("\n").length;
+    return textContent("Partial preview: " + filePath + " exceeds the full diff limit. First change at line " + line +
+      ". Other changes may be omitted.\nBefore:\n" + before.slice(offset, start + 8000) +
+      "\nAfter:\n" + newText.slice(offset, start + 8000));
+  }
   return [{ type: "diff", path: filePath, oldText, newText }];
 }
 
@@ -964,7 +1014,7 @@ export function describeToolCall(
       const outline = booleanArg(args, "outline") === true;
       const offset = integerArg(args, "offset", { optional: true, min: 1 });
       const limit = integerArg(args, "limit", { optional: true, min: 1, max: MAX_READ_LINES });
-      const filePath = workspace.resolve(inputPath, "read");
+      const filePath = workspace.resolveReadableFile(inputPath);
       const display = workspace.display(filePath);
       return {
         name,
@@ -1214,6 +1264,8 @@ export function describeToolCall(
         throw new ToolInputError("Argument \"command\" cannot be empty.");
       }
       const background = booleanArg(args, "background");
+      const persistent = booleanArg(args, "persistent");
+      if (persistent && !background) throw new ToolInputError("persistent requires background: true.");
       return {
         name,
         title: `${background === true ? "Run background" : "Run"} ${quotedPreview(command)}`,
@@ -1221,6 +1273,7 @@ export function describeToolCall(
         rawInput: {
           command,
           ...(args.timeout_ms === undefined ? {} : { timeout_ms: args.timeout_ms }),
+          ...(persistent === undefined ? {} : { persistent }),
           ...(background === undefined ? {} : { background }),
         },
         requiresPermission: true,
@@ -1273,10 +1326,21 @@ export function describeToolCall(
         kind: "execute",
         rawInput: {
           language,
+          command: snippet,
           content: snippet,
           ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }),
         },
         requiresPermission: true,
+      };
+    }
+    case "shell_output": {
+      const { id, stream, query } = parseShellOutputArgs(args);
+      return {
+        name,
+        title: `${query === undefined ? "Read" : "Search"} saved shell ${stream}`,
+        kind: query === undefined ? "read" : "search",
+        rawInput: { ...args, output_id: id, stream },
+        requiresPermission: false,
       };
     }
     case "job_output": {
@@ -2270,7 +2334,7 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   if (requestedOffset !== undefined && !Number.isSafeInteger(requestedOffset)) {
     throw new ToolInputError('Argument "offset" must be a safe integer.');
   }
-  const filePath = context.workspace.resolve(inputPath, "read");
+  const filePath = context.workspace.resolveReadableFile(inputPath);
   const display = context.workspace.display(filePath);
   throwIfAborted(context.signal);
   const stat = await fs.promises.stat(filePath);
@@ -2288,8 +2352,26 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
       await peekHandle.close();
     }
     headSlice = head.subarray(0, headBytes);
+    if (headSlice.subarray(0, 5).toString("ascii") === "%PDF-" && context.workspace.isT3Attachment(filePath)) {
+      if (outline || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined) {
+        throw new ToolInputError("PDF attachments must be read as a whole.");
+      }
+      const read = await readBoundedFileBuffer(filePath, MAX_READ_IMAGE_BYTES, context.signal);
+      if (read.kind !== "ok") throw new Error("PDF attachment exceeds the 20 MB limit.");
+      return {
+        output: `Read PDF attachment ${display} (${read.buffer.length} bytes).`,
+        isError: false,
+        file: {
+          type: "file", mimeType: "application/pdf", filename: path.basename(filePath),
+          uri: pathToFileURL(filePath).href, data: read.buffer.toString("base64"),
+        },
+      };
+    }
     const imageMime = detectImageMimeType(headSlice);
     if (imageMime !== undefined) {
+      if (context.supportsImages === false) {
+        throw new ToolInputError(`${display} is an image (${imageMime}). The current model does not support image input.`);
+      }
       if (outline || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined) {
         throw new ToolInputError(
           `${display} is an image (${imageMime}); "offset", "limit", "cursor", and "outline" are not supported for image files.`,
@@ -2960,14 +3042,23 @@ function traversalCursorQueryHash(queryKey: string): string {
   return NodeCrypto.createHash("sha256").update(queryKey).digest("hex").slice(0, 16);
 }
 
+type SearchFileVersion = [size: number, mtimeMs: number];
+
+function isSearchFileVersion(value: unknown): value is SearchFileVersion {
+  return Array.isArray(value) && value.length === 2 &&
+    Number.isSafeInteger(value[0]) && value[0] >= 0 && Number.isFinite(value[1]);
+}
+
 interface CappedFileResume {
   path: string;
   afterLine: number;
+  fileVersion?: SearchFileVersion;
 }
 
 interface DecodedTraversalCursor {
   after?: string;
   afterLine?: number;
+  fileVersion?: SearchFileVersion;
   rootIndex?: number;
   cappedFiles?: CappedFileResume[];
 }
@@ -2980,6 +3071,7 @@ function encodeTraversalCursor(
   afterLine?: number,
   cappedFiles?: readonly CappedFileResume[],
   rootIndex?: number,
+  fileVersion?: SearchFileVersion,
 ): string | undefined {
   const hasCapped = cappedFiles !== undefined && cappedFiles.length > 0;
   const hasRootIndex = rootIndex !== undefined && rootIndex > 0;
@@ -2992,11 +3084,16 @@ function encodeTraversalCursor(
     query: traversalCursorQueryHash(queryKey),
     ...(after === undefined ? {} : { after }),
     ...(afterLine === undefined ? {} : { afterLine }),
+    ...(fileVersion === undefined ? {} : { fileVersion }),
     ...(hasRootIndex ? { rootIndex } : {}),
     ...(hasCapped ? { cappedFiles } : {}),
   };
   const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  return encoded.length <= 4096 ? encoded : undefined;
+  return encoded.length <= traversalCursorMaxLength(tool) ? encoded : undefined;
+}
+
+function traversalCursorMaxLength(tool: "search_files" | "glob"): number {
+  return tool === "search_files" ? 8192 : 4096;
 }
 
 function decodeTraversalCursor(
@@ -3011,7 +3108,7 @@ function decodeTraversalCursor(
     );
   let value: unknown;
   try {
-    if (!/^[a-zA-Z0-9_-]{1,4096}$/u.test(raw)) throw new Error();
+    if (raw.length > traversalCursorMaxLength(tool) || !/^[a-zA-Z0-9_-]+$/u.test(raw)) throw new Error();
     value = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown;
   } catch {
     throw invalid();
@@ -3037,11 +3134,16 @@ function decodeTraversalCursor(
         rec.path.includes("\\") ||
         rec.path.split("/").some((seg) => seg.length === 0 || seg === "." || seg === "..") ||
         !Number.isSafeInteger(rec.afterLine) ||
-        (rec.afterLine as number) < 1
+        (rec.afterLine as number) < 1 ||
+        (rec.fileVersion !== undefined && !isSearchFileVersion(rec.fileVersion))
       ) {
         throw invalid();
       }
-      cappedFiles.push({ path: rec.path, afterLine: rec.afterLine as number });
+      cappedFiles.push({
+        path: rec.path,
+        afterLine: rec.afterLine as number,
+        ...(rec.fileVersion === undefined ? {} : { fileVersion: rec.fileVersion }),
+      });
     }
   }
   if (
@@ -3055,6 +3157,8 @@ function decodeTraversalCursor(
     (hasAfter && (typeof obj.after !== "string" || obj.after.length === 0 || obj.after.length > 4096)) ||
     (obj.afterLine !== undefined &&
       (!hasAfter || !Number.isSafeInteger(obj.afterLine) || (obj.afterLine as number) < 1)) ||
+    (obj.fileVersion !== undefined &&
+      (tool !== "search_files" || obj.afterLine === undefined || !isSearchFileVersion(obj.fileVersion))) ||
     (hasRootIndex && (tool !== "glob" || !Number.isSafeInteger(obj.rootIndex) || (obj.rootIndex as number) < 0))
   ) {
     throw invalid();
@@ -3072,6 +3176,7 @@ function decodeTraversalCursor(
   return {
     ...(typeof obj.after === "string" ? { after: obj.after } : {}),
     ...(typeof obj.afterLine === "number" ? { afterLine: obj.afterLine } : {}),
+    ...(obj.fileVersion === undefined ? {} : { fileVersion: obj.fileVersion }),
     ...(typeof obj.rootIndex === "number" ? { rootIndex: obj.rootIndex } : {}),
     ...(cappedFiles === undefined ? {} : { cappedFiles }),
   };
@@ -3516,16 +3621,17 @@ function canUseWholeFileRegexPrecheck(pattern: string): boolean {
 const SEARCH_CHUNK_LINES = 500;
 const SEARCH_MAX_CACHE_CHARS = 2 * 1024 * 1024;
 const SEARCH_MAX_CACHED_LINE_CHARS = 4_096;
-const SEARCH_WHOLE_FILE_PRECHECK_TIMEOUT_MS = 25;
+const SEARCH_WHOLE_FILE_PRECHECK_TIMEOUT_MS = 100;
+const SEARCH_WHOLE_FILE_PRECHECK_MAX_TIMEOUTS = 2;
 
 interface SearchLineMatcher {
   readonly literalSingleLine: boolean;
   readonly literalNeedleBuffer: Buffer | undefined;
   wholeFileMayMatch(
     text: string,
-    remainingBudgetMs: number,
+    remainingSearchMs: number,
     signal: AbortSignal,
-  ): { matched: boolean; lowerText?: string; remainingBudgetMs: number };
+  ): { matched: boolean; lowerText?: string };
   matchChunk(
     lines: readonly string[],
     lowerLines: readonly string[] | undefined,
@@ -3604,63 +3710,58 @@ function createSearchLineMatcher(
     lineMatchCacheChars += line.length;
   };
 
-  let wholeFilePrecheckDisabled = false;
+  let wholeFilePrecheckTimeouts = 0;
 
   return {
     literalSingleLine,
     literalNeedleBuffer,
     wholeFileMayMatch(
       text: string,
-      remainingBudgetMs: number,
+      remainingSearchMs: number,
       signal: AbortSignal,
-    ): { matched: boolean; lowerText?: string; remainingBudgetMs: number } {
+    ): { matched: boolean; lowerText?: string } {
       throwIfAborted(signal);
       if (literal) {
         if (caseSensitive) {
           if (literalNeedleBuffer === undefined && !text.includes(literalNeedle)) {
-            return { matched: false, remainingBudgetMs };
+            return { matched: false };
           }
-          return { matched: true, remainingBudgetMs };
+          return { matched: true };
         }
         const lowerText = text.toLowerCase();
         if (!lowerText.includes(literalNeedle)) {
-          return { matched: false, remainingBudgetMs };
+          return { matched: false };
         }
-        return { matched: true, lowerText, remainingBudgetMs };
+        return { matched: true, lowerText };
       }
       if (safeWholeFileRegex !== undefined) {
-        return { matched: safeWholeFileRegex.test(text), remainingBudgetMs };
+        return { matched: safeWholeFileRegex.test(text) };
       }
       if (
-        !wholeFilePrecheckDisabled &&
+        wholeFilePrecheckTimeouts < SEARCH_WHOLE_FILE_PRECHECK_MAX_TIMEOUTS &&
         searchWholeFileScript !== undefined &&
         searchContext !== undefined &&
-        remainingBudgetMs > 0
+        remainingSearchMs >= 1
       ) {
         searchContext.wholeText = text;
-        const precheckTimeout = Math.max(
-          1,
-          Math.min(SEARCH_WHOLE_FILE_PRECHECK_TIMEOUT_MS, Math.ceil(remainingBudgetMs)),
-        );
-        const started = Date.now();
+        const precheckTimeout = Math.min(SEARCH_WHOLE_FILE_PRECHECK_TIMEOUT_MS, Math.floor(remainingSearchMs));
         try {
           const matched = Boolean(
             searchWholeFileScript.runInContext(searchContext, { timeout: precheckTimeout }),
           );
-          return { matched, remainingBudgetMs: Math.max(0, remainingBudgetMs - (Date.now() - started)) };
+          return { matched };
         } catch (error) {
           if ((error as { code?: unknown } | undefined)?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
-            // Disable the whole-file pre-check for the remainder of this search so
-            // cross-newline backtracking cannot repeatedly consume the search budget.
-            wholeFilePrecheckDisabled = true;
-            return { matched: true, remainingBudgetMs: Math.max(0, remainingBudgetMs - (Date.now() - started)) };
+            // Bound the cost of repeated cross-line backtracking within one search.
+            wholeFilePrecheckTimeouts += 1;
+            return { matched: true };
           }
           throw error;
         } finally {
           searchContext.wholeText = "";
         }
       }
-      return { matched: true, remainingBudgetMs };
+      return { matched: true };
     },
     async matchChunk(
       lines: readonly string[],
@@ -3777,7 +3878,7 @@ function createSearchLineMatcher(
 }
 
 type PrefetchedSearchFile = (
-  | { kind: "ok"; filePath: string; buffer: Buffer }
+  | { kind: "ok"; filePath: string; buffer: Buffer; fileVersion: SearchFileVersion }
   | { kind: "skip" }
   | { kind: "oversized" }
   | { kind: "unreadable" }
@@ -3837,6 +3938,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       : undefined;
   const startAfter = decodedCursor?.after;
   const startAfterLine = decodedCursor?.afterLine;
+  const startFileVersion = decodedCursor?.fileVersion;
   const resumeCappedFiles = decodedCursor?.cappedFiles;
   const searchTimeBudgetMs = context.searchTimeBudgetMs ?? DEFAULT_SEARCH_TIME_BUDGET_MS;
   const maxVisitedFiles = context.searchMaxVisitedFiles ?? MAX_SEARCH_VISITED_FILES;
@@ -3848,9 +3950,9 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   const contentEntries: Array<
     SearchFileMatches & {
       walkRelativePath: string;
-      fromCappedResume?: boolean;
-      initialResumeAfterLine?: number;
+      initialResume?: CappedFileResume;
       cappedAfterLine?: number;
+      fileVersion: SearchFileVersion;
     }
   > = [];
   const matchedFiles: string[] = [];
@@ -3866,7 +3968,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   let skippedNoisy = 0;
   let includedFiles = 0;
   let searchedFiles = 0;
-  let partialBoundaryResume: { walkPath: string; afterLine: number } | undefined;
+  let partialBoundaryResume: CappedFileResume | undefined;
   let cappedBoundaryResume: CappedFileResume | undefined;
   const cappedFileResumes: CappedFileResume[] = [];
   const remainingCappedFromCursor: CappedFileResume[] = [];
@@ -3889,12 +3991,14 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     if (context.signal.aborted) return { kind: "skip", ...meta };
     if (skipNoisy && isNoisyFileName(filePath)) return { kind: "noisy", ...meta };
     let buffer: Buffer;
+    let fileVersion: SearchFileVersion;
     let handle: fs.promises.FileHandle | undefined;
     try {
       handle = await fs.promises.open(filePath, "r");
       const fileStat = await handle.stat();
       if (!fileStat.isFile()) return { kind: "skip", ...meta };
       if (fileStat.size > MAX_SEARCH_FILE_BYTES) return { kind: "oversized", ...meta };
+      fileVersion = [fileStat.size, fileStat.mtimeMs];
       buffer = await handle.readFile();
     } catch {
       return { kind: "unreadable", ...meta };
@@ -3909,7 +4013,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     }
     if (isBinary(buffer)) return { kind: "binary", ...meta };
     if (skipNoisy && isMinifiedContent(buffer)) return { kind: "noisy", ...meta };
-    return { kind: "ok", filePath, buffer, ...meta };
+    return { kind: "ok", filePath, buffer, fileVersion, ...meta };
   };
 
   let consumedVisitedFiles = 0;
@@ -3918,9 +4022,9 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
 
   const searchOneFile = async (
     item: PrefetchedSearchFile,
-    overrideStartLine?: number,
-    fromCappedResume = false,
+    cappedResume?: CappedFileResume,
   ): Promise<void> => {
+    const fromCappedResume = cappedResume !== undefined;
     if (resultLimitHit || probeInconclusive || searchTimedOut) return;
     throwIfAborted(context.signal);
     const markWalkProcessed = (): void => {
@@ -3955,7 +4059,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       markWalkProcessed();
       return;
     }
-    const { filePath, buffer } = item;
+    const { filePath, buffer, fileVersion } = item;
     searchedFiles += 1;
     if (literalNeedleBuffer !== undefined && buffer.indexOf(literalNeedleBuffer) < 0) {
       markWalkProcessed();
@@ -3967,8 +4071,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       return;
     }
     let remainingBudgetMs = SEARCH_FILE_TIMEOUT_MS;
-    const precheck = matcher.wholeFileMayMatch(text, remainingBudgetMs, context.signal);
-    remainingBudgetMs = precheck.remainingBudgetMs;
+    const precheck = matcher.wholeFileMayMatch(text, deadlineMs - performance.now(), context.signal);
     if (!precheck.matched) {
       markWalkProcessed();
       return;
@@ -4057,12 +4160,14 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       return;
     }
 
-    const fileStartLine =
-      overrideStartLine !== undefined
-        ? overrideStartLine
-        : startAfterLine !== undefined && item.walkRelativePath === startAfter
-          ? startAfterLine
-          : 0;
+    const atWalkBoundary = item.walkRelativePath === startAfter;
+    const resumeLineOffset = cappedResume?.afterLine ?? (atWalkBoundary ? startAfterLine : undefined);
+    const resumeVersion = cappedResume !== undefined
+      ? cappedResume.fileVersion
+      : atWalkBoundary ? startFileVersion : undefined;
+    const fileChanged = resumeVersion !== undefined &&
+      (resumeVersion[0] !== fileVersion[0] || resumeVersion[1] !== fileVersion[1]);
+    const fileStartLine = fileChanged ? 0 : (resumeLineOffset ?? 0);
     if (fileStartLine >= lines.length) {
       markWalkProcessed();
       return;
@@ -4121,7 +4226,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         ? resumeLine
         : undefined;
     if (cappedAfterLine !== undefined) {
-      cappedFileResumes.push({ path: item.walkRelativePath, afterLine: cappedAfterLine });
+      cappedFileResumes.push({ path: item.walkRelativePath, afterLine: cappedAfterLine, fileVersion });
     }
 
     if (fileSelectedIndices.length > 0) {
@@ -4149,8 +4254,8 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           enclosingByIndex,
         ),
         walkRelativePath: item.walkRelativePath,
-        ...(fromCappedResume ? { fromCappedResume: true } : {}),
-        ...(overrideStartLine === undefined ? {} : { initialResumeAfterLine: overrideStartLine }),
+        fileVersion,
+        ...(cappedResume === undefined ? {} : { initialResume: cappedResume }),
         ...(cappedAfterLine === undefined ? {} : { cappedAfterLine }),
       });
       markWalkProcessed();
@@ -4164,9 +4269,9 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       await probeFrom(resumeLine);
       if (resultLimitHit || probeInconclusive) {
         if (fromCappedResume) {
-          cappedBoundaryResume = { path: item.walkRelativePath, afterLine: resumeLine };
+          cappedBoundaryResume = { path: item.walkRelativePath, afterLine: resumeLine, fileVersion };
         } else {
-          partialBoundaryResume = { walkPath: item.walkRelativePath, afterLine: resumeLine };
+          partialBoundaryResume = { path: item.walkRelativePath, afterLine: resumeLine, fileVersion };
         }
       }
     }
@@ -4217,7 +4322,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       const prefetched = await readCandidateFile(resolvedFile, entry.path, 0, 0);
       const prevSelected = selectedCount;
       replayedCappedCount += 1;
-      await searchOneFile(prefetched, entry.afterLine, true);
+      await searchOneFile(prefetched, entry);
       if ((resultLimitHit || probeInconclusive) && selectedCount === prevSelected) {
         // This capped file was only probed because maxResults was already full; keep it for the next page.
         remainingCappedFromCursor.push(...resumeCappedFiles.slice(i));
@@ -4453,12 +4558,15 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   ]);
   let defaultAfter: string | undefined;
   let defaultAfterLine: number | undefined;
+  let defaultFileVersion: SearchFileVersion | undefined;
   if (partialBoundaryResume !== undefined) {
-    defaultAfter = partialBoundaryResume.walkPath;
+    defaultAfter = partialBoundaryResume.path;
     defaultAfterLine = partialBoundaryResume.afterLine;
+    defaultFileVersion = partialBoundaryResume.fileVersion;
   } else if (!mainWalkStarted && startAfter !== undefined) {
     defaultAfter = startAfter;
     defaultAfterLine = startAfterLine;
+    defaultFileVersion = startFileVersion;
   } else if (stat.isDirectory() && (walkTruncated || resultLimitHit || probeInconclusive)) {
     defaultAfter =
       resultLimitHit || probeInconclusive || hasUnconsumedPrefetch
@@ -4466,6 +4574,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         : (walkState.lastRelativePath ?? lastProcessedWalkPath ?? startAfter);
     if (defaultAfter === startAfter && lastProcessedWalkPath === undefined) {
       defaultAfterLine = startAfterLine;
+      defaultFileVersion = startFileVersion;
     }
   }
   const defaultContinuationCursor =
@@ -4477,6 +4586,8 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           defaultAfter,
           defaultAfterLine,
           defaultPendingCapped.length > 0 ? defaultPendingCapped : undefined,
+          undefined,
+          defaultFileVersion,
         )
       : undefined;
 
@@ -4688,7 +4799,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         for (let ei = 0; ei < lastEntryIdx; ei++) {
           const e = contentEntries[ei]!;
           if (e.cappedAfterLine !== undefined) {
-            carriedCapped.push({ path: e.walkRelativePath, afterLine: e.cappedAfterLine });
+            carriedCapped.push({ path: e.walkRelativePath, afterLine: e.cappedAfterLine, fileVersion: e.fileVersion });
           }
         }
       }
@@ -4702,20 +4813,20 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         if (lastMatchLine !== undefined) boundaryAfterLine = lastMatchLine + 1;
       } else if (lastEntry?.cappedAfterLine !== undefined) {
         boundaryAfterLine = lastEntry.cappedAfterLine;
-      } else if (partialBoundaryResume !== undefined && partialBoundaryResume.walkPath === lastWalkPath) {
+      } else if (partialBoundaryResume !== undefined && partialBoundaryResume.path === lastWalkPath) {
         boundaryAfterLine = partialBoundaryResume.afterLine;
       }
 
-      if (lastEntry?.fromCappedResume === true) {
+      if (lastEntry?.initialResume !== undefined) {
         const nextCapped: CappedFileResume[] = [...carriedCapped];
         if (boundaryAfterLine !== undefined) {
-          nextCapped.push({ path: lastWalkPath, afterLine: boundaryAfterLine });
+          nextCapped.push({ path: lastWalkPath, afterLine: boundaryAfterLine, fileVersion: lastEntry.fileVersion });
         }
         if (lastEntryIdx !== undefined) {
           for (let ei = lastEntryIdx + 1; ei < contentEntries.length; ei++) {
             const e = contentEntries[ei]!;
-            if (e.fromCappedResume && e.initialResumeAfterLine !== undefined) {
-              nextCapped.push({ path: e.walkRelativePath, afterLine: e.initialResumeAfterLine });
+            if (e.initialResume !== undefined) {
+              nextCapped.push(e.initialResume);
             }
           }
         }
@@ -4728,6 +4839,8 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           startAfter,
           startAfterLine,
           deduped.length > 0 ? deduped : undefined,
+          undefined,
+          startFileVersion,
         );
       }
 
@@ -4740,6 +4853,8 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           lastWalkPath,
           boundaryAfterLine,
           deduped.length > 0 ? deduped : undefined,
+          undefined,
+          lastEntry?.fileVersion,
         );
       }
       if (!stat.isDirectory()) return undefined;
@@ -5644,7 +5759,7 @@ async function verifyTargetUnchanged(
     );
     if (exists) {
       throw new Error(
-        `Aborted retry for ${targetPath}: the file was created by another process while waiting for the lock.`,
+        `Aborted edit for ${targetPath}: the file was created by another process before the edit could be applied.`,
       );
     }
     return;
@@ -5656,7 +5771,7 @@ async function verifyTargetUnchanged(
     const err = error as NodeJS.ErrnoException;
     if (err.code === "ENOENT") {
       throw new Error(
-        `Aborted retry for ${targetPath}: the file was removed by another process while waiting for the lock.`,
+        `Aborted edit for ${targetPath}: the file was removed by another process before the edit could be applied.`,
       );
     }
     throw error;
@@ -5666,7 +5781,7 @@ async function verifyTargetUnchanged(
     : Buffer.from(expectedOriginal, "utf8");
   if (!current.equals(expectedBytes)) {
     throw new Error(
-      `Aborted retry for ${targetPath}: the file was modified by another process while waiting for the lock.`,
+      `Aborted edit for ${targetPath}: the file was modified by another process before the edit could be applied.`,
     );
   }
 }
@@ -5732,14 +5847,14 @@ async function verifyTargetStatUnchanged(
     const err = error as NodeJS.ErrnoException;
     if (err.code === "ENOENT") {
       throw new Error(
-        `Aborted retry for ${targetPath}: the file was removed by another process while waiting for the lock.`,
+        `Aborted edit for ${targetPath}: the file was removed by another process before the edit could be applied.`,
       );
     }
     throw error;
   }
   if (current.size !== expected.size || current.mtimeMs !== expected.mtimeMs) {
     throw new Error(
-      `Aborted retry for ${targetPath}: the file was modified by another process while waiting for the lock.`,
+      `Aborted edit for ${targetPath}: the file was modified by another process before the edit could be applied.`,
     );
   }
 }
@@ -5776,6 +5891,7 @@ async function writeTextFileAtomic(
           ? () => verifyTargetStatUnchanged(filePath, expectedStat, signal)
           : undefined;
     await renameWithWindowsRetry(tempPath, filePath, {
+      verifyBeforeFirstAttempt: true,
       signal,
       ...(verifyUnchanged === undefined ? {} : { verifyUnchanged }),
     });
@@ -6165,7 +6281,37 @@ export function formatEditNotFoundHint(fileText: string, oldString: string): str
   return undefined;
 }
 
-async function toolWriteFile(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
+interface PreparedEdit {
+  result: ToolResult;
+  commit: () => Promise<void>;
+}
+
+function preparedEdit(context: ToolContext, paths: string[], write: () => Promise<void>, result: ToolResult): PreparedEdit {
+  return {
+    result,
+    async commit() {
+      throwIfAborted(context.signal);
+      for (const target of paths) {
+        if (context.workspace.resolve(target, "write") !== target) {
+          throw new Error(`Edit target changed after preview: ${target}`);
+        }
+      }
+      await write();
+    },
+  };
+}
+
+export async function prepareEdit(name: string, args: Record<string, unknown>, context: ToolContext): Promise<PreparedEdit> {
+  switch (name) {
+    case "write_file": return toolWriteFile(args, context);
+    case "edit_file": return toolEditFile(args, context);
+    case "edit_batch": return toolEditBatch(args, context);
+    case "apply_patch": return toolApplyPatch(args, context);
+    default: throw new Error("Expected a file edit.");
+  }
+}
+
+async function toolWriteFile(args: Record<string, unknown>, context: ToolContext): Promise<PreparedEdit> {
   const inputPath = requiredString(args, "path");
   const content = requiredString(args, "content");
   const filePath = context.workspace.resolve(inputPath, "write");
@@ -6183,25 +6329,25 @@ async function toolWriteFile(args: Record<string, unknown>, context: ToolContext
     existingStat !== null && snapshot === null
       ? { size: existingStat.size, mtimeMs: existingStat.mtimeMs }
       : undefined;
-  await writeTextFileAtomic(
+  const bytes = Buffer.byteLength(content, "utf8");
+  const diffContent = makeDiffContent(filePath, oldText, content, existingStat !== null && oldText === null);
+  const result: ToolResult = {
+    output: `Wrote ${bytes} bytes to ${display}.`,
+    isError: false,
+    rawOutput: { path: filePath, bytes },
+    acpContent: diffContent,
+  };
+  return preparedEdit(context, [filePath], () => writeTextFileAtomic(
     filePath,
     content,
     existingStat !== null,
     context.signal,
     expectedOriginal,
     expectedStat,
-  );
-  const bytes = Buffer.byteLength(content, "utf8");
-  const diffContent = makeDiffContent(filePath, oldText, content);
-  return {
-    output: `Wrote ${bytes} bytes to ${display}.`,
-    isError: false,
-    rawOutput: { path: filePath, bytes },
-    ...(diffContent === undefined ? {} : { acpContent: diffContent }),
-  };
+  ), result);
 }
 
-async function toolEditFile(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
+async function toolEditFile(args: Record<string, unknown>, context: ToolContext): Promise<PreparedEdit> {
   const inputPath = requiredString(args, "path");
   const oldString = requiredString(args, "old_string");
   const newString = requiredString(args, "new_string");
@@ -6235,15 +6381,14 @@ async function toolEditFile(args: Record<string, unknown>, context: ToolContext)
     );
   }
   const newText = applyStringReplacements(oldText, matchedOldString, newString, effectiveNewString, positions, replaceAll);
-  await writeTextFileAtomic(filePath, newText, true, context.signal, buffer);
   const replacements = replaceAll ? positions.length : 1;
   const diffContent = makeDiffContent(filePath, oldText, newText);
   const acpContent: ToolContent[] = [
-    ...(diffContent ?? []),
+    ...diffContent,
     ...(convertedFrom === undefined ? [] : [makeConversionAcpNote(display, convertedFrom)]),
   ];
   const conversionNote = convertedFrom === undefined ? "" : ` (converted from ${convertedFrom} to UTF-8)`;
-  return {
+  const result: ToolResult = {
     output: `Replaced ${replacements} occurrence${replacements === 1 ? "" : "s"} in ${display}${conversionNote}.`,
     isError: false,
     rawOutput: {
@@ -6253,6 +6398,7 @@ async function toolEditFile(args: Record<string, unknown>, context: ToolContext)
     },
     ...(acpContent.length === 0 ? {} : { acpContent }),
   };
+  return preparedEdit(context, [filePath], () => writeTextFileAtomic(filePath, newText, true, context.signal, buffer), result);
 }
 
 interface EditSpec {
@@ -6727,7 +6873,7 @@ function buildBatchResult(
       file.existed ? file.original : null,
       file.deleted ? "" : file.text,
     );
-    if (diff !== undefined) diffs.push(...diff);
+    diffs.push(...diff);
     if (!file.deleted && file.convertedFrom !== undefined) {
       diffs.push(makeConversionAcpNote(context.workspace.display(file.filePath), file.convertedFrom));
     }
@@ -6791,6 +6937,7 @@ async function commitPendingWrites(
     }
     for (const entry of staged) {
       if (entry.file.deleted) {
+        await verifyTargetUnchanged(entry.file.filePath, entry.file.originalBytes ?? entry.file.original);
         try {
           await fs.promises.unlink(entry.file.filePath);
         } catch (error) {
@@ -6801,6 +6948,7 @@ async function commitPendingWrites(
           ? (entry.file.originalBytes ?? entry.file.original)
           : null;
         await renameWithWindowsRetry(entry.tempPath!, entry.file.filePath, {
+          verifyBeforeFirstAttempt: true,
           signal,
           verifyUnchanged: () => verifyTargetUnchanged(entry.file.filePath, expectedOriginal),
         });
@@ -6837,7 +6985,7 @@ async function commitPendingWrites(
           } catch (rollbackError) {
             const concurrentChange =
               rollbackError instanceof Error &&
-              rollbackError.message.startsWith("Aborted retry for ");
+              rollbackError.message.startsWith("Aborted edit for ");
             if (concurrentChange) {
               preservedBackups.add(backupPath);
               rollbackFailures.push(
@@ -6870,7 +7018,7 @@ async function commitPendingWrites(
               }
               if (!current.equals(Buffer.from(entry.file.text, "utf8"))) {
                 throw new Error(
-                  `Aborted retry for ${entry.file.filePath}: the file was modified by another process while waiting for the lock.`,
+                  `Aborted edit for ${entry.file.filePath}: the file was modified by another process before the edit could be applied.`,
                 );
               }
             },
@@ -6886,7 +7034,7 @@ async function commitPendingWrites(
         } catch (unlinkError) {
           const concurrentChange =
             unlinkError instanceof Error &&
-            unlinkError.message.startsWith("Aborted retry for ");
+            unlinkError.message.startsWith("Aborted edit for ");
           if (concurrentChange) {
             rollbackFailures.push(
               `${entry.file.filePath} (skipped removing newly created file because it changed concurrently)`,
@@ -6917,7 +7065,7 @@ async function commitPendingWrites(
   }
 }
 
-async function toolEditBatch(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
+async function toolEditBatch(args: Record<string, unknown>, context: ToolContext): Promise<PreparedEdit> {
   const edits = parseEditSpecs(args.edits);
   const pending = new Map<string, PendingFileWrite>();
   let totalReplacements = 0;
@@ -6968,8 +7116,7 @@ async function toolEditBatch(args: Record<string, unknown>, context: ToolContext
     totalReplacements += replacements;
   }
   const files = [...pending.values()];
-  await commitPendingWrites(files, context.signal);
-  return buildBatchResult(
+  const result = buildBatchResult(
     context,
     files,
     [
@@ -6989,9 +7136,10 @@ async function toolEditBatch(args: Record<string, unknown>, context: ToolContext
       })),
     },
   );
+  return preparedEdit(context, files.map((file) => file.filePath), () => commitPendingWrites(files, context.signal), result);
 }
 
-async function toolApplyPatch(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
+async function toolApplyPatch(args: Record<string, unknown>, context: ToolContext): Promise<PreparedEdit> {
   const hasPatch = args.patch !== undefined;
   const hasEdits = args.edits !== undefined;
   if (hasPatch === hasEdits) {
@@ -7047,8 +7195,7 @@ async function toolApplyPatch(args: Record<string, unknown>, context: ToolContex
     });
   }
   const fileList = [...pending.values()];
-  await commitPendingWrites(fileList, context.signal);
-  return buildBatchResult(
+  const result = buildBatchResult(
     context,
     fileList,
     [
@@ -7069,6 +7216,7 @@ async function toolApplyPatch(args: Record<string, unknown>, context: ToolContex
       })),
     },
   );
+  return preparedEdit(context, fileList.map((file) => file.filePath), () => commitPendingWrites(fileList, context.signal), result);
 }
 
 // Uses PowerShell's Continue mode and inspects the error stream so warnings,
@@ -7136,6 +7284,7 @@ function createAnsiStreamStripper(): {
 
 function buildShellChildEnv(extraEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return mergeChildEnv(buildChildEnv(process.env), {
+    ...(process.platform === "win32" ? { NoDefaultCurrentDirectoryInExePath: undefined } : {}),
     ...extraEnv,
     FORCE_COLOR: undefined,
     CLICOLOR_FORCE: undefined,
@@ -7298,6 +7447,7 @@ export async function runHookCommand(
 export type ShellJobStatus = "running" | "completed" | "failed" | "timed_out" | "killed";
 
 export interface ShellJobSnapshot {
+  persistent?: boolean;
   id: string;
   command: string;
   status: ShellJobStatus;
@@ -7316,6 +7466,7 @@ export interface ShellJobSnapshot {
 }
 
 interface ManagedShellJob {
+  persistent: boolean;
   id: string;
   command: string;
   child: ChildProcess;
@@ -7365,6 +7516,7 @@ export class ShellJobManager {
     command: string,
     timeoutMs: number,
     cwd: string,
+    persistent = false,
   ): { id: string; pid: number | undefined; status: ShellJobStatus } {
     const shell = detectShell();
     const script = shell.kind === "powershell" ? wrapPowerShellCommand(command) : command;
@@ -7377,6 +7529,7 @@ export class ShellJobManager {
       stdio: ["ignore", "pipe", "pipe"],
     });
     const job: ManagedShellJob = {
+      persistent,
       id,
       command,
       child,
@@ -7487,6 +7640,7 @@ export class ShellJobManager {
   private snapshot(job: ManagedShellJob): ShellJobSnapshot {
     return {
       id: job.id,
+      ...(job.persistent ? { persistent: true } : {}),
       command: job.command,
       status: job.status,
       pid: job.pid,
@@ -7670,6 +7824,7 @@ async function runChildProcess(
   extraEnv?: NodeJS.ProcessEnv,
 ): Promise<{ result: ToolResult; timedOut: boolean }> {
   const maxStreamChars = 200_000;
+  const capture = context.shellOutputDirectory === undefined ? undefined : new ShellOutputCapture(context.shellOutputDirectory);
 
   return await new Promise((resolve) => {
     let settled = false;
@@ -7705,8 +7860,8 @@ async function runChildProcess(
       const exitCode = code ?? (closeSignal ? 128 : null);
       const cleanStdout = stripAnsi(stdout);
       const cleanStderr = stripAnsi(stderr);
-      const stdoutText = stdoutTruncated ? cleanStdout.slice(-20_000) : truncateMiddle(cleanStdout, 20_000);
-      const stderrText = stderrTruncated ? cleanStderr.slice(-20_000) : truncateMiddle(cleanStderr, 20_000);
+      const stdoutText = stdoutTruncated ? cleanStdout.slice(-SHELL_PREVIEW_STREAM_CHARS) : truncateMiddle(cleanStdout, SHELL_PREVIEW_STREAM_CHARS);
+      const stderrText = stderrTruncated ? cleanStderr.slice(-SHELL_PREVIEW_STREAM_CHARS) : truncateMiddle(cleanStderr, SHELL_PREVIEW_STREAM_CHARS);
       const lines: string[] = [];
       if (timedOut) {
         lines.push(
@@ -7719,8 +7874,8 @@ async function runChildProcess(
       } else if (spawnError !== undefined) {
         lines.push(`Error: Could not start ${processLabel}: ${spawnError.message}`);
       }
-      const stdoutDisplayTruncated = stdoutTruncated || cleanStdout.length > 20_000;
-      const stderrDisplayTruncated = stderrTruncated || cleanStderr.length > 20_000;
+      const stdoutDisplayTruncated = stdoutTruncated || cleanStdout.length > SHELL_PREVIEW_STREAM_CHARS;
+      const stderrDisplayTruncated = stderrTruncated || cleanStderr.length > SHELL_PREVIEW_STREAM_CHARS;
       const stdoutRawTruncated = stdoutTruncated || cleanStdout.length > 10_000;
       const stderrRawTruncated = stderrTruncated || cleanStderr.length > 10_000;
       lines.push(`exit code: ${exitCode === null ? "unknown" : exitCode}`);
@@ -7729,7 +7884,16 @@ async function runChildProcess(
       );
       lines.push(`stdout:\n${stdoutText || "(empty)"}${stdoutTruncated ? "\n(earlier stdout truncated)" : ""}`);
       lines.push(`stderr:\n${stderrText || "(empty)"}${stderrTruncated ? "\n(earlier stderr truncated)" : ""}`);
-      const output = truncateMiddle(lines.join("\n"), MAX_MODEL_OUTPUT_CHARS);
+      const clipped = stdoutDisplayTruncated || stderrDisplayTruncated;
+      const saved = capture?.finish(clipped && !aborted);
+      const truncatedStreams = saved?.truncatedStreams ?? [];
+      const savedTruncation = truncatedStreams.length > 0
+        ? `\nSaved ${truncatedStreams.join(" and ")} reached the ${SHELL_OUTPUT_LIMIT_MIB} MiB limit per stream. Later output was omitted from the log.`
+        : "";
+      const note = saved !== undefined
+        ? `\nSaved output ID: ${saved.id}. Use shell_output with this output_id to search or read stdout or stderr.${savedTruncation}`
+        : capture !== undefined && clipped && !aborted ? "\nThe clipped shell output could not be saved." : "";
+      const output = `${truncateMiddle(lines.join("\n"), MAX_MODEL_OUTPUT_CHARS - note.length)}${note}`;
       const isError = timedOut || aborted || spawnError !== undefined || exitCode !== 0;
       return {
         output,
@@ -7743,6 +7907,8 @@ async function runChildProcess(
           stdoutBytes,
           stderrBytes,
           stderrNonEmpty: stderrBytes > 0,
+          ...(saved === undefined ? {} : { output_id: saved.id }),
+          ...(truncatedStreams.length === 0 ? {} : { savedOutputTruncatedStreams: truncatedStreams }),
           ...(stdoutRawTruncated ? { stdoutTruncated: true } : {}),
           ...(stderrRawTruncated ? { stderrTruncated: true } : {}),
           ...(spawnError === undefined ? {} : { error: spawnError.message }),
@@ -7757,6 +7923,7 @@ async function runChildProcess(
       if (abortFallback !== undefined) clearTimeout(abortFallback);
       if (timeoutFallback !== undefined) clearTimeout(timeoutFallback);
       context.signal.removeEventListener("abort", onAbort);
+      capture?.discard();
       resolve({ result, timedOut });
     };
 
@@ -7775,6 +7942,7 @@ async function runChildProcess(
 
     const onAbort = () => {
       aborted = true;
+      capture?.discard();
       terminateProcessTree(child.pid);
       abortFallback = setTimeout(() => {
         finish({
@@ -7793,6 +7961,7 @@ async function runChildProcess(
 
     const appendClean = (stream: "stdout" | "stderr", clean: string): void => {
       if (settled || clean.length === 0) return;
+      if (!aborted) capture?.append(stream, clean);
       if (stream === "stdout") {
         if (!aborted && !timedOut) context.onOutput?.("stdout", clean);
         stdout += clean;
@@ -8200,6 +8369,8 @@ async function toolShell(args: Record<string, unknown>, context: ToolContext): P
   const command = requiredString(args, "command");
   if (command.trim().length === 0) throw new Error("Argument \"command\" cannot be empty.");
   const background = booleanArg(args, "background") ?? false;
+  const persistent = booleanArg(args, "persistent") ?? false;
+  if (persistent && !background) throw new ToolInputError("persistent requires background: true.");
   const timeoutMs = background
     ? integerArg(args, "timeout_ms", {
         optional: true,
@@ -8216,7 +8387,7 @@ async function toolShell(args: Record<string, unknown>, context: ToolContext): P
     if (context.jobs === undefined) {
       throw new Error("Background jobs are not available in this context.");
     }
-    const started = context.jobs.start(command, timeoutMs, context.workspace.cwd);
+    const started = context.jobs.start(command, timeoutMs, context.workspace.cwd, persistent);
     const output = `Started background job ${started.id}${started.pid === undefined ? "" : ` (pid ${started.pid})`}. Use job_wait, job_output, job_kill, or job_list.`;
     return {
       output,
@@ -9051,6 +9222,47 @@ async function toolInspectGit(args: Record<string, unknown>, context: ToolContex
       ...(truncated ? { truncated: true } : {}),
       type: "text",
       text: boundRawOutputText(conflictListOutput),
+    },
+  };
+}
+
+function parseShellOutputArgs(args: Record<string, unknown>): ShellOutputRequest {
+  const id = requiredString(args, "output_id");
+  if (!SHELL_OUTPUT_ID.test(id)) throw new ToolInputError("Invalid shell output ID.");
+  const stream = stringArg(args, "stream", { optional: true }) ?? "stdout";
+  if (stream !== "stdout" && stream !== "stderr") throw new ToolInputError('Argument "stream" must be stdout or stderr.');
+  const startLine = integerArg(args, "start_line", { optional: true, min: 1, max: Number.MAX_SAFE_INTEGER }) ?? 1;
+  const startColumn = integerArg(args, "start_column", { optional: true, min: 1, max: Number.MAX_SAFE_INTEGER }) ?? 1;
+  const limit = integerArg(args, "limit", { optional: true, min: 1, max: SHELL_OUTPUT_PAGE_MAX_LINES }) ?? 40;
+  const query = stringArg(args, "query", { optional: true });
+  if (query !== undefined && (query.length === 0 || query.length > SHELL_OUTPUT_QUERY_MAX_CHARS || /[\r\n]/u.test(query))) {
+    throw new ToolInputError(`Argument "query" must contain 1–${SHELL_OUTPUT_QUERY_MAX_CHARS} characters on one line.`);
+  }
+  return { id, stream, startLine, startColumn, limit, query };
+}
+
+async function toolShellOutput(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
+  const request = parseShellOutputArgs(args);
+  if (context.shellOutputDirectory === undefined) throw new ToolInputError("Saved shell output is unavailable outside a session.");
+  const result = await readShellOutput(context.shellOutputDirectory, request, context.signal);
+  const continuation = result.next === undefined ? "" :
+    `\nTo continue, call shell_output with ${JSON.stringify({
+      output_id: request.id, stream: request.stream, start_line: result.next.line, start_column: result.next.column,
+      limit: request.limit, query: request.query,
+    })}.`;
+  const detail = result.lines.length > 0 ? result.lines.join("\n") : request.query === undefined ? "No output at this line." : "No matching lines.";
+  const truncation = result.truncated
+    ? `\nSaved ${request.stream} reached the ${SHELL_OUTPUT_LIMIT_MIB} MiB limit. Later output was omitted from the log.`
+    : "";
+  return {
+    output: `Saved shell output ${request.id} (${request.stream})\n${detail}${continuation}${truncation}`,
+    isError: false,
+    rawOutput: {
+      output_id: request.id,
+      stream: request.stream,
+      lines: result.lines,
+      ...(result.truncated === true ? { truncated: true } : {}),
+      ...(result.next === undefined ? {} : { next_line: result.next.line, next_column: result.next.column }),
     },
   };
 }
@@ -10242,17 +10454,19 @@ export async function executeTool(
       case "web_search":
         return await toolWebSearch(args, context);
       case "write_file":
-        return await toolWriteFile(args, context);
       case "edit_file":
-        return await toolEditFile(args, context);
       case "edit_batch":
-        return await toolEditBatch(args, context);
-      case "apply_patch":
-        return await toolApplyPatch(args, context);
+      case "apply_patch": {
+        const edit = await prepareEdit(name, args, context);
+        await edit.commit();
+        return edit.result;
+      }
       case "shell":
         return await toolShell(args, context);
       case "run_snippet":
         return await toolRunScript(args, context);
+      case "shell_output":
+        return await toolShellOutput(args, context);
       case "job_output":
         return toolJobOutput(args, context);
       case "job_wait":
@@ -10348,6 +10562,7 @@ export function toolKindForName(name: string): ToolKind {
     case "job_wait":
     case "job_kill":
       return "execute";
+    case "shell_output":
     case "job_output":
     case "job_list":
     case "subagent_status":

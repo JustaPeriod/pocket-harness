@@ -1,0 +1,55 @@
+name: Windows tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: PowerShell ${{ matrix.powershell }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        powershell: ['7', '5.1']
+    env:
+      POCKET_HARNESS_NO_CONFIG: '1'
+      EXPECTED_POWERSHELL: ${{ matrix.powershell }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Verify the shell and run the suite
+        shell: powershell
+        run: |
+          if ($env:EXPECTED_POWERSHELL -eq '5.1') {
+            $pwshDirectories = @(Get-Command pwsh -CommandType Application -All -ErrorAction SilentlyContinue | ForEach-Object {
+              Split-Path -Parent $_.Source
+            })
+            $env:Path = ($env:Path -split ';' | Where-Object {
+              $pwshDirectories -notcontains $_.Trim().Trim('"').TrimEnd('\', '/')
+            }) -join ';'
+            # Let Windows PowerShell initialize its own module path for child processes.
+            Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+          }
+          @'
+          import { execFileSync } from 'node:child_process';
+          import { detectShell } from './dist/shell.js';
+          const shell = detectShell();
+          const version = execFileSync(shell.executable, [
+            ...shell.argsPrefix, '$PSVersionTable.PSVersion.ToString()',
+          ], { encoding: 'utf8' }).trim();
+          console.log(`${shell.label} ${version}`);
+          if (!version.startsWith(`${process.env.EXPECTED_POWERSHELL}.`)) process.exitCode = 1;
+          '@ | node --input-type=module -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test --test-concurrency=1 --test-timeout=45000 'test/*.test.mjs'
+          exit $LASTEXITCODE

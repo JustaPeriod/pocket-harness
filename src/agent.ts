@@ -2,6 +2,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
 
 import { abortError, isAbortError, throwIfAborted } from "./abort.js";
+import { modelSupportsImages } from "./providerProfile.js";
 import { APP_TITLE } from "./version.js";
 import { STARTUP_CATALOG_GRACE_MS, type CatalogLookup, type CatalogModel } from "./catalog.js";
 import {
@@ -98,6 +99,7 @@ import {
   TOOL_DEFINITIONS,
   describeToolCall,
   executeTool,
+  prepareEdit,
   parseAskUserArgs,
   parseToolArguments,
   runHookCommand,
@@ -146,6 +148,14 @@ class MediaCompactionError extends Error {
 }
 
 const MAX_COMPACTION_OUTPUT_RETRIES = 2;
+const MAX_AUTOMATIC_COMPACTION_FAILURES = 2;
+const MAX_ACTIVE_COMPACTION_INPUT_TOKENS = 32_768;
+const MAX_ACTIVE_COMPACTION_OUTPUT_TOKENS = 8_192;
+const ACTIVE_TURN_COMPACTION_INSTRUCTIONS = [
+  "Summarize completed work inside the current turn. The original user request and the most recent work remain in the conversation.",
+  "Carry forward relevant facts from the previous summary. Preserve verified values, units, decision precedence, corrections, failures, and source paths or commands needed to resume.",
+  "Preserve relevant facts from transient tool output that cannot be recovered by rereading a file. Distinguish current decisions from superseded or unverified ones.",
+].join(" ");
 const LIVE_OUTPUT_CHARS = 8_000;
 /** Far above what a command normally prints between two updates; bounds one that floods its output. */
 const LIVE_OUTPUT_DELTA_CHARS = 64_000;
@@ -175,6 +185,16 @@ interface PrecomputeInFlight {
   waiters: number;
 }
 
+interface AutomaticCompactionAttempt {
+  messages: readonly WireMessage[];
+  historySummary: string | undefined;
+  model: string;
+  effort: ReasoningEffort | "default";
+  config: HarnessConfig;
+  failures: number;
+  mediaFailure?: MediaCompactionError;
+}
+
 export interface SessionCheckpoint {
   messages: WireMessage[];
   archivedMessages: WireMessage[];
@@ -197,6 +217,17 @@ interface HookOutcome {
   output: string;
 }
 
+type ToolAttachment = WireImage | Extract<WireContentPart, { type: "file" }>;
+
+function attachmentPart(item: ToolAttachment): WireContentPart {
+  return "type" in item && item.type === "file" ? item : { type: "image", data: item.data, mimeType: item.mimeType };
+}
+
+const PLAN_TOOLS = new Set([
+  "read_file", "list_dir", "search_files", "glob", "inspect_git", "web_search", "web_fetch", "ask_user",
+  "job_list", "job_output", "shell_output", "subagent_list", "subagent_status", "skill",
+]);
+
 interface ToolCallMetadata {
   success?: boolean;
   instructionTargets?: string[];
@@ -207,7 +238,7 @@ interface ToolCallMetadata {
 
 interface ToolCallOutcome {
   output: string;
-  images: WireImage[];
+  images: ToolAttachment[];
   cancelled: boolean;
   instructionTargets?: string[];
   loadedInstructionPaths?: string[];
@@ -231,6 +262,12 @@ function isPrunedToolOutput(content: string): boolean {
   );
 }
 
+function isCompactionSizeFailure(error: unknown): boolean {
+  return (error instanceof LlmError && (error.code === "compaction_summary_truncated" ||
+    error.code === "compaction_transcript_unavailable")) ||
+    isContextOverflowError(error) || isOutputLimitError(error);
+}
+
 export interface AgentSession {
   id: string;
   cwd: string;
@@ -244,12 +281,16 @@ export interface AgentSession {
   archived?: boolean;
   clientSystemPrompt?: ClientSystemPrompt;
   model: string;
-  reasoningEffort: ReasoningEffort;
+  reasoningEffort: ReasoningEffort | "default";
   fullAccess?: boolean;
+  planMode?: boolean;
+  waitForTurnWork?: boolean;
   efficientMode?: boolean;
   efficientModeInjected?: boolean;
   contextWindow?: number;
   maxOutputTokens?: number;
+  supportsImages?: boolean;
+  supportedEfforts?: readonly ReasoningEffort[];
   compactionOutputCap?: { model: string; tokens: number };
   historySummary?: string;
   lastCompaction?: CompactionMetadata;
@@ -259,6 +300,7 @@ export interface AgentSession {
   tokenEstimateRatio?: number;
   precomputedCompaction?: PrecomputedCompaction;
   precomputeInFlight?: PrecomputeInFlight;
+  automaticCompactionAttempts?: Map<number, AutomaticCompactionAttempt>;
   messages: WireMessage[];
   archivedMessages: WireMessage[];
   transcript: TranscriptEntry[];
@@ -308,20 +350,21 @@ export interface AgentSession {
   deleted?: boolean;
 }
 
-function beginMediaCompactionTransaction(session: AgentSession, host: AgentHost, options: { publishStarts?: boolean; publishDeltas?: boolean; always?: boolean } = {}): {
+function beginCompactionTransaction(session: AgentSession, host: AgentHost, options: { manual?: boolean } = {}): {
   host: AgentHost;
   rollback(error: unknown): Promise<void>;
   publish(): Promise<void>;
-} | undefined {
+} {
   const hasMedia = session.messages.some((message) =>
     Array.isArray(message.content) && message.content.some((part) => part.type === "audio" || part.type === "file"),
   );
-  if (!options.always && !hasMedia) return undefined;
+  const publishStarts = options.manual === true || !hasMedia;
   const original = {
     model: session.model,
     messages: [...session.messages],
     archivedMessages: [...session.archivedMessages],
     historySummary: session.historySummary,
+    contextUsedTokens: session.contextUsedTokens,
     lastCompaction: session.lastCompaction === undefined ? undefined : { ...session.lastCompaction },
     providerPromptTokens: session.providerPromptTokens,
     providerPromptMessageCount: session.providerPromptMessageCount,
@@ -334,10 +377,10 @@ function beginMediaCompactionTransaction(session: AgentSession, host: AgentHost,
     emit: async (event) => {
       if (event.type === "compaction_started" || event.type === "compaction_summary_delta" || event.type === "compaction_completed" || event.type === "compaction_failed") {
         events.push(event);
-        if (event.type === "compaction_started" && options.publishStarts === true) {
+        if (event.type === "compaction_started" && publishStarts) {
           deliveredStarts.add(event.compactionId);
           await host.emit(event);
-        } else if (event.type === "compaction_summary_delta" && options.publishDeltas === true && !hasMedia) {
+        } else if (event.type === "compaction_summary_delta" && !hasMedia) {
           await host.emit(event);
         }
       } else {
@@ -355,16 +398,16 @@ function beginMediaCompactionTransaction(session: AgentSession, host: AgentHost,
       session.historySummary = original.historySummary;
       session.lastCompaction = original.lastCompaction;
       if (session.model === original.model) {
+        session.contextUsedTokens = original.contextUsedTokens;
         session.providerPromptTokens = original.providerPromptTokens;
         session.providerPromptMessageCount = original.providerPromptMessageCount;
         session.providerResponseState = original.providerResponseState;
         session.compactionOutputCap = original.compactionOutputCap;
       }
-      const failed = events.findLast((event) => event.type === "compaction_failed");
-      const started = failed?.type === "compaction_failed"
-        ? events.find((event) => event.type === "compaction_started" && event.compactionId === failed.compactionId)
-        : events.findLast((event) => event.type === "compaction_started");
-      if (started?.type === "compaction_started") {
+      const lastStarted = events.findLast((event) => event.type === "compaction_started");
+      for (const started of events) {
+        if (started.type !== "compaction_started" || (!deliveredStarts.has(started.compactionId) && started !== lastStarted)) continue;
+        const failed = events.find((event) => event.type === "compaction_failed" && event.compactionId === started.compactionId);
         if (!deliveredStarts.has(started.compactionId)) await host.emit(started);
         await host.emit(failed?.type === "compaction_failed" ? failed : {
           type: "compaction_failed",
@@ -377,7 +420,7 @@ function beginMediaCompactionTransaction(session: AgentSession, host: AgentHost,
     async publish() {
       for (const event of events) {
         if (event.type === "compaction_started" && deliveredStarts.has(event.compactionId)) continue;
-        if (event.type === "compaction_summary_delta" && options.publishDeltas === true && !hasMedia) continue;
+        if (event.type === "compaction_summary_delta" && !hasMedia) continue;
         await host.emit(event);
       }
     },
@@ -440,6 +483,7 @@ const PARALLEL_READ_BUILTIN_TOOLS = new Set([
   "web_search",
   "job_list",
   "job_output",
+  "shell_output",
   "subagent_list",
   "subagent_status",
   "skill",
@@ -639,7 +683,8 @@ function toStoredSession(session: AgentSession): StoredSession {
       ? {}
       : { clientSystemPrompt: session.clientSystemPrompt }),
     model: session.model,
-    reasoningEffort: session.reasoningEffort,
+    reasoningEffort: session.reasoningEffort === "off" ? "disabled" : session.reasoningEffort,
+    ...(session.planMode ? { planMode: true } : {}),
     ...(session.fullAccess === undefined ? {} : { fullAccess: session.fullAccess }),
     ...(session.efficientMode === undefined ? {} : { efficientMode: session.efficientMode }),
     ...(session.historySummary === undefined
@@ -692,8 +737,12 @@ function stopReasonForFinish(finishReason: string | null): StopReason {
   return "end_turn";
 }
 
+function userRequest(text: string): string {
+  return /^\s*<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>\s*<user_request>([\s\S]*)<\/user_request>\s*$/u.exec(text)?.[1]?.trim() ?? text;
+}
+
 function titleFromPrompt(text: string): string | undefined {
-  const firstLine = text
+  const firstLine = userRequest(text)
     .split(/\r?\n/u)
     .map((line) => line.trim())
     .find((line) => line.length > 0);
@@ -762,7 +811,7 @@ export function repairWireMessages(messages: readonly WireMessage[]): {
       out.push({
         role: "tool",
         tool_call_id: id,
-        content: "Error: Tool execution did not complete before the session was interrupted.",
+        content: "Error: The tool result was not saved before the session was interrupted. The tool may have taken effect. Check the current state before retrying.",
       });
       repaired = true;
     }
@@ -777,6 +826,7 @@ export function repairWireMessages(messages: readonly WireMessage[]): {
     let msg: WireMessage = raw;
     const invalidKeys: Array<Exclude<keyof WireMessage, "role" | "content">> = [];
     if (msg.origin !== undefined && msg.origin !== "tool") invalidKeys.push("origin");
+    if (msg.activeTurnSummary !== undefined && (msg.activeTurnSummary !== true || msg.role !== "assistant")) invalidKeys.push("activeTurnSummary");
     if (msg.loadedInstructionPaths !== undefined &&
         (!Array.isArray(msg.loadedInstructionPaths) || !msg.loadedInstructionPaths.every((entry) => typeof entry === "string"))) {
       invalidKeys.push("loadedInstructionPaths");
@@ -785,6 +835,7 @@ export function repairWireMessages(messages: readonly WireMessage[]): {
       invalidKeys.push("skillOutputLength");
     }
     if (msg.reasoning_items !== undefined && !Array.isArray(msg.reasoning_items)) invalidKeys.push("reasoning_items");
+    if (msg.role !== "assistant" && msg.chatContinuation !== undefined) invalidKeys.push("chatContinuation");
     if (msg.role !== "assistant" && msg.tool_calls !== undefined) invalidKeys.push("tool_calls");
     if (msg.role !== "tool" && msg.tool_call_id !== undefined) invalidKeys.push("tool_call_id");
     if (invalidKeys.length > 0) {
@@ -848,6 +899,7 @@ export function repairWireMessages(messages: readonly WireMessage[]): {
           validCalls.push({
             id,
             type: "function",
+            ...(typeof tc.googleThoughtSignature === "string" ? { googleThoughtSignature: tc.googleThoughtSignature } : {}),
             function: {
               name,
               arguments: argsValid ? rawArgs : "{}",
@@ -858,7 +910,7 @@ export function repairWireMessages(messages: readonly WireMessage[]): {
         }
       }
 
-      const hasReasoning = Array.isArray(msg.reasoning_items) && msg.reasoning_items.length > 0;
+      const hasReasoning = msg.chatContinuation !== undefined || (Array.isArray(msg.reasoning_items) && msg.reasoning_items.length > 0);
       const hasContent = hasVisibleWireContent(msg.content);
 
       if (validCalls.length === 0 && !hasContent && !hasReasoning) {
@@ -909,6 +961,15 @@ function attachTrailingLiveStateFallback(
 
 export class HarnessCore {
   private readonly runningSubagentIds = new Map<string, Promise<void>>();
+  private readonly failedActiveCompactions = new WeakMap<AgentSession, {
+    request: WireMessage;
+    first: WireMessage;
+    previous: WireMessage | undefined;
+    historySummary: string | undefined;
+    config: HarnessConfig;
+    model: string;
+    effort: ReasoningEffort | "default";
+  }>();
   private readonly turnSubagentsBySignal = new WeakMap<AbortSignal, Set<string>>();
   private readonly skillFileCache = new Map<string, CachedSkillFile>();
   private configUiServer: import("./configUi.js").ConfigUiServer | undefined;
@@ -978,7 +1039,7 @@ export class HarnessCore {
       ...(disabledTools === undefined ? {} : { disabledTools }),
       ...(options?.subagentParentSessionId === undefined ? {} : { subagentParentSessionId: options.subagentParentSessionId }),
       model: effectiveConfig.model,
-      reasoningEffort: effectiveConfig.reasoningEffort ?? "off",
+      reasoningEffort: effectiveConfig.reasoningEffort ?? "default",
       config: structuredClone(effectiveConfig),
       configGeneration: options?.configGeneration ?? this.configReloadGeneration,
       fullAccess,
@@ -1068,11 +1129,16 @@ export class HarnessCore {
         ? { clientSystemPrompt: undefined }
         : { clientSystemPrompt: effectiveSystemPrompt }),
       model: stored.model ?? effectiveConfig.model,
-      reasoningEffort:
-        parseReasoningEffort(stored.reasoningEffort) ?? effectiveConfig.reasoningEffort ?? "off",
+      // An old "off" omitted the setting on the wire. Only newly saved "disabled" is explicit.
+      reasoningEffort: stored.reasoningEffort === "default" || stored.reasoningEffort === "off"
+        ? "default"
+        : stored.reasoningEffort === "disabled"
+          ? "off"
+          : parseReasoningEffort(stored.reasoningEffort) ?? effectiveConfig.reasoningEffort ?? "default",
       config: structuredClone(effectiveConfig),
       configGeneration: options?.configGeneration ?? this.configReloadGeneration,
       fullAccess,
+      planMode: stored.planMode === true,
       ...(efficientModeOverride === undefined ? { efficientMode: undefined } : { efficientMode: efficientModeOverride }),
       efficientModeInjected: effectiveEfficientMode,
       ...(effectiveConfig.contextWindow === undefined
@@ -1185,7 +1251,10 @@ export class HarnessCore {
       ...(source.title === undefined ? {} : { title: source.title }),
       model: source.model,
       reasoningEffort: source.reasoningEffort,
+      supportsImages: source.supportsImages,
+      supportedEfforts: source.supportedEfforts,
       fullAccess,
+      planMode: source.planMode === true,
       ...(efficientModeOverride === undefined ? {} : { efficientMode: efficientModeOverride }),
       efficientModeInjected: effectiveEfficientMode,
       ...(source.contextWindow === undefined ? {} : { contextWindow: source.contextWindow }),
@@ -1234,6 +1303,7 @@ export class HarnessCore {
       storedSubagentSummaries: new Map(),
       deleted: false,
     };
+    await this.store.copyShellOutputAsync(source.id, session.id);
     if (options?.persist !== false) {
       await this.store.saveAsync(toStoredSession(session));
     }
@@ -1296,6 +1366,8 @@ export class HarnessCore {
   setSessionModel(session: AgentSession, model: string): void {
     if (session.model === model) return;
     session.model = model;
+    session.supportsImages = undefined;
+    session.supportedEfforts = undefined;
     session.compactionOutputCap = undefined;
     session.providerPromptTokens = undefined;
     session.providerPromptMessageCount = undefined;
@@ -1481,7 +1553,7 @@ export class HarnessCore {
           : " (open this URL in your browser).") +
       (isNoConfigEnv()
         ? " Saved changes will not apply in this run because clean-slate mode (--no-config / POCKET_HARNESS_NO_CONFIG) is active; restart normally to use them."
-        : " Saved changes apply to new sessions (running sessions keep their current settings; changing dataDir requires a restart).") +
+        : " Start a new thread after saving. Running sessions keep their current settings. Changing dataDir requires a restart.") +
       " Click 'Close helper' in the page or run /config close when finished."
     );
   }
@@ -1565,7 +1637,7 @@ export class HarnessCore {
       return "cancelled";
     }
     if (!hasAttachments) {
-      const configMatch = /^\/config(?:\s+([\s\S]*))?$/u.exec(userText.trim());
+      const configMatch = /^\/config(?:\s+([\s\S]*))?$/u.exec(userRequest(prompt.wrappedRequestText ?? userText).trim());
       if (configMatch !== null) {
         const notice = await this.handleConfigCommand(configMatch[1], signal);
         if (promptCancelled()) return "cancelled";
@@ -1577,11 +1649,17 @@ export class HarnessCore {
     const issues = configIssues(sessionCfg, []);
     if (issues.length > 0) {
       throw new HarnessError(
-        `Pocket Harness is not configured. ${issues.join(" ")} Run "pocket-harness config" or edit ~/.pocket-harness/config.json, then run "pocket-harness doctor".`,
+        `Pocket Harness is not configured. ${issues.join(" ")} Enter /config in chat, save your settings, then start a new thread. You can also run "pocket-harness config" separately and restart the harness.`,
       );
     }
     if (userText.trim().length === 0 && !hasAttachments) {
       throw new HarnessError("Prompt is empty.");
+    }
+    const activeRequestConfig = this.sessionConfig(session);
+    const activeModel = sentRequestModel(activeRequestConfig);
+    const textOnly = modelSupportsImages(activeRequestConfig, activeModel) === false;
+    if (textOnly && (promptImages.length > 0 || prompt.parts?.some((part) => part.type === "image"))) {
+      throw new HarnessError(`Model "${activeModel}" does not support image input. Remove the image or choose a model that supports images.`);
     }
     this.repairSessionHistory(session);
     await this.store.assertAttachmentCapacityAsync(session.id, session, [
@@ -1651,7 +1729,7 @@ export class HarnessCore {
     if (promptCancelled()) return "cancelled";
 
     try {
-      await this.ensureExtensionsLoaded(session, host, signal);
+      if (!session.planMode) await this.ensureExtensionsLoaded(session, host, signal);
     } catch (error) {
       if (promptCancelled() || error instanceof CancelledWithOutputError) return "cancelled";
       throw error;
@@ -1712,7 +1790,7 @@ export class HarnessCore {
     if (promptCancelled()) return "cancelled";
     this.pushUndoCheckpoint(session);
     if (session.title === undefined) {
-      session.title = titleFromPrompt(originalUserText);
+      session.title = titleFromPrompt(prompt.wrappedRequestText ?? originalUserText);
     }
     let promptParts = prompt.parts;
     if (promptParts !== undefined) {
@@ -1739,6 +1817,14 @@ export class HarnessCore {
             ]
           : undefined;
     const userEntry = transcriptEntry("user", userText, effectiveParts);
+    if (textOnly && session.messages.some((message) =>
+      Array.isArray(message.content) && message.content.some((part) => part.type === "image"))) {
+      await host.emit({
+        type: "message_delta",
+        messageId: newId("msg"),
+        text: `Earlier images will be omitted from requests to "${activeModel}" because it does not support image input.`,
+      });
+    }
     session.transcript.push(userEntry);
     session.messages.push({
       role: "user",
@@ -1769,17 +1855,18 @@ export class HarnessCore {
       if (promptCancelled()) return "cancelled";
     }
 
+    const priorJobs = session.waitForTurnWork ? new Set(session.shellJobs.list().map((job) => job.id)) : undefined;
     const turnSubagents = new Set<string>();
     this.turnSubagentsBySignal.set(signal, turnSubagents);
-    const cancelledSubagents: ManagedSubagent[] = [];
+    const cancelledSubagents: string[] = [];
     const cancellationSaves: Promise<void>[] = [];
     let cancellationNotice: Promise<void> | undefined;
+    let stopNotice: string | undefined;
     const emitStopNotice = async () => {
       const runningJobs = (session.shellJobs?.list() ?? []).filter((job) => job.status === "running");
       const parts: string[] = [];
       if (cancelledSubagents.length > 0) {
-        const names = cancelledSubagents.map((entry) => `${entry.session.id} (${entry.title})`);
-        parts.push(`Cancelled subagents started by this turn: ${names.join(", ")}.`);
+        parts.push(`Cancelled subagents started by this turn: ${cancelledSubagents.join(", ")}.`);
       }
       if (runningJobs.length > 0) {
         const jobList = runningJobs.map((job) => {
@@ -1790,8 +1877,9 @@ export class HarnessCore {
         parts.push(`Background shell jobs still running: ${jobList}.`);
       }
       if (parts.length > 0) {
+        stopNotice = parts.join("\n");
         try {
-          await host.emit({ type: "message_delta", messageId: newId("msg"), text: parts.join("\n") });
+          await host.emit({ type: "message_delta", messageId: newId("msg"), text: stopNotice });
         } catch {
           // The client may already have disconnected.
         }
@@ -1810,7 +1898,7 @@ export class HarnessCore {
         entry.controller = undefined;
         session.activeSubagents?.delete(entry.session);
         this.cancelBackgroundWork(entry.session);
-        cancelledSubagents.push(entry);
+        cancelledSubagents.push(`${entry.session.id} (${entry.title})`);
         this.resolveSubagentWaiters(entry);
         cancellationSaves.push(this.persistSubagentState(session, entry));
       }
@@ -2209,6 +2297,9 @@ export class HarnessCore {
         if (result.toolCalls.length > 0 && !incompleteToolCalls) {
           assistantMessage.tool_calls = toolCallsToWire(result.toolCalls);
         }
+        if (!incompleteToolCalls && result.chatContinuation !== undefined) {
+          assistantMessage.chatContinuation = result.chatContinuation;
+        }
         if (!incompleteToolCalls && sessionCfg.replayReasoningItems !== false && Array.isArray(result.outputItems)) {
           const reasoningItems = result.outputItems.filter(
             (item) => isPlainRecord(item) && item.type === "reasoning",
@@ -2342,14 +2433,15 @@ export class HarnessCore {
           return { text: sections.join("\n\n"), paths };
         };
         let cancelledDuringTools = false;
-        const returnedImages: Array<{ toolName: string; images: WireImage[] }> = [];
-        const imageMessage = (entries: Array<{ toolName: string; images: WireImage[] }>): WireMessage | undefined => {
+        const returnedImages: Array<{ toolName: string; images: ToolAttachment[] }> = [];
+        const imageMessage = (entries: Array<{ toolName: string; images: ToolAttachment[] }>): WireMessage | undefined => {
           const allImages = entries.flatMap((entry) => entry.images);
           if (allImages.length === 0) return undefined;
           const names = [...new Set(entries.map((entry) => entry.toolName))].join(", ");
           return { role: "user", origin: "tool", content: [
-            { type: "text", text: `Images returned by tool ${names} (${allImages.length} image(s)):` },
-            ...allImages.map((image) => ({ type: "image" as const, data: image.data, mimeType: image.mimeType })),
+            { type: "text", text: allImages.some((item) => "type" in item && item.type === "file")
+              ? `Attachments returned by tool ${names}` : `Images returned by tool ${names} (${allImages.length} image(s)):` },
+            ...allImages.map(attachmentPart),
           ] };
         };
         const enrichedOutcomes = new WeakSet<ToolCallOutcome>();
@@ -2373,7 +2465,7 @@ export class HarnessCore {
         };
         // Reserve images as parallel calls finish, before any of them can emit
         // or persist their results, so their combined size obeys the quota.
-        const reservedToolImages: WireImage[] = [];
+        const reservedToolImages: ToolAttachment[] = [];
         const batches: Array<{ kind: ToolBatchKind; calls: LlmToolCall[]; editPaths?: Set<string> }> = [];
         for (const call of toolCalls) {
           const info = toolBatchInfo(session, call, stepBindings);
@@ -2412,7 +2504,7 @@ export class HarnessCore {
               cancelled: true,
             };
           }
-          const pendingImages: WireImage[] = [];
+          const pendingImages: ToolAttachment[] = [];
           const toolStarted = performance.now();
           let toolOutcome = "returned";
           if (requestConfig.sessionsLog) host.debug?.(`Performance: tool started session=${session.id} tool=${call.name} call=${call.id}`);
@@ -2449,7 +2541,7 @@ export class HarnessCore {
                   ? ` ${error.message}`
                   : "";
               return {
-                output: `Error: Cancelled by the user before this tool completed.${detail}`,
+                output: `Error: The user stopped the turn before a tool result was available.${detail} The tool may have taken effect. Check the current state before retrying.`,
                 images: [],
                 cancelled: true,
               };
@@ -2602,14 +2694,36 @@ export class HarnessCore {
         throw error;
       }
     } finally {
-      signal.removeEventListener("abort", stopTurnWork);
-      this.turnSubagentsBySignal.delete(signal);
-      if (stopReason === "cancelled" || signal.aborted) {
-        stopTurnWork();
-        await Promise.all(cancellationSaves);
-        await cancellationNotice;
+      try {
+        // ACP v1 clients may reclaim the process as soon as the turn becomes idle.
+        if (priorJobs !== undefined && stopReason !== "cancelled" && !signal.aborted) {
+          for (const id of turnSubagents) {
+            const entry = session.subagents?.get(id);
+            if (entry !== undefined) await this.waitForManagedSubagent(entry, 0, signal);
+          }
+          for (const job of session.shellJobs.list()) {
+            if (!priorJobs.has(job.id) && !job.persistent && job.status === "running") {
+              await session.shellJobs.wait(job.id, 0, signal);
+            }
+          }
+          throwIfAborted(signal);
+        }
+      } catch (error) {
+        if (!signal.aborted && !session.deleted) throw error;
+        stopReason = "cancelled";
+      } finally {
+        signal.removeEventListener("abort", stopTurnWork);
+        this.turnSubagentsBySignal.delete(signal);
+        if (stopReason === "cancelled" || signal.aborted) {
+          stopTurnWork();
+          if (stopNotice !== undefined && !session.deleted) {
+            session.messages.push({ role: "assistant", content: `Status when the user stopped the turn.\n${stopNotice}` });
+          }
+          await Promise.all(cancellationSaves);
+          await cancellationNotice;
+        }
+        await this.persistSessionAsync(session, host);
       }
-      await this.persistSessionAsync(session, host);
     }
     return stopReason;
   }
@@ -2618,12 +2732,15 @@ export class HarnessCore {
     return {
       ...this.configForSession(session),
       model: session.model,
-      reasoningEffort: session.reasoningEffort,
+      reasoningEffort: session.reasoningEffort === "default" ? undefined : session.reasoningEffort,
+      requestSupportsImages: session.supportsImages,
+      requestSupportedEfforts: session.supportedEfforts,
       sessionId: session.id,
     };
   }
 
   private sessionBindings(session: AgentSession): McpToolBinding[] {
+    if (session.planMode) return [];
     return [...session.mcpTools, ...(session.pluginTools ?? [])];
   }
 
@@ -2633,6 +2750,7 @@ export class HarnessCore {
   ): ToolDefinition[] {
     const disabled = new Set(session.disabledTools ?? []);
     const builtins = TOOL_DEFINITIONS.filter((tool) => !disabled.has(tool.function.name));
+    if (session.planMode) return builtins.filter((tool) => PLAN_TOOLS.has(tool.function.name));
     const bindings = allBindings.filter(
       (binding) =>
         !disabled.has(binding.modelName) &&
@@ -2740,12 +2858,12 @@ export class HarnessCore {
   }
 
   private summaryContext(session: AgentSession): ConversationSummaryContext {
+    const hasActiveTurnSummary = session.messages.some((message) => message.activeTurnSummary === true);
     let skills: CompactionSkillSummary[] | undefined;
     if (session.loadedSkills !== undefined) {
       if (
         session.loadedSkills.length === 0 ||
-        session.historySummary === undefined ||
-        session.historySummary.trim().length === 0
+        (!session.historySummary?.trim() && !hasActiveTurnSummary)
       ) {
         skills = [];
       } else {
@@ -2785,6 +2903,7 @@ export class HarnessCore {
     const sessionCfg = this.configForSession(session);
     return {
       compaction: session.lastCompaction,
+      hasActiveTurnSummary,
       todos: session.todos,
       jobs,
       contextWindow: this.effectiveWindow(session),
@@ -2888,7 +3007,7 @@ export class HarnessCore {
       session.providerPromptMessageCount === undefined ||
       session.providerPromptMessageCount > session.messages.length
     ) {
-      return this.localContextTokens(session, tools);
+      return this.estimatedContextTokens(session, tools);
     }
     const tokenScale = session.tokenEstimateRatio ?? 1;
     let extra = 0;
@@ -2896,6 +3015,10 @@ export class HarnessCore {
       extra += estimateMessageTokens(session.messages[index]!, tokenScale);
     }
     return session.providerPromptTokens + extra;
+  }
+
+  private estimatedContextTokens(session: AgentSession, tools: readonly ToolDefinition[]): number {
+    return this.localContextTokens(session, tools) * Math.max(1, session.tokenEstimateRatio ?? 1);
   }
 
   private archivedMessageLimit(session?: AgentSession): number {
@@ -2927,7 +3050,13 @@ export class HarnessCore {
     signal: AbortSignal,
     requestConfig: HarnessConfig,
     instructions?: string,
-    options: { silent?: boolean; historySummary?: string } = {},
+    options: {
+      silent?: boolean;
+      historySummary?: string;
+      retryShorterTranscript?: boolean;
+      automaticAttempt?: AutomaticCompactionAttempt;
+      activeRequest?: WireMessage;
+    } = {},
   ): Promise<string> {
     const silent = options.silent === true;
     const priorSummary = Object.hasOwn(options, "historySummary")
@@ -2935,6 +3064,11 @@ export class HarnessCore {
       : session.historySummary;
     const compactionId = newId("compact");
     const policy = this.compactionSettings(session);
+    const activeRequest = options.activeRequest;
+    const transcriptMessages = activeRequest === undefined ? messagesToCompact : [
+      { role: "user" as const, content: truncateMiddle(wireContentText(activeRequest.content), 8_000) },
+      ...messagesToCompact,
+    ];
     // A provider can accept each attachment separately while rejecting their
     // combined size. Summarize one at a time and fold each result forward.
     const attachments = messagesToCompact.flatMap((message) =>
@@ -2956,6 +3090,10 @@ export class HarnessCore {
       const catalogModels: CatalogModel[] = catalogStillLive ? loadedCatalogModels : [];
       const catalogLive = catalogStillLive && (this.catalog?.hasLiveModels() ?? false);
       const sessionCfg = this.configForSession(session);
+      // A current-turn batch can need substantial reasoning even when the raw tail is short.
+      const activeSummaryCap = Math.max(1, Math.min(MAX_ACTIVE_COMPACTION_OUTPUT_TOKENS, Math.floor(policy.windowSize / 6)));
+      const summaryMaxTokens = activeRequest === undefined ? policy.summaryMaxTokens :
+        resolveSummaryMaxTokens(policy.windowSize, activeSummaryCap * 2, sessionCfg.summaryMaxTokens);
       const candidates = resolveCompactionCandidates({
         activeModel: session.model,
         config: sessionCfg,
@@ -2980,11 +3118,11 @@ export class HarnessCore {
           sessionCfg,
           catalogModel,
         );
-        const effort = resolveCompactionEffort({
-          setting: sessionCfg.compactionEffort,
-          sessionThinkingLevel: session.reasoningEffort,
-          supportedEfforts,
-        });
+        const sessionEffort = session.reasoningEffort === "default" ? undefined : session.reasoningEffort;
+        const setting = sessionCfg.compactionEffort ?? "inherit";
+        const effort = setting === "inherit" && sessionEffort === undefined
+          ? undefined
+          : resolveCompactionEffort({ setting, sessionThinkingLevel: sessionEffort, supportedEfforts });
         const candidateWindowSize =
           catalogModel?.contextLength !== undefined && catalogModel.contextLength > 0
             ? catalogModel.contextLength
@@ -3000,8 +3138,8 @@ export class HarnessCore {
           1,
           Math.floor(
             Math.min(
-              policy.summaryMaxTokens,
-              requestConfig.maxTokens ?? policy.summaryMaxTokens,
+              summaryMaxTokens,
+              requestConfig.maxTokens ?? summaryMaxTokens,
               candidateMaxOutput ?? Number.POSITIVE_INFINITY,
               Math.max(64, candidateWindowSize - 256),
               learnedOutputCap,
@@ -3013,9 +3151,10 @@ export class HarnessCore {
         for (const [passIndex, attachment] of passes.entries()) {
           let attempt = 0;
           let transcriptTokenLimit: number | undefined;
+          let transcriptOverflow: unknown;
           while (true) {
             const transcript = selectCompactionTranscript(
-              messagesToCompact,
+              transcriptMessages,
               rollingSummary,
               instructions,
               candidateWindowSize,
@@ -3027,15 +3166,25 @@ export class HarnessCore {
             );
             let attemptSummary = "";
             try {
+              if (activeRequest !== undefined && transcript.level !== "full") {
+                throw new LlmError("The current-turn batch does not fit without losing source text.", {
+                  code: "compaction_transcript_unavailable",
+                });
+              }
               if (attachments.length > 0 && attachment === undefined && transcript.level === "omitted") {
                 throw new LlmError("The conversation is too large to summarize safely with this model.", {
                   code: "compaction_transcript_unavailable",
                 });
               }
+              if (attachments.length === 0 && transcript.level === "omitted" && transcriptOverflow !== undefined) {
+                throw transcriptOverflow;
+              }
               const compactionConfig: HarnessConfig = {
                 ...requestConfig,
                 model: candidate,
                 reasoningEffort: effort,
+                requestSupportsImages: catalogModel?.supportsImages,
+                requestSupportedEfforts: catalogModel?.supportedEfforts,
                 maxTokens: outputLimit,
                 sendPromptCacheKey: false,
               };
@@ -3126,7 +3275,9 @@ export class HarnessCore {
               break;
             } catch (error) {
               if (signal.aborted) throw error;
-              if (attachments.length > 0 && isContextOverflowError(error) && transcript.level !== "omitted") {
+              if ((attachments.length > 0 || options.retryShorterTranscript === true) &&
+                  isContextOverflowError(error) && transcript.level !== "omitted") {
+                transcriptOverflow = error;
                 transcriptTokenLimit = Math.max(0, estimateTokens(transcript.text) - 1);
                 host.debug?.(`Compaction exceeded the context limit; retrying with a shorter transcript.`);
                 continue;
@@ -3149,7 +3300,8 @@ export class HarnessCore {
                   continue;
                 }
               }
-              if (isModelUnavailableError(error) || (attachments.length > 0 && error instanceof LlmError)) {
+              if (isModelUnavailableError(error) || (attachments.length > 0 && error instanceof LlmError) ||
+                  (activeRequest !== undefined && error instanceof LlmError && error.code === "compaction_transcript_unavailable")) {
                 lastError = error;
                 host.debug?.(
                   `Compaction model "${candidate}" could not process the request; trying the next candidate.`,
@@ -3161,6 +3313,13 @@ export class HarnessCore {
           }
         }
         if (rollingSummary === undefined) throw new Error("The model returned an empty compaction summary.");
+        if (activeRequest !== undefined) {
+          const batchTokens = messagesToCompact.reduce((tokens, message) => tokens + estimateMessageTokens(message), 0);
+          const summaryGrowth = estimateTokens(rollingSummary) - estimateTokens(priorSummary ?? "");
+          if (batchTokens - summaryGrowth < PRUNE_MIN_SAVING_TOKENS) {
+            throw new LlmError("The current-turn summary did not free enough context.", { code: "compaction_summary_no_savings" });
+          }
+        }
         throwIfAborted(signal);
         if (!silent) {
           if (attachments.length > 0) {
@@ -3195,6 +3354,14 @@ export class HarnessCore {
         }
         throw abortError();
       }
+      const mediaFailure = attachments.length > 0 ? new MediaCompactionError(error) : undefined;
+      if (options.automaticAttempt !== undefined && isCompactionSizeFailure(error)) {
+        options.automaticAttempt.failures += 1;
+        options.automaticAttempt.mediaFailure = mediaFailure;
+        if (options.automaticAttempt.failures === MAX_AUTOMATIC_COMPACTION_FAILURES) {
+          host.debug?.("Skipping automatic compaction retries for this transcript after repeated context or output limit failures.");
+        }
+      }
       const message = errorMessage(error);
       if (!silent) {
         try {
@@ -3204,8 +3371,7 @@ export class HarnessCore {
           throw emitError;
         }
       }
-      if (attachments.length > 0) throw new MediaCompactionError(error);
-      throw error;
+      throw mediaFailure ?? error;
     }
   }
 
@@ -3240,7 +3406,7 @@ export class HarnessCore {
       await this.persistSessionAsync(session, host);
       return "end_turn";
     }
-    const transaction = beginMediaCompactionTransaction(session, host, { publishStarts: true, publishDeltas: true, always: true })!;
+    const transaction = beginCompactionTransaction(session, host, { manual: true });
     let committed = false;
     let commitPersistFailed = false;
     try {
@@ -3254,6 +3420,7 @@ export class HarnessCore {
         signal,
         requestConfig,
         instructions,
+        { retryShorterTranscript: true },
       );
       throwIfAborted(signal);
       session.historySummary = summary;
@@ -3261,7 +3428,7 @@ export class HarnessCore {
       session.messages = kept;
       this.recordCompaction(session, "manual", toSummarize.length, kept);
       this.clearProviderMeasurement(session);
-      const usedAfterCompact = Math.max(0, Math.round(this.localContextTokens(session, tools)));
+      const usedAfterCompact = Math.max(0, Math.round(this.estimatedContextTokens(session, tools)));
       session.contextUsedTokens = usedAfterCompact;
       try {
         await this.persistSessionAsync(session, host);
@@ -3301,6 +3468,7 @@ export class HarnessCore {
   ): boolean {
     const protectTokens = options.protectTokens ?? PRUNE_PROTECT_TOKENS;
     const minSavings = options.minSavingsTokens ?? PRUNE_MIN_SAVING_TOKENS;
+    const tokenScale = Math.max(1, session.tokenEstimateRatio ?? 1);
     const protectedSkillCallIds = new Set<string>();
     for (const message of session.messages) {
       if (message.role !== "assistant" || message.tool_calls === undefined) continue;
@@ -3320,7 +3488,7 @@ export class HarnessCore {
         continue;
       }
       const content = wireContentText(message.content);
-      const tokens = estimateTokens(content);
+      const tokens = Math.ceil(estimateTokens(content) * tokenScale);
       if (protectedTokens < protectTokens) {
         protectedTokens += tokens;
         continue;
@@ -3334,7 +3502,7 @@ export class HarnessCore {
       session.providerPromptTokens !== undefined &&
       session.providerPromptMessageCount !== undefined &&
       session.providerPromptMessageCount <= session.messages.length;
-    let localEstimate = usingProviderEstimate ? this.localContextTokens(session, tools) : estimate;
+    let localEstimate = usingProviderEstimate ? this.estimatedContextTokens(session, tools) : estimate;
     for (const candidate of candidates) {
       if (estimate <= threshold) break;
       const message = candidate.message;
@@ -3342,9 +3510,9 @@ export class HarnessCore {
       if (isPrunedToolOutput(content)) {
         continue;
       }
-      const tokens = estimateTokens(content);
+      const tokens = Math.ceil(estimateTokens(content) * tokenScale);
       const placeholder = `[Earlier tool output omitted to fit context. Original length: ${content.length} chars (~${tokens} tokens).]`;
-      const saving = tokens - estimateTokens(placeholder);
+      const saving = tokens - Math.ceil(estimateTokens(placeholder) * tokenScale);
       if (saving < minSavings) continue;
       this.appendArchivedMessages(session, [message]);
       const { loadedInstructionPaths: _loadedInstructionPaths, skillOutputLength: _skillOutputLength, ...prunedMessage } = message;
@@ -3569,7 +3737,9 @@ export class HarnessCore {
   ): Promise<void> {
     if (session.extensionsLoaded !== true) {
       const sessionCfg = this.configForSession(session);
+      const warnings = new Set<string>();
       const warnExtension = (message: string): void => {
+        warnings.add(message);
         host.debug?.(message);
         process.stderr.write(`[pocket-harness] Warning: ${message}\n`);
       };
@@ -3649,6 +3819,12 @@ export class HarnessCore {
       session.extensionsLoaded = true;
       const hooks = loadHookDefinitionsFromFiles(sources.hookFiles, warnExtension);
       const loaded = await loadPluginsFromFiles(sources.pluginFiles, warnExtension);
+      if (warnings.size > 0) {
+        await host.emit({
+          type: "message_delta", messageId: newId("msg"),
+          text: `Workspace extension warning: ${[...warnings].join("\n")}\n\n`,
+        });
+      }
       hooks.push(...loaded.hooks);
       session.hooks = hooks;
       session.loadedPluginTools = loaded.tools;
@@ -3675,6 +3851,7 @@ export class HarnessCore {
     payload: Record<string, unknown>,
     signal: AbortSignal,
   ): Promise<HookOutcome> {
+    if (session.planMode) return { denied: false, output: "" };
     const hooks = (session.hooks ?? []).filter(
       (hook) =>
         hook.event === event &&
@@ -4112,6 +4289,30 @@ export class HarnessCore {
     return true;
   }
 
+  private automaticCompactionAttempt(session: AgentSession, older: readonly WireMessage[]): AutomaticCompactionAttempt {
+    const attempts = (session.automaticCompactionAttempts ??= new Map());
+    const historySummary = session.historySummary;
+    const config = this.configForSession(session);
+    const existing = attempts.get(older.length);
+    if (existing !== undefined && existing.config === config && existing.model === session.model &&
+        existing.effort === session.reasoningEffort &&
+        this.precomputeMatches(session, existing.messages, existing.historySummary, older)) {
+      return existing;
+    }
+    const attempt: AutomaticCompactionAttempt = {
+      messages: older,
+      historySummary,
+      model: session.model,
+      effort: session.reasoningEffort,
+      config,
+      failures: 0,
+    };
+    attempts.set(older.length, attempt);
+    // Overflow recovery can try both the normal prefix and all completed turns.
+    if (attempts.size > 2) attempts.delete(attempts.keys().next().value!);
+    return attempt;
+  }
+
   private awaitPrecompute(
     session: AgentSession,
     inflight: PrecomputeInFlight,
@@ -4193,6 +4394,8 @@ export class HarnessCore {
     ) {
       return;
     }
+    const attempt = this.automaticCompactionAttempt(session, older);
+    if (attempt.failures >= MAX_AUTOMATIC_COMPACTION_FAILURES) return;
     this.resetPrecompute(session, true);
     const controller = new AbortController();
     const snapshot = [...older];
@@ -4213,7 +4416,7 @@ export class HarnessCore {
           controller.signal,
           requestConfig,
           undefined,
-          { silent: true, historySummary },
+          { silent: true, historySummary, automaticAttempt: attempt },
         );
         if (session.precomputeInFlight === state && session.deleted !== true && !controller.signal.aborted) {
           session.precomputedCompaction = {
@@ -4263,8 +4466,14 @@ export class HarnessCore {
       }
     }
     if (summary === undefined) {
+      const attempt = this.automaticCompactionAttempt(session, older);
+      if (attempt.failures >= MAX_AUTOMATIC_COMPACTION_FAILURES) {
+        // Keep media compaction fail-closed so recovery cannot prune attachment context.
+        if (attempt.mediaFailure !== undefined) throw attempt.mediaFailure;
+        return false;
+      }
       this.resetPrecompute(session, true);
-      summary = await this.runCompaction(session, older, host, signal, requestConfig);
+      summary = await this.runCompaction(session, older, host, signal, requestConfig, undefined, { automaticAttempt: attempt });
     } else {
       this.resetPrecompute(session, true);
       const compactionId = newId("compact");
@@ -4282,6 +4491,113 @@ export class HarnessCore {
     return true;
   }
 
+  private async compactActiveTurn(
+    session: AgentSession,
+    host: AgentHost,
+    signal: AbortSignal,
+    requestConfig: HarnessConfig,
+    trigger: "auto" | "overflow",
+  ): Promise<boolean> {
+    const messages = session.messages;
+    const requestIndex = messages.findLastIndex((message) => message.role === "user" && message.origin !== "tool");
+    if (requestIndex < 0) return false;
+    const previousIndex = messages.findLastIndex((message) => message.activeTurnSummary === true);
+    let start = Math.max(requestIndex, previousIndex) + 1;
+    if (messages[start]?.role !== "assistant") return false;
+
+    const policy = this.compactionSettings(session);
+    const tokenScale = Math.max(1, session.tokenEstimateRatio ?? 1);
+    const keepTokens = Math.max(1_000, policy.keepRecentTokens);
+    const limit = Math.min(MAX_ACTIVE_COMPACTION_INPUT_TOKENS, Math.floor(policy.windowSize / 2));
+    let remainingTokens = messages.slice(start).reduce((tokens, message) => tokens + estimateMessageTokens(message, tokenScale), 0);
+    const batches: Array<{ end: number; tokens: number }> = [];
+    let batchTokens = 0;
+    let exchangeTokens = 0;
+    let exchangeHasAttachment = false;
+    for (let index = start; index < messages.length; index++) {
+      const message = messages[index]!;
+      const tokens = estimateMessageTokens(message, tokenScale);
+      exchangeTokens += tokens;
+      remainingTokens -= tokens;
+      exchangeHasAttachment ||= message.role === "system" ||
+        (Array.isArray(message.content) && message.content.some((part) => part.type !== "text"));
+      if (messages[index + 1]?.role !== "assistant") continue;
+      if (remainingTokens < keepTokens) break;
+
+      // Preserve an exchange that cannot be summarized whole. If it comes before
+      // any viable batch, start looking again on the other side of it.
+      if (exchangeHasAttachment || batchTokens + exchangeTokens > limit) {
+        if (batches.length > 0) break;
+        start = index + 1;
+        batchTokens = 0;
+      } else {
+        batchTokens += exchangeTokens;
+        if (batchTokens >= PRUNE_MIN_SAVING_TOKENS) batches.push({ end: index + 1, tokens: batchTokens });
+      }
+      exchangeTokens = 0;
+      exchangeHasAttachment = false;
+    }
+    const batch = batches.at(-1);
+    if (batch === undefined) return false;
+    const smaller = batches.findLast((item) => item.tokens <= batch.tokens / 2) ?? batches[0]!;
+    const previous = start - 1 === previousIndex ? messages[previousIndex] : undefined;
+    const source = {
+      request: messages[requestIndex]!,
+      first: messages[start]!,
+      previous,
+      historySummary: session.historySummary,
+      config: this.configForSession(session),
+      model: session.model,
+      effort: session.reasoningEffort,
+    };
+    const failed = this.failedActiveCompactions.get(session);
+    if (failed?.request === source.request && failed.first === source.first && failed.previous === previous && failed.historySummary === source.historySummary &&
+        failed.config === source.config && failed.model === source.model && failed.effort === source.effort) return false;
+
+    this.resetPrecompute(session, true);
+    for (const attempt of smaller === batch ? [batch] : [batch, smaller]) {
+      const older = messages.slice(start, attempt.end);
+      let summary: string;
+      try {
+        summary = await this.runCompaction(session, older, host, signal, requestConfig,
+          ACTIVE_TURN_COMPACTION_INSTRUCTIONS, {
+            activeRequest: source.request,
+            historySummary: previous === undefined ? undefined : wireContentText(previous.content),
+          });
+      } catch (error) {
+        throwIfAborted(signal);
+        host.debug?.(`Current-turn compaction failed: ${errorMessage(error)}`);
+        if (!isCompactionSizeFailure(error)) return false;
+        continue;
+      }
+      throwIfAborted(signal);
+      this.recordActiveTurnCompaction(session, previous === undefined ? start : start - 1, start, attempt.end, summary, trigger);
+      return true;
+    }
+    this.failedActiveCompactions.set(session, source);
+    return false;
+  }
+
+  private recordActiveTurnCompaction(
+    session: AgentSession,
+    summaryIndex: number,
+    start: number,
+    end: number,
+    summary: string,
+    trigger: "auto" | "overflow",
+  ): void {
+    const older = session.messages.slice(start, end);
+    const kept: WireMessage[] = [
+      ...session.messages.slice(0, summaryIndex),
+      { role: "assistant", activeTurnSummary: true, content: `Working summary of earlier steps in this turn:\n\n${summary}` },
+      ...session.messages.slice(end),
+    ];
+    this.archiveMessages(session, older);
+    session.messages = kept;
+    this.recordCompaction(session, trigger, older.length, kept);
+    this.clearProviderMeasurement(session);
+  }
+
   private async autoCompactIfNeeded(
     session: AgentSession,
     host: AgentHost,
@@ -4297,8 +4613,8 @@ export class HarnessCore {
       return;
     }
 
-    const transaction = beginMediaCompactionTransaction(session, host);
-    const compactionHost = transaction?.host ?? host;
+    const transaction = beginCompactionTransaction(session, host);
+    const compactionHost = transaction.host;
     let compacted = false;
     try {
       compacted = await this.compactOlderCompletedTurns(
@@ -4312,19 +4628,23 @@ export class HarnessCore {
     } catch (error) {
       if (signal.aborted || error instanceof MediaCompactionError) {
         const reason = signal.aborted ? abortError() : error;
-        await transaction?.rollback(reason);
+        await transaction.rollback(reason);
         throw reason;
       }
       host.debug?.(`Automatic compaction failed: ${errorMessage(error)}`);
     }
 
-    if (signal.aborted) {
-      const error = abortError();
-      await transaction?.rollback(error);
+    try {
+      if (this.currentContextTokens(session, tools) > policy.threshold) {
+        compacted = await this.compactActiveTurn(session, compactionHost, signal, requestConfig, "auto") || compacted;
+      }
+      throwIfAborted(signal);
+    } catch (error) {
+      await transaction.rollback(error);
       throw error;
     }
     let pruned = false;
-    if (this.localContextTokens(session, tools) > policy.threshold) {
+    if (this.currentContextTokens(session, tools) > policy.threshold) {
       const protectTokens = Math.min(
         PRUNE_PROTECT_TOKENS,
         Math.max(1_000, Math.floor(policy.windowSize * 0.05)),
@@ -4340,16 +4660,16 @@ export class HarnessCore {
     let usedAfterAutoCompact: number | undefined;
     if (compacted || pruned) {
       this.clearProviderMeasurement(session);
-      usedAfterAutoCompact = Math.max(0, Math.round(this.localContextTokens(session, tools)));
+      usedAfterAutoCompact = Math.max(0, Math.round(this.estimatedContextTokens(session, tools)));
       session.contextUsedTokens = usedAfterAutoCompact;
       try {
         await this.persistSessionAsync(session, host);
       } catch (error) {
-        await transaction?.rollback(error);
+        await transaction.rollback(error);
         throw error;
       }
     }
-    await transaction?.publish();
+    await transaction.publish();
     if (compacted || pruned) {
       await this.emitUsage(host, session, usedAfterAutoCompact!);
       if (!signal.aborted) this.maybeSchedulePrecompute(session, host, requestConfig, tools);
@@ -4365,12 +4685,12 @@ export class HarnessCore {
     targetTokens: number,
   ): Promise<boolean> {
     const policy = this.compactionSettings(session);
-    const transaction = beginMediaCompactionTransaction(session, host);
-    const recoveryHost = transaction?.host ?? host;
+    const transaction = beginCompactionTransaction(session, host);
+    const recoveryHost = transaction.host;
     const abortRecovery = async (error: unknown): Promise<void> => {
       if (!signal.aborted && !(error instanceof MediaCompactionError)) return;
       const reason = signal.aborted ? abortError() : error;
-      await transaction?.rollback(reason);
+      await transaction.rollback(reason);
       if (signal.aborted) throw reason;
       throw error;
     };
@@ -4391,8 +4711,16 @@ export class HarnessCore {
       host.debug?.(`Overflow compaction pass failed: ${errorMessage(error)}`);
     }
 
-    if (signal.aborted) await abortRecovery(abortError());
-    if (!changed || this.localContextTokens(session, tools) > targetTokens) {
+    try {
+      if (!changed || this.estimatedContextTokens(session, tools) > targetTokens) {
+        changed = await this.compactActiveTurn(session, recoveryHost, signal, requestConfig, "overflow") || changed;
+      }
+      throwIfAborted(signal);
+    } catch (error) {
+      await transaction.rollback(error);
+      throw error;
+    }
+    if (!changed || this.estimatedContextTokens(session, tools) > targetTokens) {
       const protectTokens = Math.min(
         PRUNE_PROTECT_TOKENS,
         Math.max(1_000, Math.floor(policy.windowSize * 0.03)),
@@ -4410,7 +4738,7 @@ export class HarnessCore {
       }
     }
 
-    if (!changed || this.localContextTokens(session, tools) > targetTokens) {
+    if (!changed || this.estimatedContextTokens(session, tools) > targetTokens) {
       try {
         const compacted = await this.compactOlderCompletedTurns(
           session,
@@ -4429,22 +4757,31 @@ export class HarnessCore {
     }
 
     if (signal.aborted) await abortRecovery(abortError());
-    if (!changed || this.localContextTokens(session, tools) > targetTokens) {
+    if (!changed || this.estimatedContextTokens(session, tools) > targetTokens) {
       const lastUserIndex = session.messages.findLastIndex(
         (message) => message.role === "user" && message.origin !== "tool",
       );
       if (lastUserIndex >= 0 && lastUserIndex < session.messages.length - 1) {
-        const tail = session.messages.slice(lastUserIndex + 1);
+        const previous = session.messages[lastUserIndex + 1];
+        const hasActiveSummary = previous?.activeTurnSummary === true;
+        const start = lastUserIndex + (hasActiveSummary ? 2 : 1);
+        const tail = session.messages.slice(start);
+        const keepSummaryInTurn = hasActiveSummary || tail.some((message) => message.activeTurnSummary === true);
         try {
           this.resetPrecompute(session, true);
-          const summary = await this.runCompaction(session, tail, recoveryHost, signal, requestConfig);
+          const summary = await this.runCompaction(session, tail, recoveryHost, signal, requestConfig, undefined,
+            keepSummaryInTurn ? { historySummary: hasActiveSummary ? wireContentText(previous.content) : undefined } : undefined);
           throwIfAborted(signal);
-          session.historySummary = summary;
-          this.archiveMessages(session, tail);
-          const keptMessages = session.messages.slice(0, lastUserIndex + 1);
-          session.messages = keptMessages;
-          this.recordCompaction(session, "overflow", tail.length, keptMessages);
-          this.clearProviderMeasurement(session);
+          if (keepSummaryInTurn) {
+            this.recordActiveTurnCompaction(session, lastUserIndex + 1, start, session.messages.length, summary, "overflow");
+          } else {
+            session.historySummary = summary;
+            this.archiveMessages(session, tail);
+            const keptMessages = session.messages.slice(0, lastUserIndex + 1);
+            session.messages = keptMessages;
+            this.recordCompaction(session, "overflow", tail.length, keptMessages);
+            this.clearProviderMeasurement(session);
+          }
           changed = true;
         } catch (error) {
           await abortRecovery(error);
@@ -4462,21 +4799,21 @@ export class HarnessCore {
     let usedAfterRecovery: number | undefined;
     if (changed) {
       this.clearProviderMeasurement(session);
-      usedAfterRecovery = Math.max(0, Math.round(this.localContextTokens(session, tools)));
+      usedAfterRecovery = Math.max(0, Math.round(this.estimatedContextTokens(session, tools)));
       session.contextUsedTokens = usedAfterRecovery;
       try {
         await this.persistSessionAsync(session, host);
       } catch (error) {
-        await transaction?.rollback(error);
+        await transaction.rollback(error);
         throw error;
       }
     }
-    await transaction?.publish();
+    await transaction.publish();
     if (changed) {
       await this.emitUsage(host, session, usedAfterRecovery!);
       if (!signal.aborted) this.maybeSchedulePrecompute(session, host, requestConfig, tools);
     }
-    return changed && this.localContextTokens(session, tools) < policy.windowSize;
+    return changed && this.estimatedContextTokens(session, tools) < policy.windowSize;
   }
 
   private async requestToolPermission(
@@ -4529,14 +4866,14 @@ export class HarnessCore {
 
   private async reserveSessionImages(
     session: AgentSession,
-    reservedImages: WireImage[],
-    candidates: readonly WireImage[],
+    reservedImages: ToolAttachment[],
+    candidates: readonly ToolAttachment[],
   ): Promise<{ acceptedData: Set<string>; omitted: boolean }> {
     const previous = session.imageReserveChain ?? Promise.resolve();
     const run = previous.then(async () => {
       const unique = [...new Map(candidates.map((image) => [image.data, image])).values()];
-      const toParts = (images: readonly WireImage[]): WireContentPart[] => images.map((image) => ({ type: "image", ...image }));
-      const accepted: WireImage[] = [];
+      const toParts = (images: readonly ToolAttachment[]): WireContentPart[] => images.map(attachmentPart);
+      const accepted: ToolAttachment[] = [];
       if (unique.length > 0) {
         try {
           await this.store.assertAttachmentCapacityAsync(session.id, session, toParts([...reservedImages, ...unique]));
@@ -4571,8 +4908,8 @@ export class HarnessCore {
     binding: McpToolBinding,
     host: AgentHost,
     signal: AbortSignal,
-    pendingImages: WireImage[],
-    reservedImages: WireImage[],
+    pendingImages: ToolAttachment[],
+    reservedImages: ToolAttachment[],
   ): Promise<string> {
     await host.emit({
       type: "tool_call",
@@ -4623,7 +4960,7 @@ export class HarnessCore {
         session.id,
       );
       throwIfAborted(signal);
-      const candidates: WireImage[] = [...(outcome.images ?? [])];
+      const candidates: ToolAttachment[] = [...(outcome.images ?? [])];
       for (const block of outcome.acpContent ?? []) {
         if (block.type === "content" && block.content.type === "image") candidates.push(block.content);
       }
@@ -4781,6 +5118,8 @@ export class HarnessCore {
     }
     child.model = session.model;
     child.reasoningEffort = session.reasoningEffort;
+    child.supportsImages = session.supportsImages;
+    child.supportedEfforts = session.supportedEfforts;
     child.config = structuredClone(this.configForSession(session));
     if (session.configGeneration !== undefined) child.configGeneration = session.configGeneration;
     if (session.contextWindow !== undefined) child.contextWindow = session.contextWindow;
@@ -5044,6 +5383,7 @@ export class HarnessCore {
   }
 
   private formatAccessModeLiveState(session: AgentSession): string | undefined {
+    if (session.planMode) return "Plan mode is read only. Inspect the project and propose a plan. Do not make changes, run commands, or delegate.";
     if (session.fullAccessToggledMidSession !== true) return undefined;
     return session.fullAccess === true
       ? "Access mode update (supersedes the opening system prompt): Full access mode is now active. File tools can access paths outside the workspace roots, and automatic harness permission prompts are disabled for mutating file calls, shell calls, script runs, and plugin tools. This only turns off automatic harness prompts and does not override user, skill, or AGENTS.md instructions that require asking before acting."
@@ -5251,7 +5591,7 @@ export class HarnessCore {
     call: LlmToolCall,
     host: AgentHost,
     signal: AbortSignal,
-    reservedImages: WireImage[],
+    reservedImages: ToolAttachment[],
     options: { background: boolean; isFollowUp: boolean },
   ): Promise<{ output: string; status: "completed" | "failed"; rawOutput?: unknown }> {
     const child = entry.session;
@@ -5300,6 +5640,8 @@ export class HarnessCore {
     this.runningSubagentIds.set(child.id, runDone);
     this.turnSubagentsBySignal.get(signal)?.add(child.id);
     child.isBackgroundSubagent = options.background === true;
+    child.waitForTurnWork = session.waitForTurnWork === true;
+    if (session.workspace.t3AttachmentsDir !== undefined) child.workspace.t3AttachmentsDir = session.workspace.t3AttachmentsDir;
     (session.activeSubagents ??= new Set()).add(child);
     await this.persistSubagentState(session, entry);
     if (
@@ -5628,7 +5970,7 @@ export class HarnessCore {
     args: Record<string, unknown>,
     host: AgentHost,
     signal: AbortSignal,
-    reservedImages: WireImage[],
+    reservedImages: ToolAttachment[],
   ): Promise<{ output: string; status: "completed" | "failed"; rawOutput?: unknown }> {
     const description = typeof args.description === "string" ? args.description.trim() : "";
     const promptText = typeof args.prompt === "string" ? args.prompt.trim() : "";
@@ -5797,7 +6139,7 @@ export class HarnessCore {
     args: Record<string, unknown>,
     host: AgentHost,
     signal: AbortSignal,
-    reservedImages: WireImage[],
+    reservedImages: ToolAttachment[],
   ): Promise<{ output: string; status: "completed" | "failed"; rawOutput?: unknown }> {
     const subagentId = typeof args.subagent_id === "string" ? args.subagent_id.trim() : "";
     const promptText = typeof args.prompt === "string" ? args.prompt.trim() : "";
@@ -6095,8 +6437,8 @@ export class HarnessCore {
     call: LlmToolCall,
     host: AgentHost,
     signal: AbortSignal,
-    pendingImages: WireImage[],
-    reservedImages: WireImage[],
+    pendingImages: ToolAttachment[],
+    reservedImages: ToolAttachment[],
     stepBindings?: readonly McpToolBinding[],
     toolMetadata?: ToolCallMetadata,
   ): Promise<string> {
@@ -6148,6 +6490,9 @@ export class HarnessCore {
       return output;
     };
 
+    if (session.planMode && !PLAN_TOOLS.has(call.name)) {
+      return await emitBlockedCall(`Error: Plan mode is read only. Tool "${call.name}" is unavailable.`);
+    }
     if ((session.disabledTools ?? []).includes(call.name)) {
       return await emitBlockedCall(`Error: Tool "${call.name}" is not available in this subagent.`);
     }
@@ -6179,8 +6524,22 @@ export class HarnessCore {
     }
 
     let descriptor: ToolDescriptor;
+    let edit: Awaited<ReturnType<typeof prepareEdit>> | undefined;
     try {
       descriptor = describeToolCall(call.name, args, session.workspace);
+      if (session.fullAccess !== true && ["write_file", "edit_file", "edit_batch", "apply_patch"].includes(descriptor.name)) {
+        edit = await prepareEdit(descriptor.name, args, {
+          workspace: session.workspace, config: this.configForSession(session), signal,
+        });
+        const preview = edit.result.acpContent ?? [];
+        const missing = preview.some((block) => block.type === "content" && block.content.type === "text" &&
+          block.content.text.startsWith("Overwrite without diff:"));
+        const partial = preview.some((block) => block.type === "content" && block.content.type === "text" &&
+          block.content.text.startsWith("Partial preview:"));
+        if (missing || partial) {
+          descriptor.title = (missing ? "Overwrite existing file without original preview: " : "Partial preview, changes omitted: ") + descriptor.title;
+        }
+      }
     } catch (error) {
       const message = errorMessage(error);
       const kind = toolKindForName(call.name);
@@ -6210,6 +6569,7 @@ export class HarnessCore {
       title: descriptor.title,
       kind: descriptor.kind,
       rawInput: descriptor.rawInput,
+      ...(edit?.result.acpContent === undefined ? {} : { content: edit.result.acpContent }),
       ...(locations === undefined ? {} : { locations }),
     });
 
@@ -6300,6 +6660,7 @@ export class HarnessCore {
       title: descriptor.title,
       kind: descriptor.kind,
       rawInput: descriptor.rawInput,
+      ...(edit?.result.acpContent === undefined ? {} : { content: edit.result.acpContent }),
       ...(locations === undefined ? {} : { locations }),
     };
     let explicitlyApproved = false;
@@ -6372,11 +6733,16 @@ export class HarnessCore {
         }
         executionArgs = { ...args, path: approvedPath };
       }
-      let result = await executeTool(descriptor.name, executionArgs, {
+      if (edit !== undefined) await edit.commit();
+      const usesSavedShellOutput = descriptor.name === "shell" || descriptor.name === "run_snippet" || descriptor.name === "shell_output";
+      const requestConfig = this.sessionConfig(session);
+      let result = edit?.result ?? await executeTool(descriptor.name, executionArgs, {
         workspace: session.workspace,
         config: this.configForSession(session),
+        supportsImages: modelSupportsImages(requestConfig, sentRequestModel(requestConfig)),
         signal,
         jobs: session.shellJobs,
+        shellOutputDirectory: usesSavedShellOutput ? this.store.shellOutputDirectory(session.id) : undefined,
         loadedSkills: session.loadedSkills ?? [],
         onOutput: (_stream, text) => {
           recentOutput = sliceTailChars(recentOutput + text, LIVE_OUTPUT_CHARS);
@@ -6407,7 +6773,8 @@ export class HarnessCore {
               : [...result.acpContent, { type: "content", content: { type: "text", text: extras } }],
         };
       }
-      const imageCandidates: WireImage[] = [...(result.images ?? [])];
+      const imageCandidates: ToolAttachment[] = [...(result.images ?? [])];
+      if (result.file !== undefined) imageCandidates.push(result.file);
       for (const block of result.acpContent ?? []) {
         if (block.type === "content" && block.content.type === "image") {
           imageCandidates.push(block.content);
@@ -6415,6 +6782,7 @@ export class HarnessCore {
       }
       if (imageCandidates.length > 0) {
         const { acceptedData, omitted } = await this.reserveSessionImages(session, reservedImages, imageCandidates);
+        if (result.file !== undefined && acceptedData.has(result.file.data)) pendingImages.push(result.file);
         const acceptedImages = result.images?.filter((image) => acceptedData.has(image.data));
         if (acceptedImages !== undefined) {
           pendingImages.push(...acceptedImages);

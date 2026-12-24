@@ -9,6 +9,15 @@ export interface WireToolCall {
     name: string;
     arguments: string;
   };
+  googleThoughtSignature?: string;
+}
+
+export interface ChatContinuation {
+  endpoint: string;
+  model: string;
+  reasoningContent?: string;
+  reasoningDetails?: Record<string, unknown>[];
+  googleThoughtSignature?: string;
 }
 
 export interface WireImage {
@@ -29,6 +38,8 @@ export interface WireMessage {
   content: WireContent;
   /** Internal provenance for tool images represented as user messages to providers. */
   origin?: "tool";
+  /** Internal marker for a summary positioned inside a user turn. */
+  activeTurnSummary?: true;
   /** Internal instruction provenance; never sent to a model provider. */
   loadedInstructionPaths?: string[];
   /** Length of the original skill output, before hook text was appended. */
@@ -36,6 +47,7 @@ export interface WireMessage {
   tool_calls?: WireToolCall[];
   tool_call_id?: string;
   reasoning_items?: unknown[];
+  chatContinuation?: ChatContinuation;
 }
 
 export interface ClientSystemPrompt {
@@ -97,13 +109,16 @@ export interface ToolResult {
   rawOutput?: unknown;
   acpContent?: ToolContent[];
   images?: WireImage[];
+  file?: Extract<WireContentPart, { type: "file" }>;
 }
 
 export interface ToolContext {
   workspace: Workspace;
   config: HarnessConfig;
   signal: AbortSignal;
+  supportsImages?: boolean;
   jobs?: ShellJobManager;
+  shellOutputDirectory?: string;
   loadedSkills?: readonly { id: string; path: string }[];
   onOutput?: (stream: "stdout" | "stderr", text: string) => void;
   searchTimeBudgetMs?: number;
@@ -124,6 +139,7 @@ export type AgentEvent =
       title: string;
       kind: ToolKind;
       rawInput: unknown;
+      content?: ToolContent[];
       locations?: ToolLocation[];
     }
   | {
@@ -161,6 +177,7 @@ export interface PermissionRequest {
   kind: ToolKind;
   rawInput: unknown;
   locations?: ToolLocation[];
+  content?: ToolContent[];
   explicitApproval?: boolean;
 }
 
@@ -203,6 +220,7 @@ export interface AgentHost {
 export type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled";
 
 export interface PromptContent {
+  wrappedRequestText?: string;
   text: string;
   images?: WireImage[];
   parts?: WireContentPart[];

@@ -132,6 +132,24 @@ export class Workspace {
     this.allowOutsideRoots = options?.allowOutsideRoots === true;
   }
 
+  t3AttachmentsDir?: string;
+
+  isT3Attachment(canonical: string): boolean {
+    return this.t3AttachmentsDir !== undefined && pathIsWithinRoot(canonical, this.t3AttachmentsDir) &&
+      path.relative(this.t3AttachmentsDir, canonical) !== "";
+  }
+
+  // Only read_file gets this exception. Never advertise it as a workspace root.
+  resolveReadableFile(inputPath: string): string {
+    const root = this.t3AttachmentsDir;
+    if (root !== undefined && path.isAbsolute(inputPath) && !this.isForeignNetworkPath(inputPath) &&
+        pathIsWithinRoot(path.resolve(inputPath), root)) {
+      const canonical = canonicalizeForContainment(inputPath);
+      if (this.isT3Attachment(canonical)) return canonical;
+    }
+    return this.resolve(inputPath, "read");
+  }
+
   private isForeignNetworkPath(candidate: string): boolean {
     if (process.platform !== "win32") return false;
     const normalized = candidate.replace(/\//gu, "\\");

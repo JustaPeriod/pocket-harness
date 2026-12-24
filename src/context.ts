@@ -113,6 +113,7 @@ export interface CompactionSkillSummary {
 }
 
 export interface PostCompactionLiveState {
+  hasActiveTurnSummary?: boolean;
   todos?: readonly PlanItem[];
   jobs?: readonly CompactionJobSummary[];
   subagents?: readonly CompactionSubagentSummary[];
@@ -268,6 +269,9 @@ export function estimateMessageTokens(message: WireMessage, tokenScale = 1): num
   }
   if (message.reasoning_items !== undefined) {
     chars += JSON.stringify(message.reasoning_items).length;
+  }
+  if (message.chatContinuation !== undefined) {
+    chars += JSON.stringify(message.chatContinuation).length;
   }
   return Math.ceil((chars / 4) * scale) + attachmentTokens + 4;
 }
@@ -481,7 +485,7 @@ export function formatPostCompactionLiveState(
   state?: PostCompactionLiveState,
 ): string | undefined {
   const summary = historySummary?.trim();
-  if (summary === undefined || summary.length === 0 || state === undefined) return undefined;
+  if (state === undefined || (!summary && state.hasActiveTurnSummary !== true)) return undefined;
   const sections: string[] = [];
   const instructionReminder = formatSummaryInstructionReminder(state.instructionPaths);
   if (instructionReminder !== undefined) sections.push(instructionReminder);

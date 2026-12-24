@@ -9,6 +9,7 @@ import { ModelCatalog, type CatalogModel } from "./catalog.js";
 import { renderHtml } from "./configUiPage.js";
 import { writeTokenLog } from "./debugLog.js";
 import { formatModelUsageLog, sentRequestModel, streamChatCompletion } from "./llm.js";
+import { modelReasoningEfforts, providerEndpoint } from "./providerProfile.js";
 import { windowsSystem32Path } from "./shell.js";
 import {
   MAX_TIMER_DELAY_MS,
@@ -16,6 +17,7 @@ import {
   buildChildEnv,
   isNoConfigEnv,
   parseApiStyle,
+  parseChatModelCompatibility,
   parseCompactionEffortSetting,
   parseModelReasoningEffort,
   parseReasoningEffort,
@@ -23,6 +25,7 @@ import {
   resolveDefaultDataDir,
   userConfigDir,
   type ApiStyle,
+  type ChatModelCompatibility,
   type CompactionEffortSetting,
   type HarnessConfig,
   type ReasoningEffort,
@@ -38,6 +41,7 @@ export type ConfigScope = "personal" | "project";
 export interface ConfigUiOptions {
   port?: number;
   open?: boolean;
+  /** Set false to require an idle harness before saving. */
   allowSaveWhileRunning?: boolean;
   projectDir?: string;
   userDir?: string;
@@ -65,6 +69,7 @@ interface FieldOverrideInfo {
 }
 
 interface ConfigStateResponse {
+  saveNotice: string;
   appTitle: string;
   version: string;
   noConfig: boolean;
@@ -83,6 +88,7 @@ interface ConfigStateResponse {
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MODELS_DEV_URL = "https://models.dev/api.json";
+const MODELS_DEV_CHAT_PROVIDERS = ["openai", "openrouter", "deepseek", "google"];
 const PROVIDER_CATALOG_TIMEOUT_MS = 12_000;
 
 interface SimpleProviderModel {
@@ -100,6 +106,7 @@ interface SimpleProviderModel {
   inputModalities?: string[];
   outputModalities?: string[];
   supportsImages?: boolean;
+  chatCompatibility?: ChatModelCompatibility;
   cost?: SavedModelCost;
 }
 
@@ -136,6 +143,7 @@ const INCOMPATIBLE_NPMS = new Set<string>([
 
 const KNOWN_PROVIDER_OVERRIDES: Record<string, { baseUrl: string; apiStyle: ApiStyle }> = {
   openai: { baseUrl: "https://api.openai.com/v1", apiStyle: "responses" },
+  google: { baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", apiStyle: "chat" },
   groq: { baseUrl: "https://api.groq.com/openai/v1", apiStyle: "chat" },
   xai: { baseUrl: "https://api.x.ai/v1", apiStyle: "chat" },
   mistral: { baseUrl: "https://api.mistral.ai/v1", apiStyle: "chat" },
@@ -224,7 +232,7 @@ const OFFLINE_FALLBACK_PROVIDERS: SimpleProviderEntry[] = [
   ...BUILTIN_EXTRA_PROVIDERS,
 ];
 
-function parseModelsDevCatalog(payload: unknown): SimpleProviderEntry[] {
+function parseModelsDevCatalog(payload: unknown, v2Providers: ReadonlyMap<string, unknown>): SimpleProviderEntry[] {
   if (!isPlainObject(payload)) {
     throw new Error("Provider catalog did not return a JSON object.");
   }
@@ -234,11 +242,10 @@ function parseModelsDevCatalog(payload: unknown): SimpleProviderEntry[] {
     if (!isPlainObject(rawEntry)) continue;
     const id = typeof rawEntry.id === "string" && rawEntry.id.trim().length > 0 ? rawEntry.id.trim() : key;
     const npm = typeof rawEntry.npm === "string" ? rawEntry.npm.trim() : "";
-    if (npm.length > 0 && INCOMPATIBLE_NPMS.has(npm)) continue;
-
     const override = KNOWN_PROVIDER_OVERRIDES[id];
+    if (override === undefined && INCOMPATIBLE_NPMS.has(npm)) continue;
     const rawApi = typeof rawEntry.api === "string" ? rawEntry.api.trim() : "";
-    const baseUrl = rawApi.length > 0 ? rawApi : override?.baseUrl ?? "";
+    const baseUrl = id === "google" ? override!.baseUrl : rawApi || override?.baseUrl || "";
     if (baseUrl.length === 0) continue;
     try {
       const parsed = new URL(baseUrl);
@@ -252,6 +259,8 @@ function parseModelsDevCatalog(payload: unknown): SimpleProviderEntry[] {
     const envHint =
       Array.isArray(rawEntry.env) && typeof rawEntry.env[0] === "string" ? rawEntry.env[0].trim() : undefined;
     const apiStyle: ApiStyle = override?.apiStyle ?? "chat";
+    const v2Provider = v2Providers.get(id);
+    const v2Models = isPlainObject(v2Provider) && isPlainObject(v2Provider.models) ? v2Provider.models : undefined;
 
     const models: SimpleProviderModel[] = [];
     if (isPlainObject(rawEntry.models)) {
@@ -260,6 +269,8 @@ function parseModelsDevCatalog(payload: unknown): SimpleProviderEntry[] {
         const mId = typeof rawModel.id === "string" && rawModel.id.trim().length > 0 ? rawModel.id.trim() : mKey;
         const mName =
           typeof rawModel.name === "string" && rawModel.name.trim().length > 0 ? rawModel.name.trim() : mId;
+        const v2Model = v2Models?.[mId];
+        const chatCompatibility = modelsDevChatCompatibility(baseUrl, rawModel, v2Model);
         const limit = isPlainObject(rawModel.limit) ? rawModel.limit : undefined;
         const contextLength =
           limit && typeof limit.context === "number" && Number.isFinite(limit.context) && limit.context > 0
@@ -278,13 +289,21 @@ function parseModelsDevCatalog(payload: unknown): SimpleProviderEntry[] {
         if (Array.isArray(rawModel.reasoning_options)) {
           const efforts: ReasoningEffort[] = [];
           for (const opt of rawModel.reasoning_options) {
-            if (!isPlainObject(opt) || !Array.isArray(opt.values)) continue;
+            if (!isPlainObject(opt)) continue;
+            if (opt.type !== "effort" || !Array.isArray(opt.values)) continue;
             for (const v of opt.values) {
               const parsedEffort = parseModelReasoningEffort(v);
               if (parsedEffort !== undefined && !efforts.includes(parsedEffort)) {
                 efforts.push(parsedEffort);
               }
             }
+          }
+          const hasToggle = rawModel.reasoning_options.some((opt) => isPlainObject(opt) && opt.type === "toggle");
+          if (hasToggle && efforts.length === 0) {
+            const known = modelReasoningEfforts({ baseUrl, apiStyle, model: mId }, mId);
+            efforts.push(...(known ?? ["off"]));
+          } else if (hasToggle && !efforts.includes("off")) {
+            efforts.push("off");
           }
           if (efforts.length > 0) {
             supportedEfforts = REASONING_EFFORTS.filter((e) => efforts.includes(e));
@@ -310,7 +329,7 @@ function parseModelsDevCatalog(payload: unknown): SimpleProviderEntry[] {
             : undefined;
         const supportsImages =
           inputModalities && inputModalities.length > 0
-            ? inputModalities.includes("image")
+            ? inputModalities.some((modality) => modality === "image" || modality.startsWith("image/"))
             : undefined;
         let cost: SavedModelCost | undefined;
         if (isPlainObject(rawModel.cost)) {
@@ -352,6 +371,7 @@ function parseModelsDevCatalog(payload: unknown): SimpleProviderEntry[] {
           ...(inputModalities && inputModalities.length > 0 ? { inputModalities } : {}),
           ...(outputModalities && outputModalities.length > 0 ? { outputModalities } : {}),
           ...(supportsImages === undefined ? {} : { supportsImages }),
+          ...(chatCompatibility === undefined ? {} : { chatCompatibility }),
           ...(cost === undefined ? {} : { cost }),
         });
       }
@@ -393,18 +413,47 @@ function parseModelsDevCatalog(payload: unknown): SimpleProviderEntry[] {
   return providers;
 }
 
+function modelsDevChatCompatibility(
+  baseUrl: string,
+  v1Model: Record<string, unknown>,
+  v2Model: unknown,
+): ChatModelCompatibility | undefined {
+  const api = isPlainObject(v2Model) && isPlainObject(v2Model.api) ? v2Model.api["chat-completions"] : undefined;
+  const matches = isPlainObject(api) && typeof api.base_url === "string" &&
+    providerEndpoint(api.base_url) === providerEndpoint(baseUrl);
+  const compat = matches && isPlainObject(api.compatibility) ? api.compatibility : undefined;
+  const interleaved = isPlainObject(v1Model.interleaved) ? v1Model.interleaved.field : undefined;
+  // The v1 Google row describes the native Gemini API.
+  const reasoningField = compat?.reasoning_field ?? (new URL(baseUrl).hostname === "generativelanguage.googleapis.com" ? undefined : interleaved);
+  const capabilities = matches && isPlainObject(v2Model) && isPlainObject(v2Model.capabilities) ? v2Model.capabilities : undefined;
+  const cache = isPlainObject(capabilities?.cache) ? capabilities.cache : undefined;
+  const explicitCache = typeof cache?.explicit === "boolean" ? cache.explicit :
+    isPlainObject(cache?.explicit) ? true : undefined;
+  const maxTokensField = compat?.max_tokens_field;
+  if (reasoningField === undefined && maxTokensField === undefined && explicitCache === undefined) return undefined;
+  return parseChatModelCompatibility({ baseUrl, reasoningField, maxTokensField, explicitCache });
+}
+
 async function fetchProviderCatalog(catalogUrl: string): Promise<ProviderCatalogResponse> {
   try {
-    const response = await fetch(catalogUrl, {
+    const options = {
       method: "GET",
       headers: { Accept: "application/json" },
       signal: AbortSignal.timeout(PROVIDER_CATALOG_TIMEOUT_MS),
-    });
+    };
+    const v2Providers = new Map<string, unknown>();
+    const compatibilityRequests = catalogUrl === MODELS_DEV_URL
+      ? MODELS_DEV_CHAT_PROVIDERS.map(async (id) => {
+          const response = await fetch(`https://models.dev/experimental/v2.0/providers/${id}.json`, options);
+          if (response.ok) v2Providers.set(id, await response.json());
+        })
+      : [];
+    const [response] = await Promise.all([fetch(catalogUrl, options), Promise.allSettled(compatibilityRequests)]);
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     }
     const payload: unknown = await response.json();
-    const providers = parseModelsDevCatalog(payload);
+    const providers = parseModelsDevCatalog(payload, v2Providers);
     if (providers.length === 0) {
       throw new Error("No compatible providers found in catalog.");
     }
@@ -524,6 +573,10 @@ function enrichModelsWithCatalog(
     }
     if (next.cost === undefined && match.cost !== undefined) {
       next.cost = match.cost;
+      changed = true;
+    }
+    if (next.chatCompatibility === undefined && preferredExact.get(lower) === match && match.chatCompatibility !== undefined) {
+      next.chatCompatibility = match.chatCompatibility;
       changed = true;
     }
     if (changed) {
@@ -953,11 +1006,13 @@ function validateAndSanitizePatch(
       if (typeof entry.supportsImages === "boolean") {
         meta.supportsImages = entry.supportsImages;
       } else if (meta.inputModalities) {
-        meta.supportsImages = meta.inputModalities.includes("image");
+        meta.supportsImages = meta.inputModalities.some((modality) => modality === "image" || modality.startsWith("image/"));
       }
       if (entry.maxTokensField === "max_tokens" || entry.maxTokensField === "max_completion_tokens") {
         meta.maxTokensField = entry.maxTokensField;
       }
+      const chatCompatibility = parseChatModelCompatibility(entry.chatCompatibility);
+      if (chatCompatibility !== undefined) meta.chatCompatibility = chatCompatibility;
       if (isPlainObject(entry.cost)) {
         const cost: SavedModelCost = {};
         if (typeof entry.cost.input === "number" && Number.isFinite(entry.cost.input) && entry.cost.input >= 0) {
@@ -1152,7 +1207,8 @@ async function buildState(
   userDir: string,
   env: NodeJS.ProcessEnv,
   runningAgentsDir: string,
-  allowSaveWhileRunning = false,
+  allowSaveWhileRunning: boolean,
+  inChat: boolean,
 ): Promise<ConfigStateResponse> {
   const personalJsonPath = path.join(userDir, "config.json");
   const projectJsonPath = path.join(projectDir, "config.json");
@@ -1239,6 +1295,7 @@ async function buildState(
     sources,
     issues,
     warnings,
+    saveNotice: inChat ? "Start a new thread to use these settings." : "Restart any running harness to use these settings.",
     runningAgents: allowSaveWhileRunning
       ? []
       : await (async () => {
@@ -1412,7 +1469,7 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
   const runningAgentsDir = options.runningAgentsDir ?? path.join(userDir, "running");
   const env = options.env ?? process.env;
   const providerCatalogUrl = options.providerCatalogUrl ?? MODELS_DEV_URL;
-  const allowSaveWhileRunning = options.allowSaveWhileRunning === true;
+  const allowSaveWhileRunning = options.allowSaveWhileRunning !== false;
   const requestedPort = options.port ?? 0;
   const token = crypto.randomBytes(24).toString("hex");
   const html = renderHtml(token);
@@ -1455,7 +1512,7 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
       }
 
       if (request.method === "GET" && pathname === "/api/config") {
-        sendJson(response, 200, await buildState(projectDir, userDir, env, runningAgentsDir, allowSaveWhileRunning));
+        sendJson(response, 200, await buildState(projectDir, userDir, env, runningAgentsDir, allowSaveWhileRunning, options.onSaved !== undefined));
         return;
       }
 
@@ -1572,7 +1629,7 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
         } catch {
           // Settings were already persisted to disk; do not fail or hang the HTTP response.
         }
-        sendJson(response, 200, await buildState(projectDir, userDir, env, runningAgentsDir, allowSaveWhileRunning));
+        sendJson(response, 200, await buildState(projectDir, userDir, env, runningAgentsDir, allowSaveWhileRunning, options.onSaved !== undefined));
         return;
       }
 

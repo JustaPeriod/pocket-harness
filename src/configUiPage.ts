@@ -764,7 +764,7 @@ export function renderHtml(token: string): string {
       description: "Control how long conversations are summarized and which models handle summaries.",
       defaultOpen: true,
       fields: [
-        { key: "autoCompact", label: "Automatic Compaction", type: "boolean", defaultVal: true, help: "Automatically summarize older conversation turns as you approach the context limit." },
+        { key: "autoCompact", label: "Automatic Compaction", type: "boolean", defaultVal: true, help: "Automatically summarize older conversation history and earlier work in long turns near the context limit." },
         { key: "precomputeCompaction", label: "Precompute Summaries in Background", type: "boolean", defaultVal: true, help: "Quietly prepare a summary just before hitting the limit so compaction feels instant." },
         {
           key: "compactBuffer",
@@ -3507,6 +3507,9 @@ export function renderHtml(token: string): string {
     if (modelObj.maxTokensField === "max_tokens" || modelObj.maxTokensField === "max_completion_tokens") {
       meta.maxTokensField = modelObj.maxTokensField;
     }
+    if (modelObj.chatCompatibility && typeof modelObj.chatCompatibility === "object") {
+      meta.chatCompatibility = modelObj.chatCompatibility;
+    }
     if (modelObj.cost && typeof modelObj.cost === "object" && Object.keys(modelObj.cost).length > 0) {
       meta.cost = modelObj.cost;
     }
@@ -3666,7 +3669,7 @@ export function renderHtml(token: string): string {
           : mode === "all"
             ? " (all provider models)"
             : "";
-      showBanner("ok", "Saved to " + scopeLabel + " settings" + modeNote + ".");
+      showBanner("ok", "Saved to " + scopeLabel + " settings" + modeNote + ". " + serverState.saveNotice);
     } catch (err) {
       showBanner("err", err.message);
       refreshRunningAgents();

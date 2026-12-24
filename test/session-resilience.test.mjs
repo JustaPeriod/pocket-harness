@@ -407,6 +407,8 @@ test("Stop cancels the worker and reports running jobs while a tool ignores abor
     assert.match(notices.join("\n"), /Background shell jobs still running:.*job_1/);
     release.resolve(); assert.equal(await turn, "cancelled");
     assert.equal(notices.filter((notice) => notice.includes("Background shell jobs still running")).length, 1);
+    const blockedResult = session.messages.find((message) => message.tool_call_id === "block");
+    assert.match(blockedResult.content, /may have taken effect.*Check the current state before retrying/);
   } finally {
     controller.abort(); release.resolve(); await turn?.catch(() => {});
     if (session !== undefined) {
@@ -451,7 +453,7 @@ test("repairWireMessages fixes empty replies, broken tool args, unanswered tool 
   assert.equal(messages[2].tool_call_id, "call_1");
   assert.equal(messages[3].role, "tool");
   assert.equal(messages[3].tool_call_id, "call_2");
-  assert.match(messages[3].content, /interrupted/i);
+  assert.match(messages[3].content, /result was not saved.*may have taken effect.*Check the current state before retrying/);
   assert.deepEqual(messages[4], { role: "user", content: "continue" });
 
   // Running repair again on clean history is a no-op.
@@ -723,6 +725,7 @@ test("stopping a turn cancels its parallel background subagents and lists jobs w
   });
   const turnSubagentsStarted = Promise.withResolvers();
   const secondModelRequest = Promise.withResolvers();
+  let resumedMessages;
   const turnWorkerPrompts = new Set();
   let releaseHold;
   const holdPromise = new Promise((resolve) => {
@@ -840,6 +843,7 @@ test("stopping a turn cancels its parallel background subagents and lists jobs w
       return;
     }
 
+    if (last.role === "user" && last.content === "continue after stop") resumedMessages = body.messages;
     sendSse(response, { content: "ok" }, "stop");
   });
 
@@ -899,6 +903,12 @@ test("stopping a turn cancels its parallel background subagents and lists jobs w
     assert.match(combinedNotice, /Turn 2 Worker B/);
     assert.doesNotMatch(combinedNotice, /Earlier Worker/);
     assert.match(combinedNotice, /Background shell jobs still running:.*job_1.*exit unconfirmed/);
+
+    await core.prompt(session, { text: "continue after stop" }, { emit: async () => {} }, new AbortController().signal);
+    const stopNotices = resumedMessages.filter((message) => typeof message.content === "string" &&
+      message.content.startsWith("Status when the user stopped the turn."));
+    assert.equal(stopNotices.length, 1);
+    assert.equal(stopNotices[0].content, `Status when the user stopped the turn.\n${combinedNotice}`);
   } finally {
     releaseHold();
     const childRuns = [...(session.subagents?.values() ?? [])].map((entry) => entry.runPromise);

@@ -206,7 +206,7 @@ function formatSkillIndex(skills: readonly SkillInfo[]): string[] {
 
 export function formatShellEnvironmentNote(shell: ShellInfo): string | undefined {
   if (shell.kind !== "powershell") return undefined;
-  const gitAndServerGuidance = "For interactive git commands, use git commit --amend --no-edit and set $env:GIT_EDITOR='true' just for git rebase --continue. Start servers directly with background: true rather than Start-Process or start /b.";
+  const gitAndServerGuidance = "For interactive git commands, use git commit --amend --no-edit and set $env:GIT_EDITOR='true' just for git rebase --continue. Start servers directly with background: true and persistent: true rather than Start-Process or start /b.";
   if (shell.label.includes("PowerShell 7")) {
     return `PowerShell 7 notes: use PowerShell syntax (not bash heredocs or bash for-in loops; use foreach ($x in ...) and here-strings @' ... '@). Unix utilities like grep/sed/awk are not installed by default (use cmd /c when needed). Avoid deeply nested quotes in inline commands. ${gitAndServerGuidance}`;
   }
@@ -273,7 +273,7 @@ export function buildSystemPrompt(
     `- ${preferBuiltInToolsRule}`,
     "- glob and search_files honor .gitignore rules, skip noisy/generated files by default (pass include_noisy: true to include them), and return a cursor to continue incomplete results. glob also supports matching directories (type), modification-time filters (modified_within/modified_since), newest-first sorting (sort: \"mtime\"), and searching multiple folders (paths).",
     "- Additional tools from connected T3 Code or MCP servers, when present, appear in the same tool list.",
-    `- shell runs non-interactive commands in ${shell.label}, starting in ${workspace.cwd}. Pass timeout_ms for slow commands, or background: true for long-running or parallel commands (manage them with job_wait, job_output, job_kill, and job_list).`,
+    `- shell runs non-interactive commands in ${shell.label}, starting in ${workspace.cwd}. Pass timeout_ms for slow commands, or background: true for long-running or parallel commands. Also set persistent: true only for indefinite servers and watchers (manage them with job_wait, job_output, job_kill, and job_list).`,
     ...(shellNote === undefined ? [] : [`- ${shellNote}`]),
     ...(scriptLanguages.length > 0
       ? [
