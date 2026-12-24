@@ -38,6 +38,7 @@ export type ConfigScope = "personal" | "project";
 export interface ConfigUiOptions {
   port?: number;
   open?: boolean;
+  /** Set false to require an idle harness before saving. */
   allowSaveWhileRunning?: boolean;
   projectDir?: string;
   userDir?: string;
@@ -65,6 +66,7 @@ interface FieldOverrideInfo {
 }
 
 interface ConfigStateResponse {
+  saveNotice: string;
   appTitle: string;
   version: string;
   noConfig: boolean;
@@ -1152,7 +1154,8 @@ async function buildState(
   userDir: string,
   env: NodeJS.ProcessEnv,
   runningAgentsDir: string,
-  allowSaveWhileRunning = false,
+  allowSaveWhileRunning: boolean,
+  inChat: boolean,
 ): Promise<ConfigStateResponse> {
   const personalJsonPath = path.join(userDir, "config.json");
   const projectJsonPath = path.join(projectDir, "config.json");
@@ -1239,6 +1242,7 @@ async function buildState(
     sources,
     issues,
     warnings,
+    saveNotice: inChat ? "Start a new thread to use these settings." : "Restart any running harness to use these settings.",
     runningAgents: allowSaveWhileRunning
       ? []
       : await (async () => {
@@ -1412,7 +1416,7 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
   const runningAgentsDir = options.runningAgentsDir ?? path.join(userDir, "running");
   const env = options.env ?? process.env;
   const providerCatalogUrl = options.providerCatalogUrl ?? MODELS_DEV_URL;
-  const allowSaveWhileRunning = options.allowSaveWhileRunning === true;
+  const allowSaveWhileRunning = options.allowSaveWhileRunning !== false;
   const requestedPort = options.port ?? 0;
   const token = crypto.randomBytes(24).toString("hex");
   const html = renderHtml(token);
@@ -1455,7 +1459,7 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
       }
 
       if (request.method === "GET" && pathname === "/api/config") {
-        sendJson(response, 200, await buildState(projectDir, userDir, env, runningAgentsDir, allowSaveWhileRunning));
+        sendJson(response, 200, await buildState(projectDir, userDir, env, runningAgentsDir, allowSaveWhileRunning, options.onSaved !== undefined));
         return;
       }
 
@@ -1572,7 +1576,7 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
         } catch {
           // Settings were already persisted to disk; do not fail or hang the HTTP response.
         }
-        sendJson(response, 200, await buildState(projectDir, userDir, env, runningAgentsDir, allowSaveWhileRunning));
+        sendJson(response, 200, await buildState(projectDir, userDir, env, runningAgentsDir, allowSaveWhileRunning, options.onSaved !== undefined));
         return;
       }
 

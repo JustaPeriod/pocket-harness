@@ -7,6 +7,7 @@ import https from "node:https";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { StringDecoder } from "node:string_decoder";
 import { stripVTControlCharacters } from "node:util";
 import * as vm from "node:vm";
@@ -71,7 +72,7 @@ const SEARCH_FILE_TIMEOUT_MS = 500;
 const MAX_LINE_COUNT_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_READ_SCAN_BYTES = 8 * 1024 * 1024;
 const MAX_READ_IMAGE_BYTES = 20 * 1024 * 1024;
-const MAX_DIFF_CHARS = 200_000;
+const MAX_DIFF_CHARS = 2_000_000;
 const MAX_EDIT_FILE_BYTES = 20_000_000;
 const MAX_SCRIPT_CONTENT_CHARS = 512_000;
 const MAX_FOREGROUND_TIMEOUT_MS = 1_800_000;
@@ -507,6 +508,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
             description:
               "Timeout in milliseconds. Foreground commands default to the harness shell timeout (min 1000, max 1800000). Background jobs have no timeout by default (0 disables timeout; max 86400000).",
           },
+          persistent: {
+            type: "boolean",
+            description: "Only for background servers and watchers that should run indefinitely. Do not wait for them at turn end.",
+          },
           background: {
             type: "boolean",
             description:
@@ -869,9 +874,24 @@ function textContent(text: string): ToolContent[] {
   return [{ type: "content", content: { type: "text", text: truncateMiddle(text, MAX_ACP_TEXT_CHARS) } }];
 }
 
-function makeDiffContent(filePath: string, oldText: string | null, newText: string): ToolContent[] | undefined {
-  const combined = (oldText?.length ?? 0) + newText.length;
-  if (combined > MAX_DIFF_CHARS) return undefined;
+function makeDiffContent(filePath: string, oldText: string | null, newText: string, unavailable = false): ToolContent[] {
+  // ACP diff blocks represent whole files. Excerpts would silently shift line
+  // numbers and could hide changes when the client computes its own patch.
+  if (unavailable) {
+    return textContent("Overwrite without diff: " + filePath +
+      " already exists but its original contents are binary, unreadable or too large to preview.\nNew content:\n" +
+      truncateMiddle(newText, 24_000));
+  }
+  if ((oldText?.length ?? 0) + newText.length > MAX_DIFF_CHARS) {
+    const before = oldText ?? "";
+    let start = 0;
+    while (start < Math.min(before.length, newText.length) && before[start] === newText[start]) start++;
+    const offset = Math.max(0, start - 500);
+    const line = before.slice(0, start).split("\n").length;
+    return textContent("Partial preview: " + filePath + " exceeds the full diff limit. First change at line " + line +
+      ". Other changes may be omitted.\nBefore:\n" + before.slice(offset, start + 8000) +
+      "\nAfter:\n" + newText.slice(offset, start + 8000));
+  }
   return [{ type: "diff", path: filePath, oldText, newText }];
 }
 
@@ -964,7 +984,7 @@ export function describeToolCall(
       const outline = booleanArg(args, "outline") === true;
       const offset = integerArg(args, "offset", { optional: true, min: 1 });
       const limit = integerArg(args, "limit", { optional: true, min: 1, max: MAX_READ_LINES });
-      const filePath = workspace.resolve(inputPath, "read");
+      const filePath = workspace.resolveReadableFile(inputPath);
       const display = workspace.display(filePath);
       return {
         name,
@@ -1214,6 +1234,8 @@ export function describeToolCall(
         throw new ToolInputError("Argument \"command\" cannot be empty.");
       }
       const background = booleanArg(args, "background");
+      const persistent = booleanArg(args, "persistent");
+      if (persistent && !background) throw new ToolInputError("persistent requires background: true.");
       return {
         name,
         title: `${background === true ? "Run background" : "Run"} ${quotedPreview(command)}`,
@@ -1221,6 +1243,7 @@ export function describeToolCall(
         rawInput: {
           command,
           ...(args.timeout_ms === undefined ? {} : { timeout_ms: args.timeout_ms }),
+          ...(persistent === undefined ? {} : { persistent }),
           ...(background === undefined ? {} : { background }),
         },
         requiresPermission: true,
@@ -1273,6 +1296,7 @@ export function describeToolCall(
         kind: "execute",
         rawInput: {
           language,
+          command: snippet,
           content: snippet,
           ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }),
         },
@@ -2275,7 +2299,7 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   if (requestedOffset !== undefined && !Number.isSafeInteger(requestedOffset)) {
     throw new ToolInputError('Argument "offset" must be a safe integer.');
   }
-  const filePath = context.workspace.resolve(inputPath, "read");
+  const filePath = context.workspace.resolveReadableFile(inputPath);
   const display = context.workspace.display(filePath);
   throwIfAborted(context.signal);
   const stat = await fs.promises.stat(filePath);
@@ -2293,6 +2317,21 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
       await peekHandle.close();
     }
     headSlice = head.subarray(0, headBytes);
+    if (headSlice.subarray(0, 5).toString("ascii") === "%PDF-" && context.workspace.isT3Attachment(filePath)) {
+      if (outline || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined) {
+        throw new ToolInputError("PDF attachments must be read as a whole.");
+      }
+      const read = await readBoundedFileBuffer(filePath, MAX_READ_IMAGE_BYTES, context.signal);
+      if (read.kind !== "ok") throw new Error("PDF attachment exceeds the 20 MB limit.");
+      return {
+        output: `Read PDF attachment ${display} (${read.buffer.length} bytes).`,
+        isError: false,
+        file: {
+          type: "file", mimeType: "application/pdf", filename: path.basename(filePath),
+          uri: pathToFileURL(filePath).href, data: read.buffer.toString("base64"),
+        },
+      };
+    }
     const imageMime = detectImageMimeType(headSlice);
     if (imageMime !== undefined) {
       if (outline || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined) {
@@ -5649,7 +5688,7 @@ async function verifyTargetUnchanged(
     );
     if (exists) {
       throw new Error(
-        `Aborted retry for ${targetPath}: the file was created by another process while waiting for the lock.`,
+        `Aborted edit for ${targetPath}: the file was created by another process before the edit could be applied.`,
       );
     }
     return;
@@ -5661,7 +5700,7 @@ async function verifyTargetUnchanged(
     const err = error as NodeJS.ErrnoException;
     if (err.code === "ENOENT") {
       throw new Error(
-        `Aborted retry for ${targetPath}: the file was removed by another process while waiting for the lock.`,
+        `Aborted edit for ${targetPath}: the file was removed by another process before the edit could be applied.`,
       );
     }
     throw error;
@@ -5671,7 +5710,7 @@ async function verifyTargetUnchanged(
     : Buffer.from(expectedOriginal, "utf8");
   if (!current.equals(expectedBytes)) {
     throw new Error(
-      `Aborted retry for ${targetPath}: the file was modified by another process while waiting for the lock.`,
+      `Aborted edit for ${targetPath}: the file was modified by another process before the edit could be applied.`,
     );
   }
 }
@@ -5737,14 +5776,14 @@ async function verifyTargetStatUnchanged(
     const err = error as NodeJS.ErrnoException;
     if (err.code === "ENOENT") {
       throw new Error(
-        `Aborted retry for ${targetPath}: the file was removed by another process while waiting for the lock.`,
+        `Aborted edit for ${targetPath}: the file was removed by another process before the edit could be applied.`,
       );
     }
     throw error;
   }
   if (current.size !== expected.size || current.mtimeMs !== expected.mtimeMs) {
     throw new Error(
-      `Aborted retry for ${targetPath}: the file was modified by another process while waiting for the lock.`,
+      `Aborted edit for ${targetPath}: the file was modified by another process before the edit could be applied.`,
     );
   }
 }
@@ -5781,6 +5820,7 @@ async function writeTextFileAtomic(
           ? () => verifyTargetStatUnchanged(filePath, expectedStat, signal)
           : undefined;
     await renameWithWindowsRetry(tempPath, filePath, {
+      verifyBeforeFirstAttempt: true,
       signal,
       ...(verifyUnchanged === undefined ? {} : { verifyUnchanged }),
     });
@@ -6170,7 +6210,37 @@ export function formatEditNotFoundHint(fileText: string, oldString: string): str
   return undefined;
 }
 
-async function toolWriteFile(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
+interface PreparedEdit {
+  result: ToolResult;
+  commit: () => Promise<void>;
+}
+
+function preparedEdit(context: ToolContext, paths: string[], write: () => Promise<void>, result: ToolResult): PreparedEdit {
+  return {
+    result,
+    async commit() {
+      throwIfAborted(context.signal);
+      for (const target of paths) {
+        if (context.workspace.resolve(target, "write") !== target) {
+          throw new Error(`Edit target changed after preview: ${target}`);
+        }
+      }
+      await write();
+    },
+  };
+}
+
+export async function prepareEdit(name: string, args: Record<string, unknown>, context: ToolContext): Promise<PreparedEdit> {
+  switch (name) {
+    case "write_file": return toolWriteFile(args, context);
+    case "edit_file": return toolEditFile(args, context);
+    case "edit_batch": return toolEditBatch(args, context);
+    case "apply_patch": return toolApplyPatch(args, context);
+    default: throw new Error("Expected a file edit.");
+  }
+}
+
+async function toolWriteFile(args: Record<string, unknown>, context: ToolContext): Promise<PreparedEdit> {
   const inputPath = requiredString(args, "path");
   const content = requiredString(args, "content");
   const filePath = context.workspace.resolve(inputPath, "write");
@@ -6188,25 +6258,25 @@ async function toolWriteFile(args: Record<string, unknown>, context: ToolContext
     existingStat !== null && snapshot === null
       ? { size: existingStat.size, mtimeMs: existingStat.mtimeMs }
       : undefined;
-  await writeTextFileAtomic(
+  const bytes = Buffer.byteLength(content, "utf8");
+  const diffContent = makeDiffContent(filePath, oldText, content, existingStat !== null && oldText === null);
+  const result: ToolResult = {
+    output: `Wrote ${bytes} bytes to ${display}.`,
+    isError: false,
+    rawOutput: { path: filePath, bytes },
+    acpContent: diffContent,
+  };
+  return preparedEdit(context, [filePath], () => writeTextFileAtomic(
     filePath,
     content,
     existingStat !== null,
     context.signal,
     expectedOriginal,
     expectedStat,
-  );
-  const bytes = Buffer.byteLength(content, "utf8");
-  const diffContent = makeDiffContent(filePath, oldText, content);
-  return {
-    output: `Wrote ${bytes} bytes to ${display}.`,
-    isError: false,
-    rawOutput: { path: filePath, bytes },
-    ...(diffContent === undefined ? {} : { acpContent: diffContent }),
-  };
+  ), result);
 }
 
-async function toolEditFile(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
+async function toolEditFile(args: Record<string, unknown>, context: ToolContext): Promise<PreparedEdit> {
   const inputPath = requiredString(args, "path");
   const oldString = requiredString(args, "old_string");
   const newString = requiredString(args, "new_string");
@@ -6240,15 +6310,14 @@ async function toolEditFile(args: Record<string, unknown>, context: ToolContext)
     );
   }
   const newText = applyStringReplacements(oldText, matchedOldString, newString, effectiveNewString, positions, replaceAll);
-  await writeTextFileAtomic(filePath, newText, true, context.signal, buffer);
   const replacements = replaceAll ? positions.length : 1;
   const diffContent = makeDiffContent(filePath, oldText, newText);
   const acpContent: ToolContent[] = [
-    ...(diffContent ?? []),
+    ...diffContent,
     ...(convertedFrom === undefined ? [] : [makeConversionAcpNote(display, convertedFrom)]),
   ];
   const conversionNote = convertedFrom === undefined ? "" : ` (converted from ${convertedFrom} to UTF-8)`;
-  return {
+  const result: ToolResult = {
     output: `Replaced ${replacements} occurrence${replacements === 1 ? "" : "s"} in ${display}${conversionNote}.`,
     isError: false,
     rawOutput: {
@@ -6258,6 +6327,7 @@ async function toolEditFile(args: Record<string, unknown>, context: ToolContext)
     },
     ...(acpContent.length === 0 ? {} : { acpContent }),
   };
+  return preparedEdit(context, [filePath], () => writeTextFileAtomic(filePath, newText, true, context.signal, buffer), result);
 }
 
 interface EditSpec {
@@ -6732,7 +6802,7 @@ function buildBatchResult(
       file.existed ? file.original : null,
       file.deleted ? "" : file.text,
     );
-    if (diff !== undefined) diffs.push(...diff);
+    diffs.push(...diff);
     if (!file.deleted && file.convertedFrom !== undefined) {
       diffs.push(makeConversionAcpNote(context.workspace.display(file.filePath), file.convertedFrom));
     }
@@ -6796,6 +6866,7 @@ async function commitPendingWrites(
     }
     for (const entry of staged) {
       if (entry.file.deleted) {
+        await verifyTargetUnchanged(entry.file.filePath, entry.file.originalBytes ?? entry.file.original);
         try {
           await fs.promises.unlink(entry.file.filePath);
         } catch (error) {
@@ -6806,6 +6877,7 @@ async function commitPendingWrites(
           ? (entry.file.originalBytes ?? entry.file.original)
           : null;
         await renameWithWindowsRetry(entry.tempPath!, entry.file.filePath, {
+          verifyBeforeFirstAttempt: true,
           signal,
           verifyUnchanged: () => verifyTargetUnchanged(entry.file.filePath, expectedOriginal),
         });
@@ -6842,7 +6914,7 @@ async function commitPendingWrites(
           } catch (rollbackError) {
             const concurrentChange =
               rollbackError instanceof Error &&
-              rollbackError.message.startsWith("Aborted retry for ");
+              rollbackError.message.startsWith("Aborted edit for ");
             if (concurrentChange) {
               preservedBackups.add(backupPath);
               rollbackFailures.push(
@@ -6875,7 +6947,7 @@ async function commitPendingWrites(
               }
               if (!current.equals(Buffer.from(entry.file.text, "utf8"))) {
                 throw new Error(
-                  `Aborted retry for ${entry.file.filePath}: the file was modified by another process while waiting for the lock.`,
+                  `Aborted edit for ${entry.file.filePath}: the file was modified by another process before the edit could be applied.`,
                 );
               }
             },
@@ -6891,7 +6963,7 @@ async function commitPendingWrites(
         } catch (unlinkError) {
           const concurrentChange =
             unlinkError instanceof Error &&
-            unlinkError.message.startsWith("Aborted retry for ");
+            unlinkError.message.startsWith("Aborted edit for ");
           if (concurrentChange) {
             rollbackFailures.push(
               `${entry.file.filePath} (skipped removing newly created file because it changed concurrently)`,
@@ -6922,7 +6994,7 @@ async function commitPendingWrites(
   }
 }
 
-async function toolEditBatch(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
+async function toolEditBatch(args: Record<string, unknown>, context: ToolContext): Promise<PreparedEdit> {
   const edits = parseEditSpecs(args.edits);
   const pending = new Map<string, PendingFileWrite>();
   let totalReplacements = 0;
@@ -6973,8 +7045,7 @@ async function toolEditBatch(args: Record<string, unknown>, context: ToolContext
     totalReplacements += replacements;
   }
   const files = [...pending.values()];
-  await commitPendingWrites(files, context.signal);
-  return buildBatchResult(
+  const result = buildBatchResult(
     context,
     files,
     [
@@ -6994,9 +7065,10 @@ async function toolEditBatch(args: Record<string, unknown>, context: ToolContext
       })),
     },
   );
+  return preparedEdit(context, files.map((file) => file.filePath), () => commitPendingWrites(files, context.signal), result);
 }
 
-async function toolApplyPatch(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
+async function toolApplyPatch(args: Record<string, unknown>, context: ToolContext): Promise<PreparedEdit> {
   const hasPatch = args.patch !== undefined;
   const hasEdits = args.edits !== undefined;
   if (hasPatch === hasEdits) {
@@ -7052,8 +7124,7 @@ async function toolApplyPatch(args: Record<string, unknown>, context: ToolContex
     });
   }
   const fileList = [...pending.values()];
-  await commitPendingWrites(fileList, context.signal);
-  return buildBatchResult(
+  const result = buildBatchResult(
     context,
     fileList,
     [
@@ -7074,6 +7145,7 @@ async function toolApplyPatch(args: Record<string, unknown>, context: ToolContex
       })),
     },
   );
+  return preparedEdit(context, fileList.map((file) => file.filePath), () => commitPendingWrites(fileList, context.signal), result);
 }
 
 // Uses PowerShell's Continue mode and inspects the error stream so warnings,
@@ -7301,6 +7373,7 @@ export async function runHookCommand(
 export type ShellJobStatus = "running" | "completed" | "failed" | "timed_out" | "killed";
 
 export interface ShellJobSnapshot {
+  persistent?: boolean;
   id: string;
   command: string;
   status: ShellJobStatus;
@@ -7319,6 +7392,7 @@ export interface ShellJobSnapshot {
 }
 
 interface ManagedShellJob {
+  persistent: boolean;
   id: string;
   command: string;
   child: ChildProcess;
@@ -7368,6 +7442,7 @@ export class ShellJobManager {
     command: string,
     timeoutMs: number,
     cwd: string,
+    persistent = false,
   ): { id: string; pid: number | undefined; status: ShellJobStatus } {
     const shell = detectShell();
     const script = shell.kind === "powershell" ? wrapPowerShellCommand(command) : command;
@@ -7380,6 +7455,7 @@ export class ShellJobManager {
       stdio: ["ignore", "pipe", "pipe"],
     });
     const job: ManagedShellJob = {
+      persistent,
       id,
       command,
       child,
@@ -7490,6 +7566,7 @@ export class ShellJobManager {
   private snapshot(job: ManagedShellJob): ShellJobSnapshot {
     return {
       id: job.id,
+      ...(job.persistent ? { persistent: true } : {}),
       command: job.command,
       status: job.status,
       pid: job.pid,
@@ -8201,6 +8278,8 @@ async function toolShell(args: Record<string, unknown>, context: ToolContext): P
   const command = requiredString(args, "command");
   if (command.trim().length === 0) throw new Error("Argument \"command\" cannot be empty.");
   const background = booleanArg(args, "background") ?? false;
+  const persistent = booleanArg(args, "persistent") ?? false;
+  if (persistent && !background) throw new ToolInputError("persistent requires background: true.");
   const timeoutMs = background
     ? integerArg(args, "timeout_ms", {
         optional: true,
@@ -8217,7 +8296,7 @@ async function toolShell(args: Record<string, unknown>, context: ToolContext): P
     if (context.jobs === undefined) {
       throw new Error("Background jobs are not available in this context.");
     }
-    const started = context.jobs.start(command, timeoutMs, context.workspace.cwd);
+    const started = context.jobs.start(command, timeoutMs, context.workspace.cwd, persistent);
     const output = `Started background job ${started.id}${started.pid === undefined ? "" : ` (pid ${started.pid})`}. Use job_wait, job_output, job_kill, or job_list.`;
     return {
       output,
@@ -10243,13 +10322,13 @@ export async function executeTool(
       case "web_search":
         return await toolWebSearch(args, context);
       case "write_file":
-        return await toolWriteFile(args, context);
       case "edit_file":
-        return await toolEditFile(args, context);
       case "edit_batch":
-        return await toolEditBatch(args, context);
-      case "apply_patch":
-        return await toolApplyPatch(args, context);
+      case "apply_patch": {
+        const edit = await prepareEdit(name, args, context);
+        await edit.commit();
+        return edit.result;
+      }
       case "shell":
         return await toolShell(args, context);
       case "run_snippet":

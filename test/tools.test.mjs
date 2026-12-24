@@ -538,6 +538,7 @@ test("run_snippet runs multi-line scripts outside the workspace, enforces permis
     // Long scripts must not be truncated in approval rawInput
     const longScript = `// ${"x".repeat(12_000)}\nconsole.log("end");`;
     const longDescriptor = describeToolCall("run_snippet", { language: "node", content: longScript }, workspace);
+    assert.equal(longDescriptor.rawInput.command, longScript);
     assert.equal(longDescriptor.rawInput.content.length, longScript.length);
     assert.ok(longDescriptor.rawInput.content.endsWith('console.log("end");'));
 
@@ -1057,5 +1058,37 @@ test("read_file opens local PNG, JPEG, GIF, and WebP images as image attachments
   } finally {
     removeDir(root);
     removeDir(dataDir);
+  }
+});
+
+test("only read_file can cross the workspace boundary into T3 attachments", async () => {
+  const root = tempDir("t3-files");
+  try {
+    const cwd = path.join(root, "project");
+    const attachments = path.join(root, "attachments");
+    const sibling = attachments + "-other";
+    for (const dir of [cwd, attachments, sibling]) fs.mkdirSync(dir);
+    const workspace = new Workspace(cwd);
+    const file = path.join(attachments, "log.csv");
+    fs.writeFileSync(file, "item,amount");
+    fs.writeFileSync(path.join(sibling, "private"), "secret");
+    assert.throws(() => describeToolCall("read_file", { path: file }, workspace), WorkspaceError);
+    workspace.t3AttachmentsDir = fs.realpathSync.native(attachments);
+    const context = { workspace, config: makeConfig(root), signal: new AbortController().signal };
+    assert.match((await executeTool("read_file", { path: file }, context)).output, /item,amount/);
+    for (const name of ["list_dir", "write_file", "run_snippet"]) {
+      const args = { path: name === "list_dir" ? attachments : file };
+      if (name === "write_file") args.content = "overwritten";
+      if (name === "run_snippet") args.language = "node";
+      assert.throws(() => describeToolCall(name, args, workspace), WorkspaceError);
+    }
+    fs.symlinkSync(sibling, path.join(attachments, "escape"), process.platform === "win32" ? "junction" : "dir");
+    for (const target of [path.join(sibling, "private"), attachments + "/../attachments-other/private", path.join(attachments, "escape", "private")]) {
+      const result = await executeTool("read_file", { path: target }, context);
+      assert.equal(result.isError, true);
+      assert.doesNotMatch(result.output, /secret/);
+    }
+  } finally {
+    removeDir(root);
   }
 });

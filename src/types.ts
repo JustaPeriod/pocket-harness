@@ -97,6 +97,7 @@ export interface ToolResult {
   rawOutput?: unknown;
   acpContent?: ToolContent[];
   images?: WireImage[];
+  file?: Extract<WireContentPart, { type: "file" }>;
 }
 
 export interface ToolContext {
@@ -124,6 +125,7 @@ export type AgentEvent =
       title: string;
       kind: ToolKind;
       rawInput: unknown;
+      content?: ToolContent[];
       locations?: ToolLocation[];
     }
   | {
@@ -161,6 +163,7 @@ export interface PermissionRequest {
   kind: ToolKind;
   rawInput: unknown;
   locations?: ToolLocation[];
+  content?: ToolContent[];
   explicitApproval?: boolean;
 }
 
@@ -203,6 +206,7 @@ export interface AgentHost {
 export type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled";
 
 export interface PromptContent {
+  wrappedRequestText?: string;
   text: string;
   images?: WireImage[];
   parts?: WireContentPart[];

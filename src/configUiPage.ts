@@ -3666,7 +3666,7 @@ export function renderHtml(token: string): string {
           : mode === "all"
             ? " (all provider models)"
             : "";
-      showBanner("ok", "Saved to " + scopeLabel + " settings" + modeNote + ".");
+      showBanner("ok", "Saved to " + scopeLabel + " settings" + modeNote + ". " + serverState.saveNotice);
     } catch (err) {
       showBanner("err", err.message);
       refreshRunningAgents();

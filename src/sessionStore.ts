@@ -52,6 +52,7 @@ export interface StoredSession {
   model?: string;
   reasoningEffort?: string;
   fullAccess?: boolean;
+  planMode?: boolean;
   efficientMode?: boolean;
   historySummary?: string;
   lastCompaction?: CompactionMetadata;
@@ -521,6 +522,7 @@ function parseStoredSession(value: unknown): StoredSession {
     ...(typeof record.reasoningEffort === "string"
       ? { reasoningEffort: record.reasoningEffort }
       : {}),
+    ...(record.planMode === true ? { planMode: true } : {}),
     ...(typeof record.fullAccess === "boolean" ? { fullAccess: record.fullAccess } : {}),
     ...(typeof record.efficientMode === "boolean" ? { efficientMode: record.efficientMode } : {}),
     ...(typeof record.historySummary === "string" && record.historySummary.trim().length > 0
@@ -665,6 +667,7 @@ function metaFromSession(session: StoredSession): Record<string, unknown> {
   if (session.clientSystemPrompt !== undefined) meta.clientSystemPrompt = session.clientSystemPrompt;
   if (session.model !== undefined) meta.model = session.model;
   if (session.reasoningEffort !== undefined) meta.reasoningEffort = session.reasoningEffort;
+  if (session.planMode) meta.planMode = true;
   if (session.fullAccess !== undefined) meta.fullAccess = session.fullAccess;
   if (session.efficientMode !== undefined) meta.efficientMode = session.efficientMode;
   if (session.historySummary !== undefined) meta.historySummary = session.historySummary;

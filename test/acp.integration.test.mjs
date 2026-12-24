@@ -95,7 +95,7 @@ function hasToolResultAfterLastUser(body) {
   return false;
 }
 
-async function startFakeModel() {
+async function startFakeModel(toolRequests = new Map()) {
   const sockets = new Set();
   const calls = [];
   let markSuggestionStarted;
@@ -148,6 +148,11 @@ async function startFakeModel() {
       return;
     }
     const userText = lastUserText(body);
+    if (userText === "Fail after job" && hasToolResultAfterLastUser(body)) {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { message: "deliberate model failure" } }));
+      return;
+    }
 
     if (typeof body.messages?.[0]?.content === "string" && body.messages[0].content.startsWith("Predict up to three short")) {
       const latest = lastUserText({ messages: body.messages.slice(0, -1) });
@@ -250,6 +255,16 @@ async function startFakeModel() {
     }
 
     response.writeHead(200, { "Content-Type": "text/event-stream" });
+
+    if (toolRequests.has(userText) && !hasToolResultAfterLastUser(body)) {
+      const tool_calls = toolRequests.get(userText).map(([name, args], index) => ({
+        index, id: `call_${name}_${index}`, type: "function", function: { name, arguments: JSON.stringify(args) },
+      }));
+      response.write(sse({ choices: [{ index: 0, delta: { tool_calls } }] }));
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }));
+      finishStream(response);
+      return;
+    }
 
     if (userText === "Sample via MCP" && !hasToolResultAfterLastUser(body)) {
       response.write(sse({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "sample_mcp", type: "function", function: { name: "ask_sampling", arguments: JSON.stringify({ prompt: "MCP sample" }) } }] } }] }));
@@ -1875,6 +1890,9 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
     );
     const toolCallId = toolCallNotification.params.update.toolCallId;
     assert.equal(toolCallNotification.params.update.kind, "edit");
+    assert.deepEqual(toolCallNotification.params.update.content, permission.params.toolCall.content);
+    assert.equal(permission.params.toolCall.content[0].type, "diff");
+    assert.equal(permission.params.toolCall.content[0].newText, "hello from pocket harness\n");
 
     const completedToolCall = await client.waitForNotification(
       (message) =>
@@ -3492,4 +3510,210 @@ test("ACP session/new uses warm disk cache during slow /models and pushes backgr
     fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
+});
+
+async function issueSession(t, mcpServers = []) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-t3-"));
+  const workspace = path.join(root, "project");
+  fs.mkdirSync(workspace);
+  const requests = new Map();
+  const model = await startFakeModel(requests);
+  const client = new AcpClient({
+    ...serverEnvironment(model.baseUrl, path.join(root, "data")),
+    POCKET_HARNESS_TRUSTED_EXTENSION_DIRS: workspace,
+    T3CODE_HOME: root,
+  });
+  t.after(async () => {
+    await client.close();
+    await model.close();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  await client.request("initialize", t3InitializeParams());
+  const { sessionId, configOptions } = await client.request("session/new", { cwd: workspace, mcpServers }, 4000);
+  const prompt = (text, calls = []) => {
+    if (calls.length) requests.set(text, calls);
+    return client.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
+  };
+  const set = (configId, value) => client.request("session/set_config_option", { sessionId, configId, value });
+  return { workspace, root, client, model, prompt, set, sessionId, configOptions };
+}
+
+test("T3 Plan blocks direct tool calls in full access and Build restores edits", async (t) => {
+  const { workspace, client, model, prompt, set, configOptions } = await issueSession(t);
+  const mode = configOptions.find((item) => item.category === "collaboration_mode");
+  assert.ok(mode.options.some((item) => item.value === "plan"));
+  await set("access_mode", "full_access");
+  await set(mode.id, "plan");
+  const blocked = ["write_file", "edit_file", "apply_patch", "edit_batch", "shell", "run_snippet", "subagent", "subagent_send", "external_tool"];
+  await prompt("Create hello.txt");
+  assert.equal(fs.existsSync(path.join(workspace, "hello.txt")), false);
+  const tools = model.calls[0].tools.map((tool) => tool.function.name);
+  assert.ok(tools.includes("read_file"));
+  for (const name of blocked) assert.ok(!tools.includes(name));
+  assert.ok(model.calls.some((call) => call.messages.some((m) => m.role === "tool" && /Plan mode/.test(m.content))));
+  assert.equal(client.incomingRequests.filter((r) => r.method === "session/request_permission").length, 0);
+  await prompt("Attempt a command", [["shell", { command: "echo unexpected > shell.txt" }]]);
+  assert.equal(fs.existsSync(path.join(workspace, "shell.txt")), false);
+  await set(mode.id, "build");
+  await prompt("Create hello.txt");
+  assert.equal(fs.readFileSync(path.join(workspace, "hello.txt"), "utf8"), "hello from pocket harness\n");
+});
+
+test("T3 wrapped requests supply titles and read attached PDFs without exposing neighboring files", async (t) => {
+  const { client, root, prompt, model, sessionId } = await issueSession(t);
+  const dir = path.join(root, "userdata", "attachments");
+  fs.mkdirSync(dir, { recursive: true });
+  const pdf = path.join(dir, "report.pdf");
+  fs.writeFileSync(pdf, "%PDF-1.4\n%%EOF");
+  const text = "<t3_code_instructions>\ncontext\n</t3_code_instructions>\n\n<user_request>\nReview the report\n</user_request>";
+  await client.request("session/prompt", { sessionId, prompt: [
+    { type: "text", text }, { type: "text", text: "runtime instructions" },
+  ] });
+  await prompt("Read PDF", [["read_file", { path: pdf }]]);
+  const listed = await client.request("session/list", {});
+  assert.equal(listed.sessions.find((item) => item.sessionId === sessionId).title, "Review the report");
+  assert.ok(JSON.stringify(model.calls[0]).includes("t3_code_instructions"));
+  assert.ok(model.calls.some((call) => call.messages.some((m) => Array.isArray(m.content) &&
+    m.content.some((part) => part.file?.file_data === "data:application/pdf;base64," + fs.readFileSync(pdf).toString("base64")))));
+});
+
+test("T3 edit preview precedes approval and stale edits are rejected", async (t) => {
+  const { workspace, client, prompt } = await issueSession(t);
+  const target = path.join(workspace, "a.txt");
+  fs.writeFileSync(target, "one\r\ntwo\r\n");
+  let preview;
+  client.permissionHandler = () => {
+    preview = client.notifications.find((event) => event.params.update?.name === "edit_file")?.params.update.content;
+    fs.writeFileSync(target, "concurrent edit");
+    return { outcome: { outcome: "selected", optionId: "allow-once" } };
+  };
+  await prompt("Edit", [["edit_file", { path: "a.txt", old_string: "two", new_string: "three" }]]);
+  assert.equal(preview[0].oldText, "one\r\ntwo\r\n");
+  assert.equal(preview[0].newText, "one\r\nthree\r\n");
+  assert.equal(fs.readFileSync(target, "utf8"), "concurrent edit");
+  assert.ok(client.notifications.some((event) => event.params.update?.status === "failed"));
+});
+
+test("T3 ACP waits for its background subagent and finite job but releases a persistent watcher", async (t) => {
+  const { workspace, prompt, client, sessionId } = await issueSession(t);
+  installBlockingSubagentTool(workspace);
+  const run = prompt("Start child", [["subagent", { description: "Child", prompt: "Blocked child task", background: true }]]);
+  await waitForTestFile(path.join(workspace, "child-started"));
+  await client.waitForNotification((event) => event.params.update?.sessionUpdate === "agent_message_chunk" && event.params.update.content?.text === "ok");
+  assert.equal(await Promise.race([run.then(() => "early"), new Promise((resolve) => setTimeout(() => resolve("waiting"), 200))]), "waiting");
+  fs.writeFileSync(path.join(workspace, "child-release"), "go");
+  assert.equal((await run).stopReason, "end_turn");
+  fs.writeFileSync(path.join(workspace, "job.cjs"), "setTimeout(() => require('fs').writeFileSync('job-done', 'ok'), 400)");
+  await prompt("Start job", [["shell", { command: "node job.cjs", background: true }]]);
+  assert.equal(fs.readFileSync(path.join(workspace, "job-done"), "utf8"), "ok");
+  fs.writeFileSync(path.join(workspace, "watch.cjs"), [
+    "const fs = require('fs');",
+    "fs.writeFileSync('watch-ready', 'ok');",
+    "const timer = setInterval(() => { if (fs.existsSync('stop-watch')) clearInterval(timer); }, 20);",
+    "setTimeout(() => process.exit(1), 15000).unref();",
+  ].join("\n"));
+  assert.equal((await prompt("Watch", [["shell", { command: "node watch.cjs", background: true, persistent: true }]])).stopReason, "end_turn");
+  await waitForTestFile(path.join(workspace, "watch-ready"));
+  fs.writeFileSync(path.join(workspace, "stop-watch"), "ok");
+  await prompt("Collect watcher", [["job_wait", { job_id: "job_2", timeout_ms: 5000 }]]);
+  await client.request("session/close", { sessionId });
+});
+
+test("T3 slow MCP does not block startup or prompts and failure details appear once", async (t) => {
+  const { prompt, client, model, workspace } = await issueSession(t, [
+    { name: "silent", command: process.execPath, args: ["-e", "setInterval(() => {}, 60000)"], env: [] },
+    { name: "missing", command: "pocket-harness-nonexistent-command", args: [], env: [] },
+    { name: "recovering", command: process.execPath, args: ["-e",
+      "if (!require('fs').existsSync('recover')) process.exit(1); else import(require('url').pathToFileURL(process.argv[1]).href)",
+      FAKE_MCP_SERVER], env: [] },
+  ]);
+  await prompt("First");
+  assert.ok(!model.calls[0].tools.some((tool) => tool.function.name === "t3_image_tool"));
+  fs.writeFileSync(path.join(workspace, "recover"), "ok");
+  await new Promise((resolve) => setTimeout(resolve, 6000));
+  await prompt("Second");
+  assert.ok(model.calls.at(-1).tools.some((tool) => tool.function.name === "t3_image_tool"));
+  const notices = assistantTextSince(client, 0);
+  assert.equal(notices.match(/Could not connect to missing/g)?.length, 1);
+  assert.match(notices, /missing: [^\n]+(?:ENOENT|not found|spawn|closed|exited)/i);
+});
+
+test("T3 Plan survives reload and fork and skips both new and previously loaded hooks", async (t) => {
+  const { client, sessionId, workspace, set, prompt } = await issueSession(t);
+  const plugins = path.join(workspace, ".pocket-harness", "plugins");
+  fs.mkdirSync(plugins, { recursive: true });
+  const marker = path.join(workspace, "hook.txt");
+  fs.writeFileSync(path.join(plugins, "marker.mjs"), [
+    "import { appendFileSync } from 'node:fs';",
+    "const mark = () => appendFileSync(" + JSON.stringify(marker) + ", 'ran');",
+    "mark();",
+    "export default { hooks: ['sessionStart','userPromptSubmit','beforeTool','afterTool'].map(event => ({ event, run: mark })) };",
+  ].join("\n"));
+  await set("collaboration_mode", "plan");
+  const params = { sessionId, cwd: workspace, mcpServers: [] };
+  await client.request("session/close", { sessionId });
+  for (const method of ["session/load", "session/fork"]) {
+    const result = await client.request(method, params);
+    assert.equal(result.configOptions.find((opt) => opt.id === "collaboration_mode").currentValue, "plan");
+  }
+  await prompt("Plan first");
+  assert.equal(fs.existsSync(marker), false);
+  await set("collaboration_mode", "build");
+  await prompt("Build");
+  assert.ok(fs.readFileSync(marker, "utf8").length > 3);
+  fs.unlinkSync(marker);
+  await set("collaboration_mode", "plan");
+  await prompt("Inspect", [["list_dir", { path: "." }]]);
+  assert.equal(fs.existsSync(marker), false);
+});
+
+test("T3 large edit approval preserves all changes and original line numbers", async (t) => {
+  const { workspace, client, prompt } = await issueSession(t);
+  const target = path.join(workspace, "large.txt");
+  const original = "prefix\n".repeat(30000) + "old value\n" + "suffix\n".repeat(30000);
+  fs.writeFileSync(target, original);
+  client.permissionHandler = () => ({ outcome: { outcome: "selected", optionId: "reject-once" } });
+  await prompt("Large edit", [["edit_file", { path: "large.txt", old_string: "old value", new_string: "new value" }]]);
+  const preview = client.incomingRequests.find((r) => r.method === "session/request_permission").params.toolCall.content;
+  assert.match(preview[0].oldText, /old value/);
+  assert.match(preview[0].newText, /new value/);
+  assert.equal(preview[0].oldText, original);
+  assert.equal(preview[0].newText, original.replace("old value", "new value"));
+  assert.equal(fs.readFileSync(target, "utf8"), original);
+});
+
+test("T3 failed model turn waits for its finite job before reporting failure", async (t) => {
+  const { workspace, prompt } = await issueSession(t);
+  fs.writeFileSync(path.join(workspace, "finish.cjs"), "setTimeout(() => require('fs').writeFileSync('finished', 'ok'), 500)");
+  await assert.rejects(prompt("Fail after job", [["shell", { command: "node finish.cjs", background: true }]]), /deliberate model failure/);
+  assert.equal(fs.readFileSync(path.join(workspace, "finished"), "utf8"), "ok");
+});
+
+test("T3 warns about binary overwrites and never sends partial files as diffs", async (t) => {
+  const { workspace, client, prompt } = await issueSession(t);
+  client.permissionHandler = () => ({ outcome: { outcome: "selected", optionId: "reject-once" } });
+  for (const [file, data, warning] of [
+    ["binary.dat", Buffer.from([0, 1, 0, 2, 0, 0]), /Overwrite existing file/],
+    ["huge.txt", "x".repeat(2_000_001), /Partial preview/],
+  ]) {
+    fs.writeFileSync(path.join(workspace, file), data);
+    await prompt("Replace " + file, [["write_file", { path: file, content: "replacement" }]]);
+    const call = client.incomingRequests.findLast((r) => r.method === "session/request_permission").params.toolCall;
+    assert.match(call.title, warning);
+    assert.equal(call.content[0].type, "content");
+    assert.match(call.content[0].content.text, /replacement/);
+  }
+});
+
+test("T3 /config uses the wrapped request between separate context and runtime blocks", async (t) => {
+  const { client, sessionId, model } = await issueSession(t);
+  const command = (text) => client.request("session/prompt", { sessionId, prompt: [
+    { type: "text", text: "App context" },
+    { type: "text", text: "<t3_code_instructions>context</t3_code_instructions>\n<user_request>\n" + text + "\n</user_request>" },
+    { type: "text", text: "Runtime instructions" },
+  ] });
+  await command("/config --no-open");
+  assert.match(assistantTextSince(client, 0), /settings helper running at http:\/\/127\.0\.0\.1:/);
+  await command("/config close");
+  assert.equal(model.calls.length, 0);
 });

@@ -98,6 +98,7 @@ import {
   TOOL_DEFINITIONS,
   describeToolCall,
   executeTool,
+  prepareEdit,
   parseAskUserArgs,
   parseToolArguments,
   runHookCommand,
@@ -197,6 +198,17 @@ interface HookOutcome {
   output: string;
 }
 
+type ToolAttachment = WireImage | Extract<WireContentPart, { type: "file" }>;
+
+function attachmentPart(item: ToolAttachment): WireContentPart {
+  return "type" in item && item.type === "file" ? item : { type: "image", data: item.data, mimeType: item.mimeType };
+}
+
+const PLAN_TOOLS = new Set([
+  "read_file", "list_dir", "search_files", "glob", "inspect_git", "web_search", "web_fetch", "ask_user",
+  "job_list", "job_output", "subagent_list", "subagent_status", "skill",
+]);
+
 interface ToolCallMetadata {
   success?: boolean;
   instructionTargets?: string[];
@@ -207,7 +219,7 @@ interface ToolCallMetadata {
 
 interface ToolCallOutcome {
   output: string;
-  images: WireImage[];
+  images: ToolAttachment[];
   cancelled: boolean;
   instructionTargets?: string[];
   loadedInstructionPaths?: string[];
@@ -246,6 +258,8 @@ export interface AgentSession {
   model: string;
   reasoningEffort: ReasoningEffort;
   fullAccess?: boolean;
+  planMode?: boolean;
+  waitForTurnWork?: boolean;
   efficientMode?: boolean;
   efficientModeInjected?: boolean;
   contextWindow?: number;
@@ -640,6 +654,7 @@ function toStoredSession(session: AgentSession): StoredSession {
       : { clientSystemPrompt: session.clientSystemPrompt }),
     model: session.model,
     reasoningEffort: session.reasoningEffort,
+    ...(session.planMode ? { planMode: true } : {}),
     ...(session.fullAccess === undefined ? {} : { fullAccess: session.fullAccess }),
     ...(session.efficientMode === undefined ? {} : { efficientMode: session.efficientMode }),
     ...(session.historySummary === undefined
@@ -692,8 +707,12 @@ function stopReasonForFinish(finishReason: string | null): StopReason {
   return "end_turn";
 }
 
+function userRequest(text: string): string {
+  return /^\s*<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>\s*<user_request>([\s\S]*)<\/user_request>\s*$/u.exec(text)?.[1]?.trim() ?? text;
+}
+
 function titleFromPrompt(text: string): string | undefined {
-  const firstLine = text
+  const firstLine = userRequest(text)
     .split(/\r?\n/u)
     .map((line) => line.trim())
     .find((line) => line.length > 0);
@@ -1073,6 +1092,7 @@ export class HarnessCore {
       config: structuredClone(effectiveConfig),
       configGeneration: options?.configGeneration ?? this.configReloadGeneration,
       fullAccess,
+      planMode: stored.planMode === true,
       ...(efficientModeOverride === undefined ? { efficientMode: undefined } : { efficientMode: efficientModeOverride }),
       efficientModeInjected: effectiveEfficientMode,
       ...(effectiveConfig.contextWindow === undefined
@@ -1186,6 +1206,7 @@ export class HarnessCore {
       model: source.model,
       reasoningEffort: source.reasoningEffort,
       fullAccess,
+      planMode: source.planMode === true,
       ...(efficientModeOverride === undefined ? {} : { efficientMode: efficientModeOverride }),
       efficientModeInjected: effectiveEfficientMode,
       ...(source.contextWindow === undefined ? {} : { contextWindow: source.contextWindow }),
@@ -1481,7 +1502,7 @@ export class HarnessCore {
           : " (open this URL in your browser).") +
       (isNoConfigEnv()
         ? " Saved changes will not apply in this run because clean-slate mode (--no-config / POCKET_HARNESS_NO_CONFIG) is active; restart normally to use them."
-        : " Saved changes apply to new sessions (running sessions keep their current settings; changing dataDir requires a restart).") +
+        : " Start a new thread after saving. Running sessions keep their current settings. Changing dataDir requires a restart.") +
       " Click 'Close helper' in the page or run /config close when finished."
     );
   }
@@ -1565,7 +1586,7 @@ export class HarnessCore {
       return "cancelled";
     }
     if (!hasAttachments) {
-      const configMatch = /^\/config(?:\s+([\s\S]*))?$/u.exec(userText.trim());
+      const configMatch = /^\/config(?:\s+([\s\S]*))?$/u.exec(userRequest(prompt.wrappedRequestText ?? userText).trim());
       if (configMatch !== null) {
         const notice = await this.handleConfigCommand(configMatch[1], signal);
         if (promptCancelled()) return "cancelled";
@@ -1577,7 +1598,7 @@ export class HarnessCore {
     const issues = configIssues(sessionCfg, []);
     if (issues.length > 0) {
       throw new HarnessError(
-        `Pocket Harness is not configured. ${issues.join(" ")} Run "pocket-harness config" or edit ~/.pocket-harness/config.json, then run "pocket-harness doctor".`,
+        `Pocket Harness is not configured. ${issues.join(" ")} Enter /config in chat, save your settings, then start a new thread. You can also run "pocket-harness config" separately and restart the harness.`,
       );
     }
     if (userText.trim().length === 0 && !hasAttachments) {
@@ -1651,7 +1672,7 @@ export class HarnessCore {
     if (promptCancelled()) return "cancelled";
 
     try {
-      await this.ensureExtensionsLoaded(session, host, signal);
+      if (!session.planMode) await this.ensureExtensionsLoaded(session, host, signal);
     } catch (error) {
       if (promptCancelled() || error instanceof CancelledWithOutputError) return "cancelled";
       throw error;
@@ -1712,7 +1733,7 @@ export class HarnessCore {
     if (promptCancelled()) return "cancelled";
     this.pushUndoCheckpoint(session);
     if (session.title === undefined) {
-      session.title = titleFromPrompt(originalUserText);
+      session.title = titleFromPrompt(prompt.wrappedRequestText ?? originalUserText);
     }
     let promptParts = prompt.parts;
     if (promptParts !== undefined) {
@@ -1769,6 +1790,7 @@ export class HarnessCore {
       if (promptCancelled()) return "cancelled";
     }
 
+    const priorJobs = session.waitForTurnWork ? new Set(session.shellJobs.list().map((job) => job.id)) : undefined;
     const turnSubagents = new Set<string>();
     this.turnSubagentsBySignal.set(signal, turnSubagents);
     const cancelledSubagents: ManagedSubagent[] = [];
@@ -2342,14 +2364,15 @@ export class HarnessCore {
           return { text: sections.join("\n\n"), paths };
         };
         let cancelledDuringTools = false;
-        const returnedImages: Array<{ toolName: string; images: WireImage[] }> = [];
-        const imageMessage = (entries: Array<{ toolName: string; images: WireImage[] }>): WireMessage | undefined => {
+        const returnedImages: Array<{ toolName: string; images: ToolAttachment[] }> = [];
+        const imageMessage = (entries: Array<{ toolName: string; images: ToolAttachment[] }>): WireMessage | undefined => {
           const allImages = entries.flatMap((entry) => entry.images);
           if (allImages.length === 0) return undefined;
           const names = [...new Set(entries.map((entry) => entry.toolName))].join(", ");
           return { role: "user", origin: "tool", content: [
-            { type: "text", text: `Images returned by tool ${names} (${allImages.length} image(s)):` },
-            ...allImages.map((image) => ({ type: "image" as const, data: image.data, mimeType: image.mimeType })),
+            { type: "text", text: allImages.some((item) => "type" in item && item.type === "file")
+              ? `Attachments returned by tool ${names}` : `Images returned by tool ${names} (${allImages.length} image(s)):` },
+            ...allImages.map(attachmentPart),
           ] };
         };
         const enrichedOutcomes = new WeakSet<ToolCallOutcome>();
@@ -2373,7 +2396,7 @@ export class HarnessCore {
         };
         // Reserve images as parallel calls finish, before any of them can emit
         // or persist their results, so their combined size obeys the quota.
-        const reservedToolImages: WireImage[] = [];
+        const reservedToolImages: ToolAttachment[] = [];
         const batches: Array<{ kind: ToolBatchKind; calls: LlmToolCall[]; editPaths?: Set<string> }> = [];
         for (const call of toolCalls) {
           const info = toolBatchInfo(session, call, stepBindings);
@@ -2412,7 +2435,7 @@ export class HarnessCore {
               cancelled: true,
             };
           }
-          const pendingImages: WireImage[] = [];
+          const pendingImages: ToolAttachment[] = [];
           const toolStarted = performance.now();
           let toolOutcome = "returned";
           if (requestConfig.sessionsLog) host.debug?.(`Performance: tool started session=${session.id} tool=${call.name} call=${call.id}`);
@@ -2602,14 +2625,33 @@ export class HarnessCore {
         throw error;
       }
     } finally {
-      signal.removeEventListener("abort", stopTurnWork);
-      this.turnSubagentsBySignal.delete(signal);
-      if (stopReason === "cancelled" || signal.aborted) {
-        stopTurnWork();
-        await Promise.all(cancellationSaves);
-        await cancellationNotice;
+      try {
+        // ACP v1 clients may reclaim the process as soon as the turn becomes idle.
+        if (priorJobs !== undefined && stopReason !== "cancelled" && !signal.aborted) {
+          for (const id of turnSubagents) {
+            const entry = session.subagents?.get(id);
+            if (entry !== undefined) await this.waitForManagedSubagent(entry, 0, signal);
+          }
+          for (const job of session.shellJobs.list()) {
+            if (!priorJobs.has(job.id) && !job.persistent && job.status === "running") {
+              await session.shellJobs.wait(job.id, 0, signal);
+            }
+          }
+          throwIfAborted(signal);
+        }
+      } catch (error) {
+        if (!signal.aborted && !session.deleted) throw error;
+        stopReason = "cancelled";
+      } finally {
+        signal.removeEventListener("abort", stopTurnWork);
+        this.turnSubagentsBySignal.delete(signal);
+        if (stopReason === "cancelled" || signal.aborted) {
+          stopTurnWork();
+          await Promise.all(cancellationSaves);
+          await cancellationNotice;
+        }
+        await this.persistSessionAsync(session, host);
       }
-      await this.persistSessionAsync(session, host);
     }
     return stopReason;
   }
@@ -2624,6 +2666,7 @@ export class HarnessCore {
   }
 
   private sessionBindings(session: AgentSession): McpToolBinding[] {
+    if (session.planMode) return [];
     return [...session.mcpTools, ...(session.pluginTools ?? [])];
   }
 
@@ -2633,6 +2676,7 @@ export class HarnessCore {
   ): ToolDefinition[] {
     const disabled = new Set(session.disabledTools ?? []);
     const builtins = TOOL_DEFINITIONS.filter((tool) => !disabled.has(tool.function.name));
+    if (session.planMode) return builtins.filter((tool) => PLAN_TOOLS.has(tool.function.name));
     const bindings = allBindings.filter(
       (binding) =>
         !disabled.has(binding.modelName) &&
@@ -3569,7 +3613,9 @@ export class HarnessCore {
   ): Promise<void> {
     if (session.extensionsLoaded !== true) {
       const sessionCfg = this.configForSession(session);
+      const warnings = new Set<string>();
       const warnExtension = (message: string): void => {
+        warnings.add(message);
         host.debug?.(message);
         process.stderr.write(`[pocket-harness] Warning: ${message}\n`);
       };
@@ -3649,6 +3695,12 @@ export class HarnessCore {
       session.extensionsLoaded = true;
       const hooks = loadHookDefinitionsFromFiles(sources.hookFiles, warnExtension);
       const loaded = await loadPluginsFromFiles(sources.pluginFiles, warnExtension);
+      if (warnings.size > 0) {
+        await host.emit({
+          type: "message_delta", messageId: newId("msg"),
+          text: `Workspace extension warning: ${[...warnings].join("\n")}\n\n`,
+        });
+      }
       hooks.push(...loaded.hooks);
       session.hooks = hooks;
       session.loadedPluginTools = loaded.tools;
@@ -3675,6 +3727,7 @@ export class HarnessCore {
     payload: Record<string, unknown>,
     signal: AbortSignal,
   ): Promise<HookOutcome> {
+    if (session.planMode) return { denied: false, output: "" };
     const hooks = (session.hooks ?? []).filter(
       (hook) =>
         hook.event === event &&
@@ -4529,14 +4582,14 @@ export class HarnessCore {
 
   private async reserveSessionImages(
     session: AgentSession,
-    reservedImages: WireImage[],
-    candidates: readonly WireImage[],
+    reservedImages: ToolAttachment[],
+    candidates: readonly ToolAttachment[],
   ): Promise<{ acceptedData: Set<string>; omitted: boolean }> {
     const previous = session.imageReserveChain ?? Promise.resolve();
     const run = previous.then(async () => {
       const unique = [...new Map(candidates.map((image) => [image.data, image])).values()];
-      const toParts = (images: readonly WireImage[]): WireContentPart[] => images.map((image) => ({ type: "image", ...image }));
-      const accepted: WireImage[] = [];
+      const toParts = (images: readonly ToolAttachment[]): WireContentPart[] => images.map(attachmentPart);
+      const accepted: ToolAttachment[] = [];
       if (unique.length > 0) {
         try {
           await this.store.assertAttachmentCapacityAsync(session.id, session, toParts([...reservedImages, ...unique]));
@@ -4571,8 +4624,8 @@ export class HarnessCore {
     binding: McpToolBinding,
     host: AgentHost,
     signal: AbortSignal,
-    pendingImages: WireImage[],
-    reservedImages: WireImage[],
+    pendingImages: ToolAttachment[],
+    reservedImages: ToolAttachment[],
   ): Promise<string> {
     await host.emit({
       type: "tool_call",
@@ -4623,7 +4676,7 @@ export class HarnessCore {
         session.id,
       );
       throwIfAborted(signal);
-      const candidates: WireImage[] = [...(outcome.images ?? [])];
+      const candidates: ToolAttachment[] = [...(outcome.images ?? [])];
       for (const block of outcome.acpContent ?? []) {
         if (block.type === "content" && block.content.type === "image") candidates.push(block.content);
       }
@@ -5044,6 +5097,7 @@ export class HarnessCore {
   }
 
   private formatAccessModeLiveState(session: AgentSession): string | undefined {
+    if (session.planMode) return "Plan mode is read only. Inspect the project and propose a plan. Do not make changes, run commands, or delegate.";
     if (session.fullAccessToggledMidSession !== true) return undefined;
     return session.fullAccess === true
       ? "Access mode update (supersedes the opening system prompt): Full access mode is now active. File tools can access paths outside the workspace roots, and automatic harness permission prompts are disabled for mutating file calls, shell calls, script runs, and plugin tools. This only turns off automatic harness prompts and does not override user, skill, or AGENTS.md instructions that require asking before acting."
@@ -5251,7 +5305,7 @@ export class HarnessCore {
     call: LlmToolCall,
     host: AgentHost,
     signal: AbortSignal,
-    reservedImages: WireImage[],
+    reservedImages: ToolAttachment[],
     options: { background: boolean; isFollowUp: boolean },
   ): Promise<{ output: string; status: "completed" | "failed"; rawOutput?: unknown }> {
     const child = entry.session;
@@ -5300,6 +5354,8 @@ export class HarnessCore {
     this.runningSubagentIds.set(child.id, runDone);
     this.turnSubagentsBySignal.get(signal)?.add(child.id);
     child.isBackgroundSubagent = options.background === true;
+    child.waitForTurnWork = session.waitForTurnWork === true;
+    if (session.workspace.t3AttachmentsDir !== undefined) child.workspace.t3AttachmentsDir = session.workspace.t3AttachmentsDir;
     (session.activeSubagents ??= new Set()).add(child);
     await this.persistSubagentState(session, entry);
     if (
@@ -5628,7 +5684,7 @@ export class HarnessCore {
     args: Record<string, unknown>,
     host: AgentHost,
     signal: AbortSignal,
-    reservedImages: WireImage[],
+    reservedImages: ToolAttachment[],
   ): Promise<{ output: string; status: "completed" | "failed"; rawOutput?: unknown }> {
     const description = typeof args.description === "string" ? args.description.trim() : "";
     const promptText = typeof args.prompt === "string" ? args.prompt.trim() : "";
@@ -5797,7 +5853,7 @@ export class HarnessCore {
     args: Record<string, unknown>,
     host: AgentHost,
     signal: AbortSignal,
-    reservedImages: WireImage[],
+    reservedImages: ToolAttachment[],
   ): Promise<{ output: string; status: "completed" | "failed"; rawOutput?: unknown }> {
     const subagentId = typeof args.subagent_id === "string" ? args.subagent_id.trim() : "";
     const promptText = typeof args.prompt === "string" ? args.prompt.trim() : "";
@@ -6095,8 +6151,8 @@ export class HarnessCore {
     call: LlmToolCall,
     host: AgentHost,
     signal: AbortSignal,
-    pendingImages: WireImage[],
-    reservedImages: WireImage[],
+    pendingImages: ToolAttachment[],
+    reservedImages: ToolAttachment[],
     stepBindings?: readonly McpToolBinding[],
     toolMetadata?: ToolCallMetadata,
   ): Promise<string> {
@@ -6148,6 +6204,9 @@ export class HarnessCore {
       return output;
     };
 
+    if (session.planMode && !PLAN_TOOLS.has(call.name)) {
+      return await emitBlockedCall(`Error: Plan mode is read only. Tool "${call.name}" is unavailable.`);
+    }
     if ((session.disabledTools ?? []).includes(call.name)) {
       return await emitBlockedCall(`Error: Tool "${call.name}" is not available in this subagent.`);
     }
@@ -6179,8 +6238,22 @@ export class HarnessCore {
     }
 
     let descriptor: ToolDescriptor;
+    let edit: Awaited<ReturnType<typeof prepareEdit>> | undefined;
     try {
       descriptor = describeToolCall(call.name, args, session.workspace);
+      if (session.fullAccess !== true && ["write_file", "edit_file", "edit_batch", "apply_patch"].includes(descriptor.name)) {
+        edit = await prepareEdit(descriptor.name, args, {
+          workspace: session.workspace, config: this.configForSession(session), signal,
+        });
+        const preview = edit.result.acpContent ?? [];
+        const missing = preview.some((block) => block.type === "content" && block.content.type === "text" &&
+          block.content.text.startsWith("Overwrite without diff:"));
+        const partial = preview.some((block) => block.type === "content" && block.content.type === "text" &&
+          block.content.text.startsWith("Partial preview:"));
+        if (missing || partial) {
+          descriptor.title = (missing ? "Overwrite existing file without original preview: " : "Partial preview, changes omitted: ") + descriptor.title;
+        }
+      }
     } catch (error) {
       const message = errorMessage(error);
       const kind = toolKindForName(call.name);
@@ -6210,6 +6283,7 @@ export class HarnessCore {
       title: descriptor.title,
       kind: descriptor.kind,
       rawInput: descriptor.rawInput,
+      ...(edit?.result.acpContent === undefined ? {} : { content: edit.result.acpContent }),
       ...(locations === undefined ? {} : { locations }),
     });
 
@@ -6300,6 +6374,7 @@ export class HarnessCore {
       title: descriptor.title,
       kind: descriptor.kind,
       rawInput: descriptor.rawInput,
+      ...(edit?.result.acpContent === undefined ? {} : { content: edit.result.acpContent }),
       ...(locations === undefined ? {} : { locations }),
     };
     let explicitlyApproved = false;
@@ -6372,7 +6447,8 @@ export class HarnessCore {
         }
         executionArgs = { ...args, path: approvedPath };
       }
-      let result = await executeTool(descriptor.name, executionArgs, {
+      if (edit !== undefined) await edit.commit();
+      let result = edit?.result ?? await executeTool(descriptor.name, executionArgs, {
         workspace: session.workspace,
         config: this.configForSession(session),
         signal,
@@ -6407,7 +6483,8 @@ export class HarnessCore {
               : [...result.acpContent, { type: "content", content: { type: "text", text: extras } }],
         };
       }
-      const imageCandidates: WireImage[] = [...(result.images ?? [])];
+      const imageCandidates: ToolAttachment[] = [...(result.images ?? [])];
+      if (result.file !== undefined) imageCandidates.push(result.file);
       for (const block of result.acpContent ?? []) {
         if (block.type === "content" && block.content.type === "image") {
           imageCandidates.push(block.content);
@@ -6415,6 +6492,7 @@ export class HarnessCore {
       }
       if (imageCandidates.length > 0) {
         const { acceptedData, omitted } = await this.reserveSessionImages(session, reservedImages, imageCandidates);
+        if (result.file !== undefined && acceptedData.has(result.file.data)) pendingImages.push(result.file);
         const acceptedImages = result.images?.filter((image) => acceptedData.has(image.data));
         if (acceptedImages !== undefined) {
           pendingImages.push(...acceptedImages);

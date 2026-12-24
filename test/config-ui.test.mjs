@@ -1067,7 +1067,7 @@ test("config UI tests selected model live and restricts advertised models when a
   }
 });
 
-test("config UI blocks saving while agents are running, and cleans stale markers", async () => {
+test("config UI with explicit locking blocks saving while agents are running, and cleans stale markers", async () => {
   const dirs = makeTempDirs();
   const runningDir = path.join(dirs.userDir, "running");
   fs.mkdirSync(runningDir, { recursive: true });
@@ -1104,6 +1104,7 @@ test("config UI blocks saving while agents are running, and cleans stale markers
     projectDir: dirs.projectDir,
     userDir: dirs.userDir,
     runningAgentsDir: runningDir,
+    allowSaveWhileRunning: false,
     env: {},
   });
 
@@ -1198,7 +1199,9 @@ test("/config slash command starts, reuses, and closes the config UI server even
   const controller = new AbortController();
 
   try {
-    assert.equal(await core.prompt(session, { text: "/config --no-open" }, host, controller.signal), "end_turn");
+    await assert.rejects(core.prompt(session, { text: "Hello" }, host, controller.signal), /Enter \/config.*new thread/);
+    const wrapped = "<t3_code_instructions>context</t3_code_instructions>\n<user_request>\n/config --no-open\n</user_request>";
+    assert.equal(await core.prompt(session, { text: wrapped }, host, controller.signal), "end_turn");
     const first = texts.at(-1) ?? "";
     const match = /http:\/\/127\.0\.0\.1:\d+\//u.exec(first);
     assert.ok(match, `expected config UI URL in response, got: ${first}`);
@@ -1254,7 +1257,7 @@ test("/config slash command starts, reuses, and closes the config UI server even
   }
 });
 
-test("config UI with allowSaveWhileRunning allows saving while an ACP agent is running", async () => {
+test("config UI with live reload allows saving while an ACP agent is running", async () => {
   const dirs = makeTempDirs();
   const runningDir = path.join(dirs.base, "running");
   const release = await registerRunningAgent("acp", dirs.projectDir, runningDir);
@@ -1280,7 +1283,6 @@ test("config UI with allowSaveWhileRunning allows saving while an ACP agent is r
     userDir: dirs.userDir,
     runningAgentsDir: runningDir,
     env: {},
-    allowSaveWhileRunning: true,
     onSaved: () => {
       savedCallbackCount += 1;
       const savedFile = JSON.parse(fs.readFileSync(path.join(dirs.userDir, "config.json"), "utf8"));
@@ -1292,6 +1294,7 @@ test("config UI with allowSaveWhileRunning allows saving while an ACP agent is r
     const state = await apiFetch(server, "/api/config");
     assert.equal(state.status, 200);
     assert.deepEqual(state.body.runningAgents, []);
+    assert.match(state.body.saveNotice, /new thread/);
 
     const agents = await apiFetch(server, "/api/running-agents");
     assert.equal(agents.status, 200);
@@ -1435,6 +1438,26 @@ test("config UI connection test does not merge saved credentials when POCKET_HAR
   } finally {
     await server.close();
     await new Promise((resolve) => fakeEndpoint.close(resolve));
+    dirs.cleanup();
+  }
+});
+
+test("standalone settings save during an ACP session and explain that restart is required", async () => {
+  const dirs = makeTempDirs();
+  const runningAgentsDir = path.join(dirs.base, "running");
+  const release = await registerRunningAgent("acp", dirs.projectDir, runningAgentsDir);
+  const server = await startConfigUiServer({ ...dirs, runningAgentsDir, env: {} });
+  try {
+    const saved = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({ scope: "personal", values: { model: "new-model" } }),
+    });
+    assert.equal(saved.status, 200);
+    assert.match(saved.body.saveNotice, /Restart/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dirs.userDir, "config.json"), "utf8")).model, "new-model");
+  } finally {
+    await server.close();
+    release();
     dirs.cleanup();
   }
 });
