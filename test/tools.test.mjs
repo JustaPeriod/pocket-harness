@@ -754,7 +754,8 @@ test("run_snippet runs multi-line scripts outside the workspace, enforces permis
     if (detectScriptRuntime("powershell") !== undefined) {
       fs.writeFileSync(
         path.join(scriptsDir, "check.ps1"),
-        [
+        // Windows PowerShell 5.1 reads a script as UTF-8 only if it starts with a byte-order mark.
+        "\ufeff" + [
           "using namespace System.Text",
           "$sb = [StringBuilder]::new()",
           "[void]$sb.Append('root:')",

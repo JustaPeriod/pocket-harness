@@ -134,7 +134,7 @@ test("CLI host cancels an interactive question on abort and declines without a t
     assert.equal(written.length, 0);
     const verbose = new CliHost("fake-model", false, { isTTY: false, debug: true });
     verbose.debug("shown");
-    assert.deepEqual(written, ["[debug] shown\n"]);
+    assert.deepEqual(written, ["[session] shown\n"]);
 
     const subWritten = [];
     process.stderr.write = (chunk) => {
