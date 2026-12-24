@@ -263,12 +263,15 @@ interface ArrayFingerprints {
 
 interface JournalArrayPatch {
   append?: unknown[];
+  /** Keeps this many items from the front; `append` replaces the rest. */
+  keepFront?: number;
   dropFront?: number;
   replace?: unknown[];
 }
 
 interface JournalRecord {
-  v: 1;
+  /** 2 when an array uses `keepFront`, so that builds which do not know it refuse the journal instead of misreading it. */
+  v: 1 | 2;
   g: number;
   meta?: Record<string, unknown>;
   removed?: string[];
@@ -310,7 +313,7 @@ function parseCursorManifest(value: unknown): CursorManifest {
 function isValidJournalRecord(value: unknown): value is JournalRecord {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
-  if (record.v !== 1) return false;
+  if (record.v !== 1 && record.v !== 2) return false;
   if (typeof record.g !== "number" || !Number.isInteger(record.g) || record.g < 1) return false;
   if (record.meta !== undefined &&
       (record.meta === null || typeof record.meta !== "object" || Array.isArray(record.meta))) return false;
@@ -329,6 +332,9 @@ function isValidJournalRecord(value: unknown): value is JournalRecord {
       const isValidItem = field === "transcript" ? isValidTranscriptEntry : isValidWireMessage;
       const dropFront = patch.dropFront;
       if (dropFront !== undefined && (typeof dropFront !== "number" || !Number.isInteger(dropFront) || dropFront < 0)) return false;
+      const keepFront = patch.keepFront;
+      if (keepFront !== undefined && (typeof keepFront !== "number" || !Number.isInteger(keepFront) || keepFront < 0)) return false;
+      if (keepFront !== undefined && (dropFront !== undefined || patch.replace !== undefined)) return false;
       // Malformed messages in a pure append can be repaired without losing prior history.
       const allowMessageRepair = field === "messages" && (dropFront === undefined || dropFront === 0);
       if (patch.append !== undefined && (!Array.isArray(patch.append) || (!allowMessageRepair && !patch.append.every(isValidItem)))) return false;
@@ -1069,16 +1075,15 @@ function buildArrayPatch(
   const nextLength = nextFingerprints.length;
   if (previousLength === 0 && nextLength === 0) return undefined;
   if (nextLength >= previousLength) {
-    let prefixMatches = true;
-    for (let index = 0; index < previousLength; index++) {
-      if (previousFingerprints[index] !== nextFingerprints[index]) {
-        prefixMatches = false;
-        break;
-      }
-    }
-    if (prefixMatches) {
+    let same = 0;
+    while (same < previousLength && previousFingerprints[same] === nextFingerprints[same]) same += 1;
+    if (same === previousLength) {
       if (nextLength === previousLength) return undefined;
       return { append: nextItems.slice(previousLength).map((item) => item) };
+    }
+    // A reply that is still being written, or parallel tools that finish out of order, change only the last items.
+    if (same * 2 >= previousLength) {
+      return { keepFront: same, append: nextItems.slice(same).map((item) => item) };
     }
   }
   const remaining = Math.min(
@@ -1171,7 +1176,9 @@ function applyJournalRecord(state: StoredSession, record: JournalRecord): void {
         : field === "transcript"
           ? [...state.transcript]
           : [...(state.archivedMessages ?? [])];
-    if (patch.dropFront !== undefined && patch.dropFront > 0) {
+    if (patch.keepFront !== undefined) {
+      items = items.slice(0, patch.keepFront);
+    } else if (patch.dropFront !== undefined && patch.dropFront > 0) {
       items = items.slice(patch.dropFront);
     }
     if (patch.append !== undefined) {
@@ -1668,7 +1675,7 @@ export class SessionStore {
         if (snapshotGeneration !== undefined) {
           try {
             const parsed: unknown = JSON.parse(line);
-            if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && (parsed as { v?: unknown }).v === 1) {
+            if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && [1, 2].includes((parsed as { v?: unknown }).v as number)) {
               const raw = (parsed as { g?: unknown }).g;
               if (typeof raw === "number" && Number.isInteger(raw) && raw >= 1) {
                 stale = raw < snapshotGeneration;
@@ -2373,7 +2380,8 @@ export class SessionStore {
       const storedDiff = stored === undefined
         ? diff
         : buildJournalRecord(entry.meta, entry.fingerprints, stored, nextFingerprints)!;
-      const record: JournalRecord = { v: 1, g: entry.generation, ...storedDiff };
+      const v = ARRAY_FIELDS.some((field) => storedDiff.arrays?.[field]?.keepFront !== undefined) ? 2 : 1;
+      const record: JournalRecord = { v, g: entry.generation, ...storedDiff };
       const hasDropOrReplace = arraysChanged &&
         ARRAY_FIELDS.some((field) => {
           const patch = diff.arrays?.[field];
