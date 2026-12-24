@@ -585,20 +585,16 @@ test("PowerShell wrapper preserves native exit codes and distinguishes silenced 
     assert.equal(utf8Out.isError, false, utf8Out.output);
     assert.match(utf8Out.output, /café/);
 
-    // PowerShell file cmdlets default to UTF-8 so files round-trip cleanly through read_file/edit_file
+    // > and Out-File write UTF-8, so files round-trip cleanly through read_file/edit_file
     const psWrite = await executeTool(
       "shell",
       {
-        command: [
-          "Set-Content -Path 'ps-set.txt' -Value \"Größe café €`nvalue = 1\"",
-          "\"Größe café €`nvalue = 1\" | Out-File -FilePath 'ps-out.txt'",
-          "Add-Content -Path 'ps-add.txt' -Value \"Größe café €`nvalue = 1\"",
-        ].join("; "),
+        command: "\"Größe café €`nvalue = 1\" | Out-File -FilePath 'ps-out.txt'; \"Größe café €`nvalue = 1\" > ps-redirect.txt",
       },
       context,
     );
     assert.equal(psWrite.isError, false, psWrite.output);
-    for (const file of ["ps-set.txt", "ps-out.txt", "ps-add.txt"]) {
+    for (const file of ["ps-out.txt", "ps-redirect.txt"]) {
       const readPs = await executeTool("read_file", { path: file }, context);
       assert.equal(readPs.isError, false, readPs.output);
       assert.match(readPs.output, /Größe café €/);
@@ -615,7 +611,36 @@ test("PowerShell wrapper preserves native exit codes and distinguishes silenced 
       assert.match(rereadPs.output, /value = 2/);
     }
 
-    // PowerShell Write-Error still surfaces the error message via plain ToString()
+    // Rewriting an existing UTF-8 file changes only what was asked, and adds no byte-order mark
+    fs.writeFileSync(path.join(root, "ps-keep.txt"), "Größe café €\r\nvalue = 1\r\n");
+    const rewrite = await executeTool(
+      "shell",
+      { command: "(Get-Content ps-keep.txt) -replace 'value = 1', 'value = 2' | Set-Content ps-keep.txt" },
+      context,
+    );
+    assert.equal(rewrite.isError, false, rewrite.output);
+    assert.equal(fs.readFileSync(path.join(root, "ps-keep.txt"), "utf8"), "Größe café €\r\nvalue = 2\r\n");
+
+    const append = await executeTool("shell", { command: "Add-Content ps-keep.txt 'thé'" }, context);
+    assert.equal(append.isError, false, append.output);
+    assert.equal(fs.readFileSync(path.join(root, "ps-keep.txt"), "utf8"), "Größe café €\r\nvalue = 2\r\nthé\r\n");
+
+    // Windows PowerShell 5.1 misreads the quotes and arrow, but must not lose what comes after them
+    fs.writeFileSync(path.join(root, "quotes.md"), "He said “go” ← here\nLAST LINE\n");
+    const quotes = await executeTool("shell", { command: "Get-Content quotes.md" }, context);
+    assert.match(quotes.output, /LAST LINE/);
+
+    // PowerShell errors keep the script line; stderr of a program is passed on as it is
+    fs.writeFileSync(path.join(root, "fail.ps1"), "$a = 1\r\n$b = $null\r\n$b.Trim()\r\n");
+    for (const [tool, args] of [["shell", { command: ".\\fail.ps1" }], ["run_snippet", { language: "powershell", path: "fail.ps1" }]]) {
+      const failed = await executeTool(tool, args, context);
+      assert.equal(failed.isError, true, failed.output);
+      assert.match(failed.output, /fail\.ps1:3/);
+    }
+    fs.writeFileSync(path.join(root, "stderr.mjs"), "console.error('first\\n\\nlast');");
+    const nativeErr = await executeTool("shell", { command: "node stderr.mjs" }, context);
+    assert.match(nativeErr.rawOutput.stderr, /^first\r?\n\r?\nlast\s*$/);
+
     const writeErr = await executeTool("shell", { command: "Write-Error 'plain error text'" }, context);
     assert.equal(writeErr.isError, true);
     assert.match(writeErr.output, /plain error text/);
