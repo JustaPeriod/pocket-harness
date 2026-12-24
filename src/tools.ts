@@ -39,6 +39,16 @@ import {
   windowsSystem32Path,
   type ScriptLanguage,
 } from "./shell.js";
+import {
+  readShellOutput,
+  SHELL_OUTPUT_ID,
+  SHELL_OUTPUT_LIMIT_MIB,
+  SHELL_OUTPUT_PAGE_MAX_LINES,
+  SHELL_OUTPUT_QUERY_MAX_CHARS,
+  SHELL_PREVIEW_STREAM_CHARS,
+  ShellOutputCapture,
+  type ShellOutputRequest,
+} from "./shellOutput.js";
 export { detectShell, detectScriptRuntime, listAvailableScriptLanguages };
 import type {
   ToolContext,
@@ -555,6 +565,26 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
         },
         required: ["language"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "shell_output",
+      description: "Read or search stdout or stderr from a saved shell output ID. Long lines and multiple matches can be paged using the returned start_line and start_column.",
+      parameters: {
+        type: "object",
+        properties: {
+          output_id: { type: "string", description: "ID from the shell result." },
+          stream: { type: "string", enum: ["stdout", "stderr"], description: "Output stream. Defaults to stdout." },
+          start_line: { type: "integer", minimum: 1, description: "Start at this line number. Defaults to 1." },
+          start_column: { type: "integer", minimum: 1, description: "Start at this character position within start_line. Defaults to 1." },
+          limit: { type: "integer", minimum: 1, maximum: SHELL_OUTPUT_PAGE_MAX_LINES, description: "Maximum returned excerpts. Defaults to 40." },
+          query: { type: "string", maxLength: SHELL_OUTPUT_QUERY_MAX_CHARS, description: "Optional case-sensitive literal to match within a line." },
+        },
+        required: ["output_id"],
         additionalProperties: false,
       },
     },
@@ -1301,6 +1331,16 @@ export function describeToolCall(
           ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }),
         },
         requiresPermission: true,
+      };
+    }
+    case "shell_output": {
+      const { id, stream, query } = parseShellOutputArgs(args);
+      return {
+        name,
+        title: `${query === undefined ? "Read" : "Search"} saved shell ${stream}`,
+        kind: query === undefined ? "read" : "search",
+        rawInput: { ...args, output_id: id, stream },
+        requiresPermission: false,
       };
     }
     case "job_output": {
@@ -7750,6 +7790,7 @@ async function runChildProcess(
   extraEnv?: NodeJS.ProcessEnv,
 ): Promise<{ result: ToolResult; timedOut: boolean }> {
   const maxStreamChars = 200_000;
+  const capture = context.shellOutputDirectory === undefined ? undefined : new ShellOutputCapture(context.shellOutputDirectory);
 
   return await new Promise((resolve) => {
     let settled = false;
@@ -7785,8 +7826,8 @@ async function runChildProcess(
       const exitCode = code ?? (closeSignal ? 128 : null);
       const cleanStdout = stripAnsi(stdout);
       const cleanStderr = stripAnsi(stderr);
-      const stdoutText = stdoutTruncated ? cleanStdout.slice(-20_000) : truncateMiddle(cleanStdout, 20_000);
-      const stderrText = stderrTruncated ? cleanStderr.slice(-20_000) : truncateMiddle(cleanStderr, 20_000);
+      const stdoutText = stdoutTruncated ? cleanStdout.slice(-SHELL_PREVIEW_STREAM_CHARS) : truncateMiddle(cleanStdout, SHELL_PREVIEW_STREAM_CHARS);
+      const stderrText = stderrTruncated ? cleanStderr.slice(-SHELL_PREVIEW_STREAM_CHARS) : truncateMiddle(cleanStderr, SHELL_PREVIEW_STREAM_CHARS);
       const lines: string[] = [];
       if (timedOut) {
         lines.push(
@@ -7799,8 +7840,8 @@ async function runChildProcess(
       } else if (spawnError !== undefined) {
         lines.push(`Error: Could not start ${processLabel}: ${spawnError.message}`);
       }
-      const stdoutDisplayTruncated = stdoutTruncated || cleanStdout.length > 20_000;
-      const stderrDisplayTruncated = stderrTruncated || cleanStderr.length > 20_000;
+      const stdoutDisplayTruncated = stdoutTruncated || cleanStdout.length > SHELL_PREVIEW_STREAM_CHARS;
+      const stderrDisplayTruncated = stderrTruncated || cleanStderr.length > SHELL_PREVIEW_STREAM_CHARS;
       const stdoutRawTruncated = stdoutTruncated || cleanStdout.length > 10_000;
       const stderrRawTruncated = stderrTruncated || cleanStderr.length > 10_000;
       lines.push(`exit code: ${exitCode === null ? "unknown" : exitCode}`);
@@ -7809,7 +7850,16 @@ async function runChildProcess(
       );
       lines.push(`stdout:\n${stdoutText || "(empty)"}${stdoutTruncated ? "\n(earlier stdout truncated)" : ""}`);
       lines.push(`stderr:\n${stderrText || "(empty)"}${stderrTruncated ? "\n(earlier stderr truncated)" : ""}`);
-      const output = truncateMiddle(lines.join("\n"), MAX_MODEL_OUTPUT_CHARS);
+      const clipped = stdoutDisplayTruncated || stderrDisplayTruncated;
+      const saved = capture?.finish(clipped && !aborted);
+      const truncatedStreams = saved?.truncatedStreams ?? [];
+      const savedTruncation = truncatedStreams.length > 0
+        ? `\nSaved ${truncatedStreams.join(" and ")} reached the ${SHELL_OUTPUT_LIMIT_MIB} MiB limit per stream. Later output was omitted from the log.`
+        : "";
+      const note = saved !== undefined
+        ? `\nSaved output ID: ${saved.id}. Use shell_output with this output_id to search or read stdout or stderr.${savedTruncation}`
+        : capture !== undefined && clipped && !aborted ? "\nThe clipped shell output could not be saved." : "";
+      const output = `${truncateMiddle(lines.join("\n"), MAX_MODEL_OUTPUT_CHARS - note.length)}${note}`;
       const isError = timedOut || aborted || spawnError !== undefined || exitCode !== 0;
       return {
         output,
@@ -7823,6 +7873,8 @@ async function runChildProcess(
           stdoutBytes,
           stderrBytes,
           stderrNonEmpty: stderrBytes > 0,
+          ...(saved === undefined ? {} : { output_id: saved.id }),
+          ...(truncatedStreams.length === 0 ? {} : { savedOutputTruncatedStreams: truncatedStreams }),
           ...(stdoutRawTruncated ? { stdoutTruncated: true } : {}),
           ...(stderrRawTruncated ? { stderrTruncated: true } : {}),
           ...(spawnError === undefined ? {} : { error: spawnError.message }),
@@ -7837,6 +7889,7 @@ async function runChildProcess(
       if (abortFallback !== undefined) clearTimeout(abortFallback);
       if (timeoutFallback !== undefined) clearTimeout(timeoutFallback);
       context.signal.removeEventListener("abort", onAbort);
+      capture?.discard();
       resolve({ result, timedOut });
     };
 
@@ -7855,6 +7908,7 @@ async function runChildProcess(
 
     const onAbort = () => {
       aborted = true;
+      capture?.discard();
       terminateProcessTree(child.pid);
       abortFallback = setTimeout(() => {
         finish({
@@ -7873,6 +7927,7 @@ async function runChildProcess(
 
     const appendClean = (stream: "stdout" | "stderr", clean: string): void => {
       if (settled || clean.length === 0) return;
+      if (!aborted) capture?.append(stream, clean);
       if (stream === "stdout") {
         if (!aborted && !timedOut) context.onOutput?.("stdout", clean);
         stdout += clean;
@@ -9135,6 +9190,47 @@ async function toolInspectGit(args: Record<string, unknown>, context: ToolContex
   };
 }
 
+function parseShellOutputArgs(args: Record<string, unknown>): ShellOutputRequest {
+  const id = requiredString(args, "output_id");
+  if (!SHELL_OUTPUT_ID.test(id)) throw new ToolInputError("Invalid shell output ID.");
+  const stream = stringArg(args, "stream", { optional: true }) ?? "stdout";
+  if (stream !== "stdout" && stream !== "stderr") throw new ToolInputError('Argument "stream" must be stdout or stderr.');
+  const startLine = integerArg(args, "start_line", { optional: true, min: 1, max: Number.MAX_SAFE_INTEGER }) ?? 1;
+  const startColumn = integerArg(args, "start_column", { optional: true, min: 1, max: Number.MAX_SAFE_INTEGER }) ?? 1;
+  const limit = integerArg(args, "limit", { optional: true, min: 1, max: SHELL_OUTPUT_PAGE_MAX_LINES }) ?? 40;
+  const query = stringArg(args, "query", { optional: true });
+  if (query !== undefined && (query.length === 0 || query.length > SHELL_OUTPUT_QUERY_MAX_CHARS || /[\r\n]/u.test(query))) {
+    throw new ToolInputError(`Argument "query" must contain 1–${SHELL_OUTPUT_QUERY_MAX_CHARS} characters on one line.`);
+  }
+  return { id, stream, startLine, startColumn, limit, query };
+}
+
+async function toolShellOutput(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
+  const request = parseShellOutputArgs(args);
+  if (context.shellOutputDirectory === undefined) throw new ToolInputError("Saved shell output is unavailable outside a session.");
+  const result = await readShellOutput(context.shellOutputDirectory, request, context.signal);
+  const continuation = result.next === undefined ? "" :
+    `\nTo continue, call shell_output with ${JSON.stringify({
+      output_id: request.id, stream: request.stream, start_line: result.next.line, start_column: result.next.column,
+      limit: request.limit, query: request.query,
+    })}.`;
+  const detail = result.lines.length > 0 ? result.lines.join("\n") : request.query === undefined ? "No output at this line." : "No matching lines.";
+  const truncation = result.truncated
+    ? `\nSaved ${request.stream} reached the ${SHELL_OUTPUT_LIMIT_MIB} MiB limit. Later output was omitted from the log.`
+    : "";
+  return {
+    output: `Saved shell output ${request.id} (${request.stream})\n${detail}${continuation}${truncation}`,
+    isError: false,
+    rawOutput: {
+      output_id: request.id,
+      stream: request.stream,
+      lines: result.lines,
+      ...(result.truncated === true ? { truncated: true } : {}),
+      ...(result.next === undefined ? {} : { next_line: result.next.line, next_column: result.next.column }),
+    },
+  };
+}
+
 function toolJobOutput(args: Record<string, unknown>, context: ToolContext): ToolResult {
   const jobId = requiredString(args, "job_id");
   const jobs = requireJobs(context);
@@ -10333,6 +10429,8 @@ export async function executeTool(
         return await toolShell(args, context);
       case "run_snippet":
         return await toolRunScript(args, context);
+      case "shell_output":
+        return await toolShellOutput(args, context);
       case "job_output":
         return toolJobOutput(args, context);
       case "job_wait":
@@ -10428,6 +10526,7 @@ export function toolKindForName(name: string): ToolKind {
     case "job_wait":
     case "job_kill":
       return "execute";
+    case "shell_output":
     case "job_output":
     case "job_list":
     case "subagent_status":

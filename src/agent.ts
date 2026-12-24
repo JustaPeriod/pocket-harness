@@ -224,7 +224,7 @@ function attachmentPart(item: ToolAttachment): WireContentPart {
 
 const PLAN_TOOLS = new Set([
   "read_file", "list_dir", "search_files", "glob", "inspect_git", "web_search", "web_fetch", "ask_user",
-  "job_list", "job_output", "subagent_list", "subagent_status", "skill",
+  "job_list", "job_output", "shell_output", "subagent_list", "subagent_status", "skill",
 ]);
 
 interface ToolCallMetadata {
@@ -480,6 +480,7 @@ const PARALLEL_READ_BUILTIN_TOOLS = new Set([
   "web_search",
   "job_list",
   "job_output",
+  "shell_output",
   "subagent_list",
   "subagent_status",
   "skill",
@@ -1291,6 +1292,7 @@ export class HarnessCore {
       storedSubagentSummaries: new Map(),
       deleted: false,
     };
+    await this.store.copyShellOutputAsync(source.id, session.id);
     if (options?.persist !== false) {
       await this.store.saveAsync(toStoredSession(session));
     }
@@ -6692,11 +6694,13 @@ export class HarnessCore {
         executionArgs = { ...args, path: approvedPath };
       }
       if (edit !== undefined) await edit.commit();
+      const usesSavedShellOutput = descriptor.name === "shell" || descriptor.name === "run_snippet" || descriptor.name === "shell_output";
       let result = edit?.result ?? await executeTool(descriptor.name, executionArgs, {
         workspace: session.workspace,
         config: this.configForSession(session),
         signal,
         jobs: session.shellJobs,
+        shellOutputDirectory: usesSavedShellOutput ? this.store.shellOutputDirectory(session.id) : undefined,
         loadedSkills: session.loadedSkills ?? [],
         onOutput: (_stream, text) => {
           recentOutput = sliceTailChars(recentOutput + text, LIVE_OUTPUT_CHARS);

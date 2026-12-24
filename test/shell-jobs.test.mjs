@@ -7,6 +7,7 @@ import * as path from "node:path";
 
 import { HarnessCore } from "../dist/agent.js";
 import { SessionStore } from "../dist/sessionStore.js";
+import { ShellOutputCapture } from "../dist/shellOutput.js";
 import { ShellJobManager, detectShell, executeTool, runHookCommand } from "../dist/tools.js";
 import { Workspace } from "../dist/workspace.js";
 
@@ -210,7 +211,8 @@ test("agent emits in-progress streaming tool updates before a shell completes", 
   const model = await startStreamingModel();
   try {
     const config = makeConfig(dataDir, { baseUrl: model.baseUrl });
-    const core = new HarnessCore(config, new SessionStore(dataDir));
+    const store = new SessionStore(dataDir);
+    const core = new HarnessCore(config, store);
     const session = await core.newSession(workspace);
     const events = [];
     const host = {
@@ -250,6 +252,8 @@ test("agent emits in-progress streaming tool updates before a shell completes", 
     );
     assert.ok(completed);
     assert.match(completed.content[0].content.text, /streamed output/);
+    assert.equal(completed.rawOutput.output_id, undefined);
+    assert.equal(fs.existsSync(store.shellOutputDirectory(session.id)), false);
     assert.equal(
       events.some(
         (event) => event.type === "tool_call" && event.kind === "execute" && event.name === "shell",
@@ -258,6 +262,226 @@ test("agent emits in-progress streaming tool updates before a shell completes", 
     );
   } finally {
     await model.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("clipped shell output is searchable after reloading and follows a fork independently", async () => {
+  const workspace = tempDir("saved-shell-output-ws");
+  const dataDir = tempDir("saved-shell-output-data");
+  fs.writeFileSync(path.join(workspace, "print.mjs"), `
+    process.stdout.write("clue: FIRST α\\nsecond line\\nclue: SECOND β\\n");
+    process.stdout.write("filler ".repeat(1200).concat("\\n").repeat(40));
+    process.stdout.write("x".repeat(70_000) + "END_OF_LONG_LINE\\n");
+    process.stderr.write("diagnostic details\\n");
+  `);
+  const model = await startStreamingModel("node print.mjs");
+  try {
+    const config = makeConfig(dataDir, { baseUrl: model.baseUrl });
+    const store = new SessionStore(dataDir);
+    const core = new HarnessCore(config, store);
+    const session = await core.newSession(workspace);
+    const events = [];
+    const host = {
+      emit: async (event) => { events.push(event); },
+      requestPermission: async () => "allow",
+    };
+    const signal = new AbortController().signal;
+    assert.equal(await core.prompt(session, { text: "Run the command" }, host, signal), "end_turn");
+    const completed = events.find((event) => event.type === "tool_call_update" &&
+      event.toolCallId === "call_shell_stream" && event.status === "completed");
+    const id = completed?.rawOutput.output_id;
+    assert.match(id, /^[a-f0-9]{32}$/u);
+    assert.match(completed.content[0].content.text, /Use shell_output/);
+    assert.doesNotMatch(completed.content[0].content.text, /clue: FIRST/u);
+    const sourceDir = store.shellOutputDirectory(session.id);
+    assert.deepEqual(fs.readdirSync(sourceDir), [id]);
+    assert.ok(fs.statSync(path.join(sourceDir, id, "stdout.log")).size > 256 * 1024);
+
+    const freshStore = new SessionStore(dataDir);
+    const fresh = new HarnessCore(config, freshStore);
+    const resumed = await fresh.loadSessionAsync(session.id);
+    assert.ok(resumed.messages.some((message) => message.role === "tool" && message.content.includes(id)));
+    const read = (target, args) => fresh.runToolCall(target, {
+      id: "shell-log-lookup", name: "shell_output", arguments: JSON.stringify({ output_id: id, ...args }),
+    }, host, signal, [], []);
+    assert.match(await read(resumed, { query: "clue", limit: 1 }), /1 \| clue: FIRST α[\s\S]*"start_line":3/u);
+    assert.match(await read(resumed, { query: "clue", start_line: 3 }), /3 \| clue: SECOND β/u);
+    assert.match(await read(resumed, { start_line: 2, limit: 1 }), /2 \| second line/u);
+    assert.match(await read(resumed, { query: "END_OF_LONG_LINE" }), /44:70001 \| …x+END_OF_LONG_LINE/u);
+    assert.match(await read(resumed, { stream: "stderr" }), /diagnostic details/u);
+    assert.match(await read(resumed, { output_id: "../unrelated" }), /Invalid shell output ID/u);
+
+    const other = await fresh.newSession(workspace);
+    assert.match(await read(other, {}), /not found in this session/u);
+    fs.writeFileSync(freshStore.shellOutputDirectory(other.id), "simulate unavailable log directory");
+    assert.equal(await fresh.prompt(other, { text: "Run with unavailable log storage" }, host, signal), "end_turn");
+    const unsaved = events.findLast((event) => event.type === "tool_call_update" &&
+      event.toolCallId === "call_shell_stream" && event.status === "completed");
+    assert.equal(unsaved.rawOutput.output_id, undefined);
+    assert.match(unsaved.content[0].content.text, /clipped shell output could not be saved/u);
+    const fork = await fresh.branchSessionAsync(resumed);
+    await freshStore.deleteAsync(resumed.id);
+    assert.equal(fs.existsSync(sourceDir), false);
+    assert.match(await read(fork, { query: "clue" }), /clue: FIRST α/u);
+    await freshStore.deleteAsync(fork.id);
+    assert.equal(fs.existsSync(freshStore.shellOutputDirectory(fork.id)), false);
+  } finally {
+    await model.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("saved shell output caps each stream separately and reports omitted bytes after a fork", async () => {
+  const workspace = tempDir("saved-shell-limit-ws");
+  const dataDir = tempDir("saved-shell-limit-data");
+  const limit = 32 * 1024 * 1024;
+  try {
+    fs.writeFileSync(path.join(workspace, "print.mjs"), `
+      import { once } from "node:events";
+      const chunk = "x".repeat(256 * 1024);
+      async function write(stream, text) {
+        if (!stream.write(text)) await once(stream, "drain");
+      }
+      for (let i = 0; i < 127; i++) await write(process.stdout, chunk);
+      await write(process.stdout, chunk.slice(1));
+      await write(process.stdout, "€after limit\\n");
+      for (let i = 0; i < 128; i++) await write(process.stderr, chunk);
+    `, "utf8");
+    const store = new SessionStore(dataDir);
+    const shellOutputDirectory = store.shellOutputDirectory("source");
+    const context = {
+      workspace: new Workspace(workspace),
+      config: makeConfig(dataDir),
+      signal: new AbortController().signal,
+      shellOutputDirectory,
+    };
+    const result = await executeTool("run_snippet", { language: "node", path: "print.mjs", timeout_ms: 30_000 }, context);
+    assert.equal(result.isError, false, result.output.slice(0, 300));
+    const { output_id: id, stdoutBytes, stderrBytes, savedOutputTruncatedStreams } = result.rawOutput;
+    assert.match(result.output.slice(-1000), /Saved stdout reached the 32 MiB limit/u);
+    assert.match(result.rawOutput.stdout, /€after limit/u);
+    assert.equal(stdoutBytes, limit - 1 + Buffer.byteLength("€after limit\n"));
+    assert.equal(stderrBytes, limit);
+    assert.deepEqual(savedOutputTruncatedStreams, ["stdout"]);
+
+    const dir = path.join(shellOutputDirectory, id);
+    assert.equal(fs.statSync(path.join(dir, "stdout.log")).size, limit - 1);
+    assert.equal(fs.statSync(path.join(dir, "stderr.log")).size, limit);
+    await store.copyShellOutputAsync("source", "fork");
+    removeDir(shellOutputDirectory);
+    const forkContext = { ...context, shellOutputDirectory: store.shellOutputDirectory("fork") };
+    const stdout = await executeTool("shell_output", { output_id: id, start_column: limit - 1 }, forkContext);
+    assert.deepEqual(stdout.rawOutput.lines, [`1:${limit - 1} | x`]);
+    assert.equal(stdout.rawOutput.truncated, true);
+    assert.match(stdout.output, /Later output was omitted/u);
+    const stderr = await executeTool("shell_output", { output_id: id, stream: "stderr", limit: 1 }, forkContext);
+    assert.equal(stderr.isError, false);
+    assert.equal(stderr.rawOutput.truncated, undefined);
+  } finally {
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("foreground capture discards cancelled output and publishes captured output on timeout", async () => {
+  const workspace = tempDir("saved-shell-stop-ws");
+  const dataDir = tempDir("saved-shell-stop-data");
+  try {
+    const store = new SessionStore(dataDir);
+    const args = {
+      language: "node",
+      content: 'process.stdout.write("before stop\\n" + "x".repeat(300_000)); setTimeout(() => {}, 30_000);',
+    };
+    const context = { workspace: new Workspace(workspace), config: makeConfig(dataDir) };
+    const controller = new AbortController();
+    const cancelledDirectory = store.shellOutputDirectory("cancelled");
+    await assert.rejects(executeTool("run_snippet", { ...args, timeout_ms: 10_000 }, {
+      ...context,
+      signal: controller.signal,
+      shellOutputDirectory: cancelledDirectory,
+      onOutput: () => {
+        if (fs.existsSync(cancelledDirectory)) controller.abort();
+      },
+    }), { name: "AbortError" });
+    assert.deepEqual(fs.readdirSync(cancelledDirectory), []);
+
+    const timedOutContext = {
+      ...context,
+      signal: new AbortController().signal,
+      shellOutputDirectory: store.shellOutputDirectory("timed-out"),
+    };
+    const result = await executeTool("run_snippet", { ...args, timeout_ms: 2000 }, timedOutContext);
+    assert.equal(result.rawOutput.timedOut, true);
+    assert.match(result.rawOutput.output_id, /^[a-f0-9]{32}$/u);
+    const recovered = await executeTool("shell_output", { output_id: result.rawOutput.output_id, limit: 1 }, timedOutContext);
+    assert.deepEqual(recovered.rawOutput.lines, ["1 | before stop"]);
+  } finally {
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("saved shell output pages within long lines and returns every match with context", async () => {
+  const workspace = tempDir("saved-shell-pages-ws");
+  const dataDir = tempDir("saved-shell-pages-data");
+  try {
+    const store = new SessionStore(dataDir);
+    const shellOutputDirectory = store.shellOutputDirectory("probe");
+    const capture = new ShellOutputCapture(shellOutputDirectory);
+    const prefix = `${"x".repeat(1999)}😀${"y".repeat(65_533 - 2003)}`;
+    const longLine = `${prefix}MATCH first-following-context ${"z".repeat(600)}MATCH second-following-context`;
+    capture.append("stdout", `${longLine}\r\n\r\nlast line`);
+    const { id } = capture.finish(true);
+    const context = {
+      workspace: new Workspace(workspace), config: makeConfig(dataDir), signal: new AbortController().signal, shellOutputDirectory,
+    };
+    const read = (args) => executeTool("shell_output", { output_id: id, ...args }, context);
+
+    let position = { start_line: 1, start_column: 1 };
+    const excerpts = [];
+    for (let page = 0; page < 10; page++) {
+      const result = await read(position);
+      assert.equal(result.isError, false, result.output);
+      const { lines, next_line, next_column } = result.rawOutput;
+      if (page === 0) {
+        assert.equal(lines[0], `1 | ${"x".repeat(1999)}`);
+        assert.match(lines[1], /^1:2000 \| 😀/u);
+        assert.equal(next_line, 1);
+        assert.ok(next_column > 2000);
+        assert.match(result.output, new RegExp(`"start_column":${next_column}`));
+      }
+      excerpts.push(...lines);
+      if (next_line === undefined) break;
+      position = { start_line: next_line, start_column: next_column };
+    }
+    assert.equal(excerpts.filter((row) => /^1[: ]/u.test(row)).map((row) => row.split(" | ")[1]).join(""), longLine);
+    assert.deepEqual(excerpts.slice(-2), ["2 | ", "3 | last line"]);
+
+    const first = await read({ query: "MATCH", limit: 1 });
+    const secondColumn = longLine.lastIndexOf("MATCH") + 1;
+    assert.match(first.rawOutput.lines[0], /MATCH first-following-context/u);
+    assert.equal(first.rawOutput.next_line, 1);
+    assert.equal(first.rawOutput.next_column, secondColumn);
+    const next = await read({ query: "MATCH", start_line: 1, start_column: secondColumn });
+    assert.deepEqual(next.rawOutput.lines.map((line) => line.split(" | ")[0]), [`1:${secondColumn}`]);
+    assert.match(next.rawOutput.lines[0], /MATCH second-following-context/u);
+    assert.equal(next.rawOutput.next_column, undefined);
+
+    const incomplete = new ShellOutputCapture(shellOutputDirectory);
+    try {
+      incomplete.append("stdout", "pending batch ".repeat(20_000));
+      const partialId = fs.readdirSync(shellOutputDirectory).find((name) => name !== id);
+      assert.match(partialId, /^[a-f0-9]{32}$/u);
+      assert.match((await read({ output_id: partialId })).output, /not found in this session/u);
+      await store.copyShellOutputAsync("probe", "copied");
+      assert.deepEqual(fs.readdirSync(store.shellOutputDirectory("copied")), [id]);
+    } finally {
+      incomplete.discard();
+    }
+  } finally {
     removeDir(workspace);
     removeDir(dataDir);
   }

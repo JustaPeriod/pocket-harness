@@ -107,6 +107,7 @@ export interface ToolContext {
   config: HarnessConfig;
   signal: AbortSignal;
   jobs?: ShellJobManager;
+  shellOutputDirectory?: string;
   loadedSkills?: readonly { id: string; path: string }[];
   onOutput?: (stream: "stdout" | "stderr", text: string) => void;
   searchTimeBudgetMs?: number;

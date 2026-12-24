@@ -4,6 +4,7 @@ import * as path from "node:path";
 
 import type { CompactionMetadata, LoadedSkillRef } from "./context.js";
 import { acquireBakeryLock } from "./fileLock.js";
+import { SHELL_OUTPUT_COMPLETE_FILE, SHELL_OUTPUT_ID, SHELL_OUTPUT_TRUNCATION_FILES } from "./shellOutput.js";
 import type { AgentEvent, ClientSystemPrompt, PlanItem, TokenUsage, WireContentPart, WireImage, WireMessage } from "./types.js";
 
 export interface TranscriptEntry {
@@ -1493,6 +1494,49 @@ export class SessionStore {
     return path.join(this.sessionsDir, `${id}.attachments`);
   }
 
+  shellOutputDirectory(id: string): string {
+    if (!SESSION_ID_PATTERN.test(id)) throw new Error("Invalid session id.");
+    return path.join(this.sessionsDir, `${id}.shell-output`);
+  }
+
+  async copyShellOutputAsync(sourceId: string, targetId: string): Promise<void> {
+    const source = this.shellOutputDirectory(sourceId);
+    const target = this.shellOutputDirectory(targetId);
+    let captures: fs.Dirent[];
+    try {
+      if (!(await fs.promises.lstat(source)).isDirectory()) return;
+      captures = await fs.promises.readdir(source, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    try {
+      for (const capture of captures) {
+        if (!capture.isDirectory() || !SHELL_OUTPUT_ID.test(capture.name)) continue;
+        const from = path.join(source, capture.name);
+        const files = await fs.promises.readdir(from, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return [];
+          throw error;
+        });
+        if (!files.some((file) => file.isFile() && file.name === SHELL_OUTPUT_COMPLETE_FILE)) continue;
+        const to = path.join(target, capture.name);
+        await fs.promises.mkdir(to, { recursive: true, mode: 0o700 });
+        for (const file of files) {
+          if (!file.isFile() || (file.name !== "stdout.log" && file.name !== "stderr.log" &&
+            file.name !== SHELL_OUTPUT_TRUNCATION_FILES.stdout && file.name !== SHELL_OUTPUT_TRUNCATION_FILES.stderr)) continue;
+          const fromFile = path.join(from, file.name);
+          const toFile = path.join(to, file.name);
+          try { await fs.promises.link(fromFile, toFile); }
+          catch { await fs.promises.copyFile(fromFile, toFile, fs.constants.COPYFILE_EXCL); }
+        }
+        await fs.promises.writeFile(path.join(to, SHELL_OUTPUT_COMPLETE_FILE), "", { flag: "wx", mode: 0o600 });
+      }
+    } catch (error) {
+      await fs.promises.rm(target, { recursive: true, force: true }).catch(() => {});
+      throw error;
+    }
+  }
+
   private async attachmentInventoryAsync(id: string): Promise<Map<string, number>> {
     const dir = this.attachmentDir(id);
     let names: string[];
@@ -2282,6 +2326,7 @@ export class SessionStore {
           fs.promises.rm(path.join(this.sessionsDir, `${id}.cursors`), { recursive: true, force: true }),
           fs.promises.rm(this.cursorChunkDir(id), { recursive: true, force: true }),
           fs.promises.rm(this.attachmentDir(id), { recursive: true, force: true }),
+          fs.promises.rm(this.shellOutputDirectory(id), { recursive: true, force: true }),
         ]);
         this.cache.delete(id);
         this.largeStrings.clear();
