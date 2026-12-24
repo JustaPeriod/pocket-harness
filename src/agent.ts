@@ -148,6 +148,13 @@ class MediaCompactionError extends Error {
 
 const MAX_COMPACTION_OUTPUT_RETRIES = 2;
 const MAX_AUTOMATIC_COMPACTION_FAILURES = 2;
+const MAX_ACTIVE_COMPACTION_INPUT_TOKENS = 32_768;
+const MAX_ACTIVE_COMPACTION_OUTPUT_TOKENS = 8_192;
+const ACTIVE_TURN_COMPACTION_INSTRUCTIONS = [
+  "Summarize completed work inside the current turn. The original user request and the most recent work remain in the conversation.",
+  "Carry forward relevant facts from the previous summary. Preserve verified values, units, decision precedence, corrections, failures, and source paths or commands needed to resume.",
+  "Preserve relevant facts from transient tool output that cannot be recovered by rereading a file. Distinguish current decisions from superseded or unverified ones.",
+].join(" ");
 const LIVE_OUTPUT_CHARS = 8_000;
 /** Far above what a command normally prints between two updates; bounds one that floods its output. */
 const LIVE_OUTPUT_DELTA_CHARS = 64_000;
@@ -254,6 +261,12 @@ function isPrunedToolOutput(content: string): boolean {
   );
 }
 
+function isCompactionSizeFailure(error: unknown): boolean {
+  return (error instanceof LlmError && (error.code === "compaction_summary_truncated" ||
+    error.code === "compaction_transcript_unavailable")) ||
+    isContextOverflowError(error) || isOutputLimitError(error);
+}
+
 export interface AgentSession {
   id: string;
   cwd: string;
@@ -334,20 +347,21 @@ export interface AgentSession {
   deleted?: boolean;
 }
 
-function beginMediaCompactionTransaction(session: AgentSession, host: AgentHost, options: { publishStarts?: boolean; publishDeltas?: boolean; always?: boolean } = {}): {
+function beginCompactionTransaction(session: AgentSession, host: AgentHost, options: { manual?: boolean } = {}): {
   host: AgentHost;
   rollback(error: unknown): Promise<void>;
   publish(): Promise<void>;
-} | undefined {
+} {
   const hasMedia = session.messages.some((message) =>
     Array.isArray(message.content) && message.content.some((part) => part.type === "audio" || part.type === "file"),
   );
-  if (!options.always && !hasMedia) return undefined;
+  const publishStarts = options.manual === true || !hasMedia;
   const original = {
     model: session.model,
     messages: [...session.messages],
     archivedMessages: [...session.archivedMessages],
     historySummary: session.historySummary,
+    contextUsedTokens: session.contextUsedTokens,
     lastCompaction: session.lastCompaction === undefined ? undefined : { ...session.lastCompaction },
     providerPromptTokens: session.providerPromptTokens,
     providerPromptMessageCount: session.providerPromptMessageCount,
@@ -360,10 +374,10 @@ function beginMediaCompactionTransaction(session: AgentSession, host: AgentHost,
     emit: async (event) => {
       if (event.type === "compaction_started" || event.type === "compaction_summary_delta" || event.type === "compaction_completed" || event.type === "compaction_failed") {
         events.push(event);
-        if (event.type === "compaction_started" && options.publishStarts === true) {
+        if (event.type === "compaction_started" && publishStarts) {
           deliveredStarts.add(event.compactionId);
           await host.emit(event);
-        } else if (event.type === "compaction_summary_delta" && options.publishDeltas === true && !hasMedia) {
+        } else if (event.type === "compaction_summary_delta" && !hasMedia) {
           await host.emit(event);
         }
       } else {
@@ -381,16 +395,16 @@ function beginMediaCompactionTransaction(session: AgentSession, host: AgentHost,
       session.historySummary = original.historySummary;
       session.lastCompaction = original.lastCompaction;
       if (session.model === original.model) {
+        session.contextUsedTokens = original.contextUsedTokens;
         session.providerPromptTokens = original.providerPromptTokens;
         session.providerPromptMessageCount = original.providerPromptMessageCount;
         session.providerResponseState = original.providerResponseState;
         session.compactionOutputCap = original.compactionOutputCap;
       }
-      const failed = events.findLast((event) => event.type === "compaction_failed");
-      const started = failed?.type === "compaction_failed"
-        ? events.find((event) => event.type === "compaction_started" && event.compactionId === failed.compactionId)
-        : events.findLast((event) => event.type === "compaction_started");
-      if (started?.type === "compaction_started") {
+      const lastStarted = events.findLast((event) => event.type === "compaction_started");
+      for (const started of events) {
+        if (started.type !== "compaction_started" || (!deliveredStarts.has(started.compactionId) && started !== lastStarted)) continue;
+        const failed = events.find((event) => event.type === "compaction_failed" && event.compactionId === started.compactionId);
         if (!deliveredStarts.has(started.compactionId)) await host.emit(started);
         await host.emit(failed?.type === "compaction_failed" ? failed : {
           type: "compaction_failed",
@@ -403,7 +417,7 @@ function beginMediaCompactionTransaction(session: AgentSession, host: AgentHost,
     async publish() {
       for (const event of events) {
         if (event.type === "compaction_started" && deliveredStarts.has(event.compactionId)) continue;
-        if (event.type === "compaction_summary_delta" && options.publishDeltas === true && !hasMedia) continue;
+        if (event.type === "compaction_summary_delta" && !hasMedia) continue;
         await host.emit(event);
       }
     },
@@ -808,6 +822,7 @@ export function repairWireMessages(messages: readonly WireMessage[]): {
     let msg: WireMessage = raw;
     const invalidKeys: Array<Exclude<keyof WireMessage, "role" | "content">> = [];
     if (msg.origin !== undefined && msg.origin !== "tool") invalidKeys.push("origin");
+    if (msg.activeTurnSummary !== undefined && (msg.activeTurnSummary !== true || msg.role !== "assistant")) invalidKeys.push("activeTurnSummary");
     if (msg.loadedInstructionPaths !== undefined &&
         (!Array.isArray(msg.loadedInstructionPaths) || !msg.loadedInstructionPaths.every((entry) => typeof entry === "string"))) {
       invalidKeys.push("loadedInstructionPaths");
@@ -940,6 +955,15 @@ function attachTrailingLiveStateFallback(
 
 export class HarnessCore {
   private readonly runningSubagentIds = new Map<string, Promise<void>>();
+  private readonly failedActiveCompactions = new WeakMap<AgentSession, {
+    request: WireMessage;
+    first: WireMessage;
+    previous: WireMessage | undefined;
+    historySummary: string | undefined;
+    config: HarnessConfig;
+    model: string;
+    effort: ReasoningEffort;
+  }>();
   private readonly turnSubagentsBySignal = new WeakMap<AbortSignal, Set<string>>();
   private readonly skillFileCache = new Map<string, CachedSkillFile>();
   private configUiServer: import("./configUi.js").ConfigUiServer | undefined;
@@ -2796,12 +2820,12 @@ export class HarnessCore {
   }
 
   private summaryContext(session: AgentSession): ConversationSummaryContext {
+    const hasActiveTurnSummary = session.messages.some((message) => message.activeTurnSummary === true);
     let skills: CompactionSkillSummary[] | undefined;
     if (session.loadedSkills !== undefined) {
       if (
         session.loadedSkills.length === 0 ||
-        session.historySummary === undefined ||
-        session.historySummary.trim().length === 0
+        (!session.historySummary?.trim() && !hasActiveTurnSummary)
       ) {
         skills = [];
       } else {
@@ -2841,6 +2865,7 @@ export class HarnessCore {
     const sessionCfg = this.configForSession(session);
     return {
       compaction: session.lastCompaction,
+      hasActiveTurnSummary,
       todos: session.todos,
       jobs,
       contextWindow: this.effectiveWindow(session),
@@ -2992,6 +3017,7 @@ export class HarnessCore {
       historySummary?: string;
       retryShorterTranscript?: boolean;
       automaticAttempt?: AutomaticCompactionAttempt;
+      activeRequest?: WireMessage;
     } = {},
   ): Promise<string> {
     const silent = options.silent === true;
@@ -3000,6 +3026,11 @@ export class HarnessCore {
       : session.historySummary;
     const compactionId = newId("compact");
     const policy = this.compactionSettings(session);
+    const activeRequest = options.activeRequest;
+    const transcriptMessages = activeRequest === undefined ? messagesToCompact : [
+      { role: "user" as const, content: truncateMiddle(wireContentText(activeRequest.content), 8_000) },
+      ...messagesToCompact,
+    ];
     // A provider can accept each attachment separately while rejecting their
     // combined size. Summarize one at a time and fold each result forward.
     const attachments = messagesToCompact.flatMap((message) =>
@@ -3021,6 +3052,10 @@ export class HarnessCore {
       const catalogModels: CatalogModel[] = catalogStillLive ? loadedCatalogModels : [];
       const catalogLive = catalogStillLive && (this.catalog?.hasLiveModels() ?? false);
       const sessionCfg = this.configForSession(session);
+      // A current-turn batch can need substantial reasoning even when the raw tail is short.
+      const activeSummaryCap = Math.max(1, Math.min(MAX_ACTIVE_COMPACTION_OUTPUT_TOKENS, Math.floor(policy.windowSize / 6)));
+      const summaryMaxTokens = activeRequest === undefined ? policy.summaryMaxTokens :
+        resolveSummaryMaxTokens(policy.windowSize, activeSummaryCap * 2, sessionCfg.summaryMaxTokens);
       const candidates = resolveCompactionCandidates({
         activeModel: session.model,
         config: sessionCfg,
@@ -3065,8 +3100,8 @@ export class HarnessCore {
           1,
           Math.floor(
             Math.min(
-              policy.summaryMaxTokens,
-              requestConfig.maxTokens ?? policy.summaryMaxTokens,
+              summaryMaxTokens,
+              requestConfig.maxTokens ?? summaryMaxTokens,
               candidateMaxOutput ?? Number.POSITIVE_INFINITY,
               Math.max(64, candidateWindowSize - 256),
               learnedOutputCap,
@@ -3081,7 +3116,7 @@ export class HarnessCore {
           let transcriptOverflow: unknown;
           while (true) {
             const transcript = selectCompactionTranscript(
-              messagesToCompact,
+              transcriptMessages,
               rollingSummary,
               instructions,
               candidateWindowSize,
@@ -3093,6 +3128,11 @@ export class HarnessCore {
             );
             let attemptSummary = "";
             try {
+              if (activeRequest !== undefined && transcript.level !== "full") {
+                throw new LlmError("The current-turn batch does not fit without losing source text.", {
+                  code: "compaction_transcript_unavailable",
+                });
+              }
               if (attachments.length > 0 && attachment === undefined && transcript.level === "omitted") {
                 throw new LlmError("The conversation is too large to summarize safely with this model.", {
                   code: "compaction_transcript_unavailable",
@@ -3220,7 +3260,8 @@ export class HarnessCore {
                   continue;
                 }
               }
-              if (isModelUnavailableError(error) || (attachments.length > 0 && error instanceof LlmError)) {
+              if (isModelUnavailableError(error) || (attachments.length > 0 && error instanceof LlmError) ||
+                  (activeRequest !== undefined && error instanceof LlmError && error.code === "compaction_transcript_unavailable")) {
                 lastError = error;
                 host.debug?.(
                   `Compaction model "${candidate}" could not process the request; trying the next candidate.`,
@@ -3232,6 +3273,13 @@ export class HarnessCore {
           }
         }
         if (rollingSummary === undefined) throw new Error("The model returned an empty compaction summary.");
+        if (activeRequest !== undefined) {
+          const batchTokens = messagesToCompact.reduce((tokens, message) => tokens + estimateMessageTokens(message), 0);
+          const summaryGrowth = estimateTokens(rollingSummary) - estimateTokens(priorSummary ?? "");
+          if (batchTokens - summaryGrowth < PRUNE_MIN_SAVING_TOKENS) {
+            throw new LlmError("The current-turn summary did not free enough context.", { code: "compaction_summary_no_savings" });
+          }
+        }
         throwIfAborted(signal);
         if (!silent) {
           if (attachments.length > 0) {
@@ -3267,10 +3315,7 @@ export class HarnessCore {
         throw abortError();
       }
       const mediaFailure = attachments.length > 0 ? new MediaCompactionError(error) : undefined;
-      if (options.automaticAttempt !== undefined &&
-          ((error instanceof LlmError && (error.code === "compaction_summary_truncated" ||
-            error.code === "compaction_transcript_unavailable")) ||
-            isContextOverflowError(error) || isOutputLimitError(error))) {
+      if (options.automaticAttempt !== undefined && isCompactionSizeFailure(error)) {
         options.automaticAttempt.failures += 1;
         options.automaticAttempt.mediaFailure = mediaFailure;
         if (options.automaticAttempt.failures === MAX_AUTOMATIC_COMPACTION_FAILURES) {
@@ -3321,7 +3366,7 @@ export class HarnessCore {
       await this.persistSessionAsync(session, host);
       return "end_turn";
     }
-    const transaction = beginMediaCompactionTransaction(session, host, { publishStarts: true, publishDeltas: true, always: true })!;
+    const transaction = beginCompactionTransaction(session, host, { manual: true });
     let committed = false;
     let commitPersistFailed = false;
     try {
@@ -4406,6 +4451,113 @@ export class HarnessCore {
     return true;
   }
 
+  private async compactActiveTurn(
+    session: AgentSession,
+    host: AgentHost,
+    signal: AbortSignal,
+    requestConfig: HarnessConfig,
+    trigger: "auto" | "overflow",
+  ): Promise<boolean> {
+    const messages = session.messages;
+    const requestIndex = messages.findLastIndex((message) => message.role === "user" && message.origin !== "tool");
+    if (requestIndex < 0) return false;
+    const previousIndex = messages.findLastIndex((message) => message.activeTurnSummary === true);
+    let start = Math.max(requestIndex, previousIndex) + 1;
+    if (messages[start]?.role !== "assistant") return false;
+
+    const policy = this.compactionSettings(session);
+    const tokenScale = Math.max(1, session.tokenEstimateRatio ?? 1);
+    const keepTokens = Math.max(1_000, policy.keepRecentTokens);
+    const limit = Math.min(MAX_ACTIVE_COMPACTION_INPUT_TOKENS, Math.floor(policy.windowSize / 2));
+    let remainingTokens = messages.slice(start).reduce((tokens, message) => tokens + estimateMessageTokens(message, tokenScale), 0);
+    const batches: Array<{ end: number; tokens: number }> = [];
+    let batchTokens = 0;
+    let exchangeTokens = 0;
+    let exchangeHasAttachment = false;
+    for (let index = start; index < messages.length; index++) {
+      const message = messages[index]!;
+      const tokens = estimateMessageTokens(message, tokenScale);
+      exchangeTokens += tokens;
+      remainingTokens -= tokens;
+      exchangeHasAttachment ||= message.role === "system" ||
+        (Array.isArray(message.content) && message.content.some((part) => part.type !== "text"));
+      if (messages[index + 1]?.role !== "assistant") continue;
+      if (remainingTokens < keepTokens) break;
+
+      // Preserve an exchange that cannot be summarized whole. If it comes before
+      // any viable batch, start looking again on the other side of it.
+      if (exchangeHasAttachment || batchTokens + exchangeTokens > limit) {
+        if (batches.length > 0) break;
+        start = index + 1;
+        batchTokens = 0;
+      } else {
+        batchTokens += exchangeTokens;
+        if (batchTokens >= PRUNE_MIN_SAVING_TOKENS) batches.push({ end: index + 1, tokens: batchTokens });
+      }
+      exchangeTokens = 0;
+      exchangeHasAttachment = false;
+    }
+    const batch = batches.at(-1);
+    if (batch === undefined) return false;
+    const smaller = batches.findLast((item) => item.tokens <= batch.tokens / 2) ?? batches[0]!;
+    const previous = start - 1 === previousIndex ? messages[previousIndex] : undefined;
+    const source = {
+      request: messages[requestIndex]!,
+      first: messages[start]!,
+      previous,
+      historySummary: session.historySummary,
+      config: this.configForSession(session),
+      model: session.model,
+      effort: session.reasoningEffort,
+    };
+    const failed = this.failedActiveCompactions.get(session);
+    if (failed?.request === source.request && failed.first === source.first && failed.previous === previous && failed.historySummary === source.historySummary &&
+        failed.config === source.config && failed.model === source.model && failed.effort === source.effort) return false;
+
+    this.resetPrecompute(session, true);
+    for (const attempt of smaller === batch ? [batch] : [batch, smaller]) {
+      const older = messages.slice(start, attempt.end);
+      let summary: string;
+      try {
+        summary = await this.runCompaction(session, older, host, signal, requestConfig,
+          ACTIVE_TURN_COMPACTION_INSTRUCTIONS, {
+            activeRequest: source.request,
+            historySummary: previous === undefined ? undefined : wireContentText(previous.content),
+          });
+      } catch (error) {
+        throwIfAborted(signal);
+        host.debug?.(`Current-turn compaction failed: ${errorMessage(error)}`);
+        if (!isCompactionSizeFailure(error)) return false;
+        continue;
+      }
+      throwIfAborted(signal);
+      this.recordActiveTurnCompaction(session, previous === undefined ? start : start - 1, start, attempt.end, summary, trigger);
+      return true;
+    }
+    this.failedActiveCompactions.set(session, source);
+    return false;
+  }
+
+  private recordActiveTurnCompaction(
+    session: AgentSession,
+    summaryIndex: number,
+    start: number,
+    end: number,
+    summary: string,
+    trigger: "auto" | "overflow",
+  ): void {
+    const older = session.messages.slice(start, end);
+    const kept: WireMessage[] = [
+      ...session.messages.slice(0, summaryIndex),
+      { role: "assistant", activeTurnSummary: true, content: `Working summary of earlier steps in this turn:\n\n${summary}` },
+      ...session.messages.slice(end),
+    ];
+    this.archiveMessages(session, older);
+    session.messages = kept;
+    this.recordCompaction(session, trigger, older.length, kept);
+    this.clearProviderMeasurement(session);
+  }
+
   private async autoCompactIfNeeded(
     session: AgentSession,
     host: AgentHost,
@@ -4421,8 +4573,8 @@ export class HarnessCore {
       return;
     }
 
-    const transaction = beginMediaCompactionTransaction(session, host);
-    const compactionHost = transaction?.host ?? host;
+    const transaction = beginCompactionTransaction(session, host);
+    const compactionHost = transaction.host;
     let compacted = false;
     try {
       compacted = await this.compactOlderCompletedTurns(
@@ -4436,15 +4588,19 @@ export class HarnessCore {
     } catch (error) {
       if (signal.aborted || error instanceof MediaCompactionError) {
         const reason = signal.aborted ? abortError() : error;
-        await transaction?.rollback(reason);
+        await transaction.rollback(reason);
         throw reason;
       }
       host.debug?.(`Automatic compaction failed: ${errorMessage(error)}`);
     }
 
-    if (signal.aborted) {
-      const error = abortError();
-      await transaction?.rollback(error);
+    try {
+      if (this.currentContextTokens(session, tools) > policy.threshold) {
+        compacted = await this.compactActiveTurn(session, compactionHost, signal, requestConfig, "auto") || compacted;
+      }
+      throwIfAborted(signal);
+    } catch (error) {
+      await transaction.rollback(error);
       throw error;
     }
     let pruned = false;
@@ -4469,11 +4625,11 @@ export class HarnessCore {
       try {
         await this.persistSessionAsync(session, host);
       } catch (error) {
-        await transaction?.rollback(error);
+        await transaction.rollback(error);
         throw error;
       }
     }
-    await transaction?.publish();
+    await transaction.publish();
     if (compacted || pruned) {
       await this.emitUsage(host, session, usedAfterAutoCompact!);
       if (!signal.aborted) this.maybeSchedulePrecompute(session, host, requestConfig, tools);
@@ -4489,12 +4645,12 @@ export class HarnessCore {
     targetTokens: number,
   ): Promise<boolean> {
     const policy = this.compactionSettings(session);
-    const transaction = beginMediaCompactionTransaction(session, host);
-    const recoveryHost = transaction?.host ?? host;
+    const transaction = beginCompactionTransaction(session, host);
+    const recoveryHost = transaction.host;
     const abortRecovery = async (error: unknown): Promise<void> => {
       if (!signal.aborted && !(error instanceof MediaCompactionError)) return;
       const reason = signal.aborted ? abortError() : error;
-      await transaction?.rollback(reason);
+      await transaction.rollback(reason);
       if (signal.aborted) throw reason;
       throw error;
     };
@@ -4515,7 +4671,15 @@ export class HarnessCore {
       host.debug?.(`Overflow compaction pass failed: ${errorMessage(error)}`);
     }
 
-    if (signal.aborted) await abortRecovery(abortError());
+    try {
+      if (!changed || this.estimatedContextTokens(session, tools) > targetTokens) {
+        changed = await this.compactActiveTurn(session, recoveryHost, signal, requestConfig, "overflow") || changed;
+      }
+      throwIfAborted(signal);
+    } catch (error) {
+      await transaction.rollback(error);
+      throw error;
+    }
     if (!changed || this.estimatedContextTokens(session, tools) > targetTokens) {
       const protectTokens = Math.min(
         PRUNE_PROTECT_TOKENS,
@@ -4558,17 +4722,26 @@ export class HarnessCore {
         (message) => message.role === "user" && message.origin !== "tool",
       );
       if (lastUserIndex >= 0 && lastUserIndex < session.messages.length - 1) {
-        const tail = session.messages.slice(lastUserIndex + 1);
+        const previous = session.messages[lastUserIndex + 1];
+        const hasActiveSummary = previous?.activeTurnSummary === true;
+        const start = lastUserIndex + (hasActiveSummary ? 2 : 1);
+        const tail = session.messages.slice(start);
+        const keepSummaryInTurn = hasActiveSummary || tail.some((message) => message.activeTurnSummary === true);
         try {
           this.resetPrecompute(session, true);
-          const summary = await this.runCompaction(session, tail, recoveryHost, signal, requestConfig);
+          const summary = await this.runCompaction(session, tail, recoveryHost, signal, requestConfig, undefined,
+            keepSummaryInTurn ? { historySummary: hasActiveSummary ? wireContentText(previous.content) : undefined } : undefined);
           throwIfAborted(signal);
-          session.historySummary = summary;
-          this.archiveMessages(session, tail);
-          const keptMessages = session.messages.slice(0, lastUserIndex + 1);
-          session.messages = keptMessages;
-          this.recordCompaction(session, "overflow", tail.length, keptMessages);
-          this.clearProviderMeasurement(session);
+          if (keepSummaryInTurn) {
+            this.recordActiveTurnCompaction(session, lastUserIndex + 1, start, session.messages.length, summary, "overflow");
+          } else {
+            session.historySummary = summary;
+            this.archiveMessages(session, tail);
+            const keptMessages = session.messages.slice(0, lastUserIndex + 1);
+            session.messages = keptMessages;
+            this.recordCompaction(session, "overflow", tail.length, keptMessages);
+            this.clearProviderMeasurement(session);
+          }
           changed = true;
         } catch (error) {
           await abortRecovery(error);
@@ -4591,11 +4764,11 @@ export class HarnessCore {
       try {
         await this.persistSessionAsync(session, host);
       } catch (error) {
-        await transaction?.rollback(error);
+        await transaction.rollback(error);
         throw error;
       }
     }
-    await transaction?.publish();
+    await transaction.publish();
     if (changed) {
       await this.emitUsage(host, session, usedAfterRecovery!);
       if (!signal.aborted) this.maybeSchedulePrecompute(session, host, requestConfig, tools);

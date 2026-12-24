@@ -764,7 +764,7 @@ export function renderHtml(token: string): string {
       description: "Control how long conversations are summarized and which models handle summaries.",
       defaultOpen: true,
       fields: [
-        { key: "autoCompact", label: "Automatic Compaction", type: "boolean", defaultVal: true, help: "Automatically summarize older conversation turns as you approach the context limit." },
+        { key: "autoCompact", label: "Automatic Compaction", type: "boolean", defaultVal: true, help: "Automatically summarize older conversation history and earlier work in long turns near the context limit." },
         { key: "precomputeCompaction", label: "Precompute Summaries in Background", type: "boolean", defaultVal: true, help: "Quietly prepare a summary just before hitting the limit so compaction feels instant." },
         {
           key: "compactBuffer",

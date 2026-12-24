@@ -29,6 +29,8 @@ export interface WireMessage {
   content: WireContent;
   /** Internal provenance for tool images represented as user messages to providers. */
   origin?: "tool";
+  /** Internal marker for a summary positioned inside a user turn. */
+  activeTurnSummary?: true;
   /** Internal instruction provenance; never sent to a model provider. */
   loadedInstructionPaths?: string[];
   /** Length of the original skill output, before hook text was appended. */
