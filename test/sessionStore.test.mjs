@@ -143,6 +143,83 @@ test("audio and files share bounded storage across history and cursor checkpoint
   }
 });
 
+test("replacing the end of the session releases attachment quota", async () => {
+  const dataDir = tempDir("store-tail-attachment");
+  try {
+    const id = "ph_tail_attachment";
+    const options = { snapshotFsync: false, journalMaxRecords: 100, maxAttachmentBytes: 4, maxSessionAttachmentBytes: 4 };
+    const store = new SessionStore(dataDir, options);
+    const fileA = { type: "file", mimeType: "application/pdf", filename: "a.pdf", uri: "file:///a.pdf", data: "AQEBAQ==" };
+    const fileB = { ...fileA, filename: "b.pdf", uri: "file:///b.pdf", data: "AgICAg==" };
+    const prefix = { role: "user", content: "Earlier message" };
+    const initial = makeSession(id, {
+      messages: [prefix, { role: "user", content: [fileA] }, { role: "assistant", content: "Draft" }],
+      transcript: [],
+      archivedMessages: [],
+    });
+    await store.saveAsync(initial);
+    await assert.rejects(store.assertAttachmentCapacityAsync(id, initial, [fileB]), SessionAttachmentLimitError);
+
+    const updated = { ...initial, messages: [...initial.messages.slice(0, 2), { role: "assistant", content: "Draft grows" }] };
+    await store.saveAsync(updated);
+    const journalPath = path.join(dataDir, "sessions", `${id}.jsonl`);
+    assert.equal(JSON.parse(fs.readFileSync(journalPath, "utf8")).arrays.messages.keepFront, 2);
+
+    const edited = { ...initial, messages: [prefix, { role: "user", content: "Edited message" }] };
+    await store.saveAsync(edited);
+    const reopened = new SessionStore(dataDir, options);
+    assert.deepEqual((await reopened.loadAsync(id)).messages, edited.messages);
+    await reopened.assertAttachmentCapacityAsync(id, edited, [fileB]);
+  } finally {
+    removeDir(dataDir);
+  }
+});
+
+test("attachment quota recovers after a committed journal save fails to compact", async () => {
+  const dataDir = tempDir("store-attachment-compaction-retry");
+  const originalRename = fs.promises.rename;
+  try {
+    const id = "ph_attachment_retry";
+    const snapshotPath = path.join(dataDir, "sessions", `${id}.json`);
+    const options = { snapshotFsync: false, journalMaxRecords: 100, maxAttachmentBytes: 4, maxSessionAttachmentBytes: 4 };
+    const store = new SessionStore(dataDir, options);
+    const fileA = { type: "file", mimeType: "application/pdf", filename: "a.pdf", uri: "file:///a.pdf", data: "AQEBAQ==" };
+    const fileB = { ...fileA, filename: "b.pdf", uri: "file:///b.pdf", data: "AgICAg==" };
+    const prefix = { role: "user", content: "Earlier message" };
+    const initial = makeSession(id, {
+      messages: [prefix, { role: "user", content: [fileA] }],
+      transcript: [],
+      archivedMessages: [],
+    });
+    await store.saveAsync(initial);
+    const oldSnapshot = fs.readFileSync(snapshotPath, "utf8");
+    let failed = false;
+    fs.promises.rename = async (source, target) => {
+      if (target === snapshotPath) {
+        failed = true;
+        throw Object.assign(new Error("simulated snapshot replacement failure"), { code: "EACCES" });
+      }
+      await originalRename(source, target);
+    };
+    const edited = { ...initial, messages: [prefix, { role: "user", content: "Edited message" }] };
+    await store.saveAsync(edited);
+    fs.promises.rename = originalRename;
+    assert.equal(failed, true);
+    assert.equal(fs.readFileSync(snapshotPath, "utf8"), oldSnapshot);
+
+    const reopened = new SessionStore(dataDir, options);
+    const loaded = await reopened.loadAsync(id);
+    assert.deepEqual(loaded.messages, edited.messages);
+    await reopened.assertAttachmentCapacityAsync(id, loaded, [fileB]);
+    loaded.messages.push({ role: "user", content: [fileB] });
+    await reopened.saveAsync(loaded);
+    assert.deepEqual((await new SessionStore(dataDir, options).loadAsync(id)).messages, loaded.messages);
+  } finally {
+    fs.promises.rename = originalRename;
+    removeDir(dataDir);
+  }
+});
+
 test("stale journal generations do not keep removed attachments against the quota", async () => {
   const dataDir = tempDir("store-stale-attachment");
   const originalUnlink = fs.promises.unlink;

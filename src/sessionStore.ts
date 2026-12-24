@@ -169,27 +169,23 @@ function eventHasMedia(event: unknown, depth = 0): boolean {
   return false;
 }
 
-function hasSessionAttachments(value: unknown): boolean {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  const record = value as Record<string, unknown>;
-  for (const field of ["messages", "archivedMessages"] as const) {
-    const items = record[field];
-    if (!Array.isArray(items)) continue;
-    for (const message of items) {
-      if (message === null || typeof message !== "object" || Array.isArray(message)) continue;
-      const content = (message as Record<string, unknown>).content;
-      if (Array.isArray(content) && content.some(isMediaPart)) return true;
-    }
-  }
-  if (Array.isArray(record.transcript)) {
-    for (const entry of record.transcript) {
-      if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
-      const item = entry as Record<string, unknown>;
-      if (Array.isArray(item.parts) && item.parts.some(isMediaPart)) return true;
-      if (eventHasMedia(item.event)) return true;
-    }
-  }
-  return false;
+function messageHasAttachment(message: unknown): boolean {
+  // Journal replay can leave malformed messages for history repair to handle.
+  if (message === null || typeof message !== "object" || Array.isArray(message)) return false;
+  const { content } = message as Record<string, unknown>;
+  return Array.isArray(content) && content.some(isMediaPart);
+}
+
+function transcriptEntryHasAttachment(entry: unknown): boolean {
+  if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return false;
+  const { parts, event } = entry as Record<string, unknown>;
+  return (Array.isArray(parts) && parts.some(isMediaPart)) || eventHasMedia(event);
+}
+
+function hasSessionAttachments(session: StoredSession): boolean {
+  return session.messages.some(messageHasAttachment) ||
+    (session.archivedMessages?.some(messageHasAttachment) ?? false) ||
+    session.transcript.some(transcriptEntryHasAttachment);
 }
 
 /** Transform prompt media, leaving arbitrary tool payloads alone. */
@@ -273,6 +269,7 @@ interface JournalRecord {
   /** 2 when an array uses `keepFront`, so that builds which do not know it refuse the journal instead of misreading it. */
   v: 1 | 2;
   g: number;
+  compactAttachments?: true;
   meta?: Record<string, unknown>;
   removed?: string[];
   arrays?: Partial<Record<ArrayField, JournalArrayPatch>>;
@@ -315,6 +312,7 @@ function isValidJournalRecord(value: unknown): value is JournalRecord {
   const record = value as Record<string, unknown>;
   if (record.v !== 1 && record.v !== 2) return false;
   if (typeof record.g !== "number" || !Number.isInteger(record.g) || record.g < 1) return false;
+  if (record.compactAttachments !== undefined && record.compactAttachments !== true) return false;
   if (record.meta !== undefined &&
       (record.meta === null || typeof record.meta !== "object" || Array.isArray(record.meta))) return false;
   if (record.meta !== undefined && ARRAY_FIELDS.some((field) => Object.hasOwn(record.meta as object, field))) return false;
@@ -348,6 +346,7 @@ function isValidJournalRecord(value: unknown): value is JournalRecord {
 interface SessionCacheEntry {
   meta: Record<string, unknown>;
   fingerprints: ArrayFingerprints;
+  lastAttachmentIndex: Record<ArrayField, number>;
   signature: string;
   summarySignature?: string;
   journalRecords: number;
@@ -1572,7 +1571,7 @@ export class SessionStore {
     const incoming = parts.filter((part): part is Extract<WireContentPart, { type: "audio" | "file" | "image" }> => part.type === "audio" || part.type === "file" || part.type === "image");
     if (incoming.length === 0) return;
     await this.enqueueSessionOp(id, () => this.withLockAsync(id, async () => {
-      await this.pruneAttachmentsAsync(id);
+      await this.pruneAttachmentsAsync(id, { retryCompaction: true });
       const retained = await this.attachmentInventoryAsync(id);
       mapSessionAttachments(value, (data) => {
         const ref = ATTACHMENT_REF_PATTERN.exec(data);
@@ -1633,7 +1632,7 @@ export class SessionStore {
     });
   }
 
-  private async pruneAttachmentsAsync(id: string): Promise<void> {
+  private async pruneAttachmentsAsync(id: string, options?: { retryCompaction: boolean }): Promise<void> {
     const dir = this.attachmentDir(id);
     let names: string[];
     try { names = await fs.promises.readdir(dir); }
@@ -1669,6 +1668,7 @@ export class SessionStore {
       }
     }
     const journal = await readText(this.journalPath(id));
+    let retryCompaction = false;
     if (journal !== undefined) {
       for (const line of journal.split(/\r?\n/u)) {
         let stale = false;
@@ -1676,9 +1676,10 @@ export class SessionStore {
           try {
             const parsed: unknown = JSON.parse(line);
             if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && [1, 2].includes((parsed as { v?: unknown }).v as number)) {
-              const raw = (parsed as { g?: unknown }).g;
+              const { g: raw, compactAttachments } = parsed as Partial<JournalRecord>;
               if (typeof raw === "number" && Number.isInteger(raw) && raw >= 1) {
                 stale = raw < snapshotGeneration;
+                if (raw === snapshotGeneration && compactAttachments === true) retryCompaction = true;
               }
             }
           } catch {
@@ -1687,6 +1688,21 @@ export class SessionStore {
         }
         if (!stale) collect(line);
       }
+    }
+    if (options?.retryCompaction && retryCompaction) {
+      // A previous save committed the journal record but could not replace its snapshot.
+      const loaded = await this.readCompositeLockedAsync(id, false, false);
+      const generation = loaded.generation + 1;
+      const journalStat = await this.compactJournalAsync(id, loaded.state, generation);
+      const entry = this.cache.get(id);
+      if (entry?.signature === loaded.signature) {
+        entry.generation = generation;
+        entry.journalRecords = 0;
+        try { entry.signature = await this.fileSignatureAsync(id, journalStat); }
+        catch { entry.signature = "unavailable-after-commit"; }
+      }
+      await this.pruneAttachmentsAsync(id);
+      return;
     }
     const cursors = path.join(this.sessionsDir, `${id}.cursors`);
     let cursorNames: string[] = [];
@@ -1979,6 +1995,11 @@ export class SessionStore {
     this.cache.set(id, {
       meta: structuredClone(metaFromSession(state)),
       fingerprints,
+      lastAttachmentIndex: {
+        messages: state.messages.findLastIndex(messageHasAttachment),
+        archivedMessages: state.archivedMessages?.findLastIndex(messageHasAttachment) ?? -1,
+        transcript: state.transcript.findLastIndex(transcriptEntryHasAttachment),
+      },
       signature,
       ...(summarySignature === undefined ? {} : { summarySignature }),
       journalRecords,
@@ -2296,6 +2317,19 @@ export class SessionStore {
     });
   }
 
+  private async compactJournalAsync(id: string, stored: StoredSession, generation: number): Promise<null | undefined> {
+    const snapshotPath = this.snapshotPath(id);
+    const snapshotText = JSON.stringify({ ...stored, [SNAPSHOT_GENERATION_KEY]: generation });
+    await writeSnapshotAtomicAsync(snapshotPath, snapshotText, this.snapshotFsync, false);
+    try {
+      if (this.snapshotFsync) await syncParentDirAsync(snapshotPath);
+      await fs.promises.unlink(this.journalPath(id));
+      return null;
+    } catch {
+      return undefined;
+    }
+  }
+
   private async saveLockedAsync(
     snapshotSession: StoredSession,
     options?: { requireExisting?: boolean },
@@ -2381,14 +2415,20 @@ export class SessionStore {
         ? diff
         : buildJournalRecord(entry.meta, entry.fingerprints, stored, nextFingerprints)!;
       const v = ARRAY_FIELDS.some((field) => storedDiff.arrays?.[field]?.keepFront !== undefined) ? 2 : 1;
-      const record: JournalRecord = { v, g: entry.generation, ...storedDiff };
-      const hasDropOrReplace = arraysChanged &&
+      const mayRemoveAttachments = arraysChanged &&
         ARRAY_FIELDS.some((field) => {
           const patch = diff.arrays?.[field];
-          return patch?.replace !== undefined || patch?.dropFront !== undefined;
+          return patch?.replace !== undefined || patch?.dropFront !== undefined ||
+            (patch?.keepFront !== undefined && patch.keepFront <= entry.lastAttachmentIndex[field]);
         });
-      const compactForAttachments = hasDropOrReplace && (await this.attachmentInventoryAsync(id)).size > 0;
+      const compactForAttachments = mayRemoveAttachments && (await this.attachmentInventoryAsync(id)).size > 0;
       if (compactForAttachments) attachmentsStaged = true;
+      const record: JournalRecord = {
+        v,
+        g: entry.generation,
+        ...storedDiff,
+        ...(compactForAttachments ? { compactAttachments: true } : {}),
+      };
       const appendFailure = await appendJournalRecordAsync(journalPath, `${JSON.stringify(record)}\n`);
       if (appendFailure !== undefined) {
         if (appendFailure.restored) {
@@ -2424,17 +2464,9 @@ export class SessionStore {
               stored = snapshotSession;
             }
           }
-          const snapshotText = JSON.stringify({ ...stored, [SNAPSHOT_GENERATION_KEY]: nextGeneration });
-          await writeSnapshotAtomicAsync(snapshotPath, snapshotText, this.snapshotFsync, false);
+          finalJournalStat = await this.compactJournalAsync(id, stored, nextGeneration);
           generation = nextGeneration;
           committedRecords = 0;
-          try {
-            if (this.snapshotFsync) await syncParentDirAsync(snapshotPath);
-            await fs.promises.unlink(journalPath);
-            finalJournalStat = null;
-          } catch {
-            finalJournalStat = undefined;
-          }
         } catch {
           // The journal append already committed this save.
         }
