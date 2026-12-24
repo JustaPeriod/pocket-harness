@@ -208,12 +208,19 @@ test("ACP session/new overlaps model catalog grace wait with MCP connection", as
         }
       })();
       return {
-        request(method, params) {
+        async request(method, params) {
           const id = nextId++;
-          return new Promise((resolve, reject) => {
-            pending.set(id, { resolve, reject });
-            void writer.write({ jsonrpc: "2.0", id, method, params });
-          });
+          let timer;
+          try {
+            return await new Promise((resolve, reject) => {
+              pending.set(id, { resolve, reject });
+              timer = setTimeout(() => reject(new Error(`${method} did not respond within 5 seconds`)), 5000);
+              void writer.write({ jsonrpc: "2.0", id, method, params }).catch(reject);
+            });
+          } finally {
+            clearTimeout(timer);
+            pending.delete(id);
+          }
         },
         async close() {
           closed = true;

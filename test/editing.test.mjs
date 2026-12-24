@@ -580,7 +580,7 @@ test("formatShellEnvironmentNote and buildSystemPrompt surface Windows PowerShel
   try {
     const prompt = buildSystemPrompt(new Workspace(root));
     if (process.platform === "win32") {
-      assert.match(prompt, /PowerShell .* notes:/);
+      assert.match(prompt, /(?:Windows PowerShell|PowerShell 7) notes:/);
     }
   } finally {
     removeDir(root);

@@ -1081,6 +1081,7 @@ test("follow-up does not leak prior turn output, parent abort during cancel is n
   });
   let subId;
   let stickyId;
+  let session;
 
   const server = http.createServer(async (request, response) => {
     let text = "";
@@ -1265,7 +1266,7 @@ test("follow-up does not leak prior turn output, parent abort during cancel is n
   try {
     const store = new SessionStore(root, { snapshotFsync: false });
     const core = new HarnessCore(makeConfig(server.address().port, root), store);
-    const session = await core.newSession(root);
+    session = await core.newSession(root);
     session.mcpTools = [
       {
         modelName: "sticky_pa",
@@ -1314,6 +1315,7 @@ test("follow-up does not leak prior turn output, parent abort during cancel is n
     releaseTurn2?.();
     releaseSticky?.();
     server.closeAllConnections();
+    await Promise.allSettled([...(session?.subagents?.values() ?? [])].map((entry) => entry.runPromise));
     await new Promise((resolve) => server.close(resolve));
     removeDir(root);
   }

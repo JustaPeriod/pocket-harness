@@ -404,11 +404,11 @@ test("shell reports exit status, truncates output, times out, and aborts", async
 test("Windows shell commands can run local batch files through cmd and npm", { skip: process.platform !== "win32" }, async () => {
   const root = tempDir("shell-local-batch");
   try {
-    fs.writeFileSync(path.join(root, "local-batch.cmd"), "@echo off\r\necho local cmd ran\r\n");
+    fs.writeFileSync(path.join(root, "local-cmd.cmd"), "@echo off\r\necho local cmd ran\r\n");
     fs.writeFileSync(path.join(root, "local-batch.bat"), "@echo off\r\necho local bat ran\r\n");
-    fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ scripts: { check: "local-batch.bat" } }));
+    fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ scripts: { check: "local-batch" } }));
     const context = contextFor(new Workspace(root), makeConfig(root));
-    const cmd = await executeTool("shell", { command: "cmd.exe /d /c local-batch.cmd" }, context);
+    const cmd = await executeTool("shell", { command: "cmd.exe /d /c local-cmd" }, context);
     assert.equal(cmd.isError, false, cmd.output);
     assert.match(cmd.output, /local cmd ran/);
     const npm = await executeTool("shell", { command: "npm.cmd run check" }, context);
@@ -769,11 +769,11 @@ test("run_snippet runs multi-line scripts outside the workspace, enforces permis
     assert.equal(dirPathResult.isError, true);
     assert.match(dirPathResult.output, /not a regular file/);
 
-    // Saved PowerShell file supports top-level syntax, $PSScriptRoot, UTF-8 output, and failure propagation
+    // Windows PowerShell 5.1 needs a BOM to read non-ASCII UTF-8 source.
     if (detectScriptRuntime("powershell") !== undefined) {
       fs.writeFileSync(
         path.join(scriptsDir, "check.ps1"),
-        [
+        "\uFEFF" + [
           "using namespace System.Text",
           "$sb = [StringBuilder]::new()",
           "[void]$sb.Append('root:')",
